@@ -480,4 +480,71 @@ SC_ALWAYS_INLINE ScXmm sc_cvtdq2pd(uint64_t lo2) {
     return r;
 }
 
+/* ---- MMX (D2: mm0..mm7 = CpuCtx::mm[], 64 bits sem aliasing com a pilha x87) --------------------
+ * Lanes de um uint64_t por deslocamento (little-endian: lane 0 = bits baixos), sem UB. `a` é o
+ * destino (1º operando), `b` a fonte. Formas presentes no binário: VP6/RWMovie e SPGraphics. */
+
+SC_ALWAYS_INLINE uint64_t sc_mm_lane(uint64_t x, unsigned bits, unsigned i) {
+    return (x >> (bits * i)) & (bits == 64 ? ~0ull : ((1ull << bits) - 1u));
+}
+SC_ALWAYS_INLINE uint64_t sc_mm_put(uint64_t r, unsigned bits, unsigned i, uint64_t v) {
+    const uint64_t m = (bits == 64 ? ~0ull : ((1ull << bits) - 1u)) << (bits * i);
+    return (r & ~m) | ((v << (bits * i)) & m);
+}
+SC_ALWAYS_INLINE uint64_t sc_mmx_pminub(uint64_t a, uint64_t b) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint64_t x = sc_mm_lane(a, 8, i), y = sc_mm_lane(b, 8, i);
+        r = sc_mm_put(r, 8, i, x < y ? x : y);
+    }
+    return r;
+}
+SC_ALWAYS_INLINE uint64_t sc_mmx_pmaxub(uint64_t a, uint64_t b) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint64_t x = sc_mm_lane(a, 8, i), y = sc_mm_lane(b, 8, i);
+        r = sc_mm_put(r, 8, i, x > y ? x : y);
+    }
+    return r;
+}
+/* paddw: soma modular por lane de 16 bits. */
+SC_ALWAYS_INLINE uint64_t sc_mmx_paddw(uint64_t a, uint64_t b) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < 4; ++i) r = sc_mm_put(r, 16, i, sc_mm_lane(a, 16, i) + sc_mm_lane(b, 16, i));
+    return r;
+}
+/* packsswb / packuswb: 4 words de a → bytes 0..3, 4 words de b → bytes 4..7, com saturação
+ * com sinal (−128..127) / sem sinal (0..255) a partir do word com sinal. */
+SC_ALWAYS_INLINE uint64_t sc_mmx_packsswb(uint64_t a, uint64_t b) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        r = sc_mm_put(r, 8, i, sc_sat_signed<int8_t, uint8_t>(int16_t(uint16_t(sc_mm_lane(a, 16, i)))));
+        r = sc_mm_put(r, 8, 4 + i, sc_sat_signed<int8_t, uint8_t>(int16_t(uint16_t(sc_mm_lane(b, 16, i)))));
+    }
+    return r;
+}
+SC_ALWAYS_INLINE uint64_t sc_mmx_packuswb(uint64_t a, uint64_t b) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        r = sc_mm_put(r, 8, i, sc_sat_u8(int16_t(uint16_t(sc_mm_lane(a, 16, i)))));
+        r = sc_mm_put(r, 8, 4 + i, sc_sat_u8(int16_t(uint16_t(sc_mm_lane(b, 16, i)))));
+    }
+    return r;
+}
+/* punpckl/h{bw,wd,dq}: intercala as metades baixas (lanes 0..n/2−1) ou altas de a e b.
+ * punpckl*: a fonte m32 (forma `mm, mm/m32`) só fornece a metade baixa; o lifter passa os 32
+ * bits lidos em `b` (bits altos nunca usados). */
+SC_ALWAYS_INLINE uint64_t sc_mmx_punpck(uint64_t a, uint64_t b, unsigned bits, unsigned high) {
+    const unsigned half = 32 / bits;
+    uint64_t r = 0;
+    for (unsigned i = 0; i < half; ++i) {
+        r = sc_mm_put(r, bits, 2 * i, sc_mm_lane(a, bits, high * half + i));
+        r = sc_mm_put(r, bits, 2 * i + 1, sc_mm_lane(b, bits, high * half + i));
+    }
+    return r;
+}
+SC_ALWAYS_INLINE uint64_t sc_mmx_punpcklbw(uint64_t a, uint64_t b) { return sc_mmx_punpck(a, b, 8, 0); }
+SC_ALWAYS_INLINE uint64_t sc_mmx_punpckhbw(uint64_t a, uint64_t b) { return sc_mmx_punpck(a, b, 8, 1); }
+SC_ALWAYS_INLINE uint64_t sc_mmx_punpckhdq(uint64_t a, uint64_t b) { return sc_mmx_punpck(a, b, 32, 1); }
+
 #endif /* SC_LIFT_OPS_H */

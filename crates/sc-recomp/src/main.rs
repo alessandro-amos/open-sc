@@ -131,6 +131,8 @@ fn lift_cmd(args: &[String]) -> Result<()> {
     let mut out: Option<PathBuf> = None;
     let mut transitive = false;
     let mut table: Option<String> = None;
+    let mut all = false;
+    let mut split: Option<usize> = None;
     let mut opts = LiftOptions::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -146,6 +148,8 @@ fn lift_cmd(args: &[String]) -> Result<()> {
             }
             "--out" => out = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--transitive" => transitive = true,
+            "--all" => all = true,
+            "--split" => split = Some(it.next().unwrap_or_else(|| usage()).parse().context("--split")?),
             "--table" => table = Some(it.next().unwrap_or_else(|| usage()).clone()),
             "--all-flags" => opts.emit_all_defined_flags = true,
             "--no-stack-relax" => opts.stack_relax = false,
@@ -155,22 +159,37 @@ fn lift_cmd(args: &[String]) -> Result<()> {
         }
     }
     let Some(out) = out else { bail!("lift: --out é obrigatório") };
-    if addrs.is_empty() {
-        bail!("lift: --addrs é obrigatório");
+    if addrs.is_empty() == !all {
+        bail!("lift: use --addrs ou --all (um dos dois)");
     }
     let prog = c.load()?;
     // overrides.toml: funções manual/stub são definidas fora; nunca levantadas.
     let inp = sc_recomp::db::load(&c.db)?;
     let ovs = sc_recomp::overrides::validate(&sc_recomp::overrides::load(&ov)?, &inp.funcs)?;
     let skip: BTreeSet<u64> = ovs.keys().copied().collect();
+    if all {
+        addrs = prog.funcs.keys().copied().filter(|a| !skip.contains(a)).collect();
+    }
     let fns = lift::lift_many(&prog, &addrs, transitive, &skip, &opts)?;
-    let what = format!(
-        "lift --addrs {}{}{}",
-        addrs.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(","),
-        if transitive { " --transitive" } else { "" },
-        table.as_deref().map(|t| format!(" --table {t}")).unwrap_or_default()
-    );
-    let files = lift::write_output(&prog, &fns, &out, &what, table.as_deref())?;
+    let what = if all {
+        format!("lift --all ({} funções)", addrs.len())
+    } else {
+        format!(
+            "lift --addrs {}{}{}",
+            addrs.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(","),
+            if transitive { " --transitive" } else { "" },
+            table.as_deref().map(|t| format!(" --table {t}")).unwrap_or_default()
+        )
+    };
+    let files = match split {
+        Some(n) => {
+            if table.is_some() {
+                bail!("--split não combina com --table");
+            }
+            lift::write_units(&fns, &out, n, &what)?
+        }
+        None => lift::write_output(&prog, &fns, &out, &what, table.as_deref())?,
+    };
     let insns: usize = fns.iter().map(|f| f.insns).sum();
     let relaxed = fns.iter().filter(|f| f.safety.relax_rsp()).count();
     let unsup: usize = fns.iter().map(|f| f.unsupported.len()).sum();
@@ -307,9 +326,10 @@ fn insn_tests_cmd(args: &[String]) -> Result<()> {
     use sc_recomp::lift::insn_tests::{self, EmitConfig, class};
     let mut c = Common::new();
     let mut forms = PathBuf::from("out/phase0/isa_forms.tsv");
-    let mut out = insn_tests::default_out().to_path_buf();
+    let mut out: Option<PathBuf> = None;
     let mut vectors = insn_tests::DEFAULT_VECTORS;
     let mut real = true;
+    let mut coverage = (99u64, 100u64);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -317,9 +337,10 @@ fn insn_tests_cmd(args: &[String]) -> Result<()> {
         }
         match a.as_str() {
             "--forms" => forms = PathBuf::from(it.next().unwrap_or_else(|| usage())),
-            "--out" => out = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--out" => out = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--vectors" => vectors = it.next().unwrap_or_else(|| usage()).parse().context("--vectors")?,
             "--no-real" => real = false,
+            "--all-forms" => coverage = (1, 1),
             "-h" | "--help" => usage(),
             _ => bail!("argumento desconhecido: {a}"),
         }
@@ -335,7 +356,9 @@ fn insn_tests_cmd(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let cfg = EmitConfig { forms_path: forms, out_dir: out, vectors, program, coverage: (99, 100) };
+    // O conjunto de 99% (188 formas) continua em out/phase2; --all-forms não o sobrescreve.
+    let out = out.unwrap_or_else(|| if coverage == (1, 1) { PathBuf::from("out/phase3/insn-tests") } else { insn_tests::default_out().to_path_buf() });
+    let cfg = EmitConfig { forms_path: forms, out_dir: out, vectors, program, coverage };
     let r = insn_tests::run(&cfg)?;
     let mut by_class = [0usize; 8];
     let mut reals = 0usize;
@@ -366,6 +389,13 @@ fn insn_tests_cmd(args: &[String]) -> Result<()> {
     );
     let classes: Vec<String> = by_class.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| format!("{} {n}", class::NAMES[i])).collect();
     println!("  por classe: {}", classes.join(", "));
+    if !r.excluded.is_empty() {
+        let n: u64 = r.excluded.iter().map(|e| e.1).sum();
+        println!("  fora dos vetores do runner: {} formas ({n} instruções)", r.excluded.len());
+        for (f, t, why) in &r.excluded {
+            println!("    {f:<28} {t:>6}  {why}");
+        }
+    }
     println!("  {} (FNV-1a 0x{:016x})", r.cases_path.display(), r.cases_hash);
     println!("  {}", r.cpp_path.display());
     Ok(())

@@ -13,4 +13,17 @@ extern "C" void sc_lift_rt_pedantic_probe(CpuCtx *ctx) {
                                                   sc_flags_logic32(uint32_t(a)) | sc_flags_imul64(a, 3) |
                                                   sc_flags_rol64(a, 5, ctx->rflags) | sc_ucomisd(1.0, 2.0, ctx->mxcsr));
     ctx->xmm[2].f64[0] = sc_divsd(ctx->xmm[2].f64[0], ctx->xmm[3].f64[0], ctx->mxcsr);
+    /* Fase 3: MMX, x87 soft-f80 e rcp/rsqrt (D2). */
+    ctx->mm[0] = sc_mmx_packuswb(sc_mmx_paddw(ctx->mm[1], ctx->mm[2]), sc_mmx_punpckhbw(ctx->mm[3], ctx->mm[7]));
+    ctx->mm[1] = sc_mmx_pminub(ctx->mm[1], sc_mmx_pmaxub(ctx->mm[2], sc_mmx_packsswb(ctx->mm[3], sc_mmx_punpcklbw(ctx->mm[4], ctx->mm[5]))));
+    ctx->mm[2] = sc_mmx_punpckhdq(ctx->mm[2], ctx->mm[0]);
+    sc_fld_m64(ctx, sc_load64(a));
+    sc_fldz(ctx);
+    sc_fstp_sti(ctx, 1);
+    const ScF80 st0 = sc_x87_get(ctx, 0);
+    sc_store64(a, st0.mant);
+    sc_store16(a + 8, st0.se);
+    sc_x87_pop(ctx);
+    ctx->xmm[4] = sc_rcpps(sc_rsqrtps(ctx->xmm[5], ctx->mxcsr), ctx->mxcsr);
+    ctx->xmm[6] = sc_xset_f32(ctx->xmm[6], 0, sc_rcpss_f32(sc_rsqrtss_f32(sc_xf32(ctx->xmm[7], 0), ctx->mxcsr), ctx->mxcsr));
 }

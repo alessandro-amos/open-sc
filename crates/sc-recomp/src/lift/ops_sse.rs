@@ -1,8 +1,9 @@
 //! Instruções SSE/SSE2/SSE3 (escalares e empacotadas) sobre `ctx->xmm[]`, com a semântica de
 //! `sc_fp.h` (MXCSR por thread: DAZ/FTZ/NaN x86) e lanes via `sc_lift_ops.h` (memcpy).
 //!
-//! `rcpss/rcpps/rsqrtss/rsqrtps` ficam de fora de propósito (D2: tabela medida sob Rosetta, no
-//! runtime). MMX (`mm0..7`) e x87 também não estão aqui.
+//! `rcpss/rcpps/rsqrtss/rsqrtps` chamam `sc_rcpss_f32`/`sc_rsqrtss_f32`/`sc_rcpps`/`sc_rsqrtps`
+//! (D2: modelo + tabela medida sob Rosetta 2, `sc_rcp_rsqrt_lut_data.h`). MMX (`mm0..7`) está em
+//! `ops_mmx` e x87 em `ops_x87`.
 
 use super::liveness::ALL;
 use super::operands::InsnCx;
@@ -201,6 +202,20 @@ pub fn emit(cx: &mut InsnCx) -> Result<bool> {
             let s = src128(cx, 1)?;
             let f = format!("sc_{}", format!("{m:?}").to_lowercase());
             cx.line(format!("{d} = {f}({d}, {s}, ctx->mxcsr);"));
+        }
+        // ---- aproximadas (D2: tabela, não FP do host) ----
+        Mnemonic::Rcpss | Mnemonic::Rsqrtss => {
+            let d = dst(cx)?;
+            let b = srcf32(cx, 1)?;
+            let f = if m == Mnemonic::Rcpss { "sc_rcpss_f32" } else { "sc_rsqrtss_f32" };
+            cx.line(format!("const float b = {b};"));
+            cx.line(format!("{d} = sc_xset_f32({d}, 0, {f}(b, ctx->mxcsr));"));
+        }
+        Mnemonic::Rcpps | Mnemonic::Rsqrtps => {
+            let d = dst(cx)?;
+            let s = src128(cx, 1)?;
+            let f = format!("sc_{}", format!("{m:?}").to_lowercase());
+            cx.line(format!("{d} = {f}({s}, ctx->mxcsr);"));
         }
         Mnemonic::Sqrtps | Mnemonic::Sqrtpd => {
             let d = dst(cx)?;

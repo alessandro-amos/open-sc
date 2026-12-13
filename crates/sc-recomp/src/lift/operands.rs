@@ -134,6 +134,13 @@ impl<'a> InsnCx<'a> {
     pub fn xmm(&self, r: Register) -> Result<String> {
         Ok(format!("ctx->xmm[{}]", self.xmm_index(r)?))
     }
+    /// Registrador MMX (`mm0..mm7` → `ctx->mm[i]`, D2).
+    pub fn mm(&self, r: Register) -> Result<String> {
+        if !r.is_mm() {
+            unsupported!(self, "registrador {r:?} (só MMX)");
+        }
+        Ok(format!("ctx->mm[{}]", r as u32 - Register::MM0 as u32))
+    }
 
     // ---- memória ----
 
@@ -211,6 +218,15 @@ impl<'a> InsnCx<'a> {
         let ea = self.ea()?;
         let stack = if self.mem_is_stack() { "_stack" } else { "" };
         Ok(format!("sc_store{stack}{}({ea}, {v});", Self::mem_suffix(w)?))
+    }
+    /// Escrita de `w` bytes em `ea + off` (partes de um operando maior, ex.: `tbyte` do x87).
+    pub fn store_at(&mut self, off: u64, w: usize, v: &str) -> Result<String> {
+        if off == 0 {
+            return self.store(w, v);
+        }
+        let ea = self.ea()?;
+        let stack = if self.mem_is_stack() { "_stack" } else { "" };
+        Ok(format!("sc_store{stack}{}({ea} + {off}u, {v});", Self::mem_suffix(w)?))
     }
 
     // ---- operandos inteiros genéricos ----

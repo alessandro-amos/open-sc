@@ -25,7 +25,7 @@ use super::liveness::{self, ALL, Flags};
 use super::operands::{InsnCx, UNSUPPORTED, format_insn};
 use super::program::{Program, SlotTarget};
 use super::stack_safety::{self, StackSafety};
-use super::{ops_int, ops_sse};
+use super::{ops_int, ops_mmx, ops_sse, ops_x87};
 use anyhow::{Result, bail};
 use iced_x86::{FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +84,12 @@ fn flags_load_lines() -> Vec<String> {
 /// Emite a semântica de dados (sem desvio) de uma instrução; `Ok(false)` = não suportada.
 fn emit_data(cx: &mut InsnCx) -> Result<()> {
     if ops_int::emit(cx)? {
+        return Ok(());
+    }
+    if ops_mmx::emit(cx)? {
+        return Ok(());
+    }
+    if ops_x87::emit(cx)? {
         return Ok(());
     }
     if ops_sse::emit(cx)? {

@@ -28,10 +28,10 @@
 #define SC_ORACLE_DESC_SIZE 48
 
 /* Quadro do trampolim (relativo a rsp após `pushfq; sub rsp, FRAME`). */
-#define SC_ORACLE_FRAME 512
-#define SC_ORACLE_FN_SLOT 496    /* SC_CTX_SIZE */
-#define SC_ORACLE_FLAGS_SLOT 512 /* rflags do pushfq */
-#define SC_ORACLE_RET_SLOT 520   /* endereço de retorno guest = ctx->rsp na entrada */
+#define SC_ORACLE_FRAME 656
+#define SC_ORACLE_FN_SLOT 640    /* SC_CTX_SIZE */
+#define SC_ORACLE_FLAGS_SLOT 656 /* rflags do pushfq (= SC_ORACLE_FRAME) */
+#define SC_ORACLE_RET_SLOT 664   /* endereço de retorno guest = ctx->rsp na entrada */
 
 #ifndef __ASSEMBLER__
 #include <cstdint>
@@ -39,6 +39,8 @@
 #include "sc_cpu_ctx.h"
 
 static_assert(SC_ORACLE_FN_SLOT >= SC_CTX_SIZE, "quadro do trampolim pequeno para CpuCtx");
+static_assert(SC_ORACLE_FRAME >= SC_ORACLE_FN_SLOT + 8 && SC_ORACLE_FRAME % 16 == 0, "quadro do trampolim");
+static_assert(SC_ORACLE_FLAGS_SLOT == SC_ORACLE_FRAME && SC_ORACLE_RET_SLOT == SC_ORACLE_FRAME + 8, "quadro do trampolim");
 
 extern "C" {
 #if defined(__x86_64__)

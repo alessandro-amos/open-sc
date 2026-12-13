@@ -62,6 +62,10 @@ _sc_oracle_enter:
     mov     qword ptr [rsp + SC_CTX_OFF_MM + 6*8], rcx
     mov     qword ptr [rsp + SC_CTX_OFF_MM + 7*8], rcx
     mov     qword ptr [rsp + SC_CTX_OFF_JMPBUFS], rcx
+    /* Pilha x87 do soft-f80 vazia (FNINIT: TOP = 0, todos os tags vazios). */
+    .irp    q, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17
+    mov     qword ptr [rsp + SC_CTX_OFF_X87_ST + \q*8], rcx
+    .endr
 
     mov     rcx, qword ptr [rax + SC_ORACLE_DESC_IMAGE_BASE]
     mov     qword ptr [rsp + SC_CTX_OFF_IMAGE_BASE], rcx

@@ -320,6 +320,8 @@ fn build(code: Code, ops: &[Opnd]) -> Result<Instruction> {
         [R(a), U64(b)] => Instruction::with2(code, a, b),
         [M(a), I(b)] => Instruction::with2(code, a, b as i32),
         [R(a), R(b), I(c)] => Instruction::with3(code, a, b, c as i32),
+        [R(a), R(b), R(c)] => Instruction::with3(code, a, b, c),
+        [M(a), R(b), R(c)] => Instruction::with3(code, a, b, c),
         [R(a), M(b), I(c)] => Instruction::with3(code, a, b, c as i32),
         _ => bail!("combinação de operandos não suportada pelo gerador: {ops:?}"),
     };
@@ -697,6 +699,10 @@ fn describe(form_idx: u32, index: u32, slot_off: u32, bytes: Vec<u8>, ins: Instr
     Ok(v)
 }
 
+fn m_of(code: Code) -> Mnemonic {
+    code.mnemonic()
+}
+
 /// Quantas variantes sintetizar por forma.
 fn variant_target(code: Code, has_mem: bool) -> usize {
     let info = code.op_code();
@@ -779,6 +785,11 @@ fn synth_form(
         if form_of(&back) != form || back.code() != code {
             continue;
         }
+        // cmpss/cmpsd/cmpps/cmppd legado: só os predicados 0..7 existem (imm8[7:3] reservados;
+        // o lifter recusa). Rejeitar depois do sorteio não muda as variantes já existentes.
+        if matches!(m_of(code), Mnemonic::Cmpss | Mnemonic::Cmpsd | Mnemonic::Cmpps | Mnemonic::Cmppd) && back.immediate(back.op_count() - 1) > 7 {
+            continue;
+        }
         if target > 2 && !seen.insert(bytes.clone()) {
             continue;
         }
@@ -793,6 +804,35 @@ fn synth_form(
     Ok(out)
 }
 
+/// Formas fora dos vetores do runner (com o motivo): o harness (`sc_insn_harness.h`) só carrega
+/// GPRs/XMMs/MXCSR/RFLAGS/memória, e `rcp*`/`rsqrt*` têm referência própria (D2: tabela medida sob
+/// Rosetta 2, conferida por `sc_rcp_rsqrt_measure --verify-runtime`). MMX e x87 são validados em
+/// `crates/sc-recomp/tests/lift.rs` e `test_runtime_primitives` até o runner ganhar `mm0..7` e a
+/// pilha x87; string ops (`movs*`) têm dois operandos de memória implícitos e o harness modela uma
+/// janela por variante; `int3` é armadilha. Nenhuma está no conjunto de 99% (188 formas), que não
+/// muda.
+pub fn harness_exclusion(form: &str) -> Option<&'static str> {
+    let (code, _) = parse_form(form).ok()?;
+    let m = code.mnemonic();
+    if matches!(m, Mnemonic::Rcpss | Mnemonic::Rcpps | Mnemonic::Rsqrtss | Mnemonic::Rsqrtps) {
+        return Some("D2: aproximada; referência = tabela da Rosetta 2 (sc_rcp_rsqrt_measure)");
+    }
+    let op = code.op_code();
+    if m == Mnemonic::Emms || (0..op.op_count()).any(|i| matches!(op.op_kind(i), K::mm_reg | K::mm_rm | K::mm_or_mem)) {
+        return Some("MMX: harness sem mm0..7 (validado em tests/lift.rs)");
+    }
+    if (0..op.op_count()).any(|i| matches!(op.op_kind(i), K::sti_opcode | K::st0)) || form.starts_with("Fld") || form.starts_with("Fst") {
+        return Some("x87: harness sem pilha x87 (validado em tests/lift.rs e test_runtime_primitives)");
+    }
+    if (0..op.op_count()).any(|i| matches!(op.op_kind(i), K::es_rDI | K::seg_rSI | K::seg_rDI)) {
+        return Some("string op: 2 operandos de memória implícitos, harness com 1 janela (validado em tests/lift.rs)");
+    }
+    if m == Mnemonic::Int3 {
+        return Some("int3: armadilha (sc_trap_int3), sem estado de saída comparável");
+    }
+    None
+}
+
 pub struct EmitConfig {
     pub forms_path: PathBuf,
     pub out_dir: PathBuf,
@@ -804,6 +844,8 @@ pub struct EmitConfig {
 
 pub struct EmitReport {
     pub forms: Vec<FormCase>,
+    /// Formas do conjunto pedido deixadas de fora dos vetores, com o motivo.
+    pub excluded: Vec<(String, u64, &'static str)>,
     pub variants: usize,
     pub grand_total: u64,
     pub covered_total: u64,
@@ -814,7 +856,15 @@ pub struct EmitReport {
 
 pub fn run(cfg: &EmitConfig) -> Result<EmitReport> {
     let rows = coverage::read_forms(&cfg.forms_path)?;
-    let (sel, grand, covered) = coverage::select_coverage(&rows, cfg.coverage.0, cfg.coverage.1);
+    let (sel_all, grand, covered) = coverage::select_coverage(&rows, cfg.coverage.0, cfg.coverage.1);
+    let mut excluded = Vec::new();
+    let mut sel = Vec::new();
+    for r in sel_all {
+        match harness_exclusion(&r.form) {
+            Some(why) => excluded.push((r.form.clone(), r.total, why)),
+            None => sel.push(r),
+        }
+    }
     let wanted: BTreeSet<String> = sel.iter().map(|r| r.form.clone()).collect();
     let inst: BTreeMap<String, (u64, Instruction)> = match &cfg.program {
         Some(p) => coverage::find_instances(p, &wanted),
@@ -874,7 +924,7 @@ pub fn run(cfg: &EmitConfig) -> Result<EmitReport> {
     let _ = writeln!(cpp, "extern \"C\" const uint64_t g_sc_insn_cases_hash = 0x{cases_hash:016x}ull;");
     let cpp_path = cfg.out_dir.join("lifted_insns.cpp");
     std::fs::write(&cpp_path, cpp)?;
-    Ok(EmitReport { variants: global as usize, forms, grand_total: grand, covered_total: covered, cases_path, cpp_path, cases_hash })
+    Ok(EmitReport { variants: global as usize, forms, excluded, grand_total: grand, covered_total: covered, cases_path, cpp_path, cases_hash })
 }
 
 // ---- serialização ---------------------------------------------------------------------------------

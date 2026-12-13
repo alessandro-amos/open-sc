@@ -728,6 +728,329 @@ void test_fp_cvt_cmp() {
 }
 
 // ================================================================================================
+// sc_fp.h — x87 soft-f80 (fld m64 / fldz / fstp m80 / fstp st(i)), D2
+// ================================================================================================
+
+struct F80Case {
+    uint64_t d, mant;
+    uint16_t se;
+    const char *what;
+};
+
+// Inverso exato (só para valores vindos de double): f80 finito → bits do double.
+uint64_t ref_f80_to_f64(const ScF80 &v) {
+    const bool neg = v.se & 0x8000u;
+    const int e = v.se & 0x7FFF;
+    if (v.mant == 0) return neg ? 0x8000000000000000ull : 0;
+    // valor = mant · 2^(e − 16383 − 63); mant tem os 11 bits baixos zerados (veio de double)
+    const double m = static_cast<double>(v.mant >> 11);
+    const double x = std::ldexp(m, e - 16383 - 52);
+    return db(neg ? -x : x);
+}
+
+void test_f80() {
+    const F80Case cases[] = {
+        {0x0000000000000000ull, 0, 0x0000, "+0"},
+        {0x8000000000000000ull, 0, 0x8000, "-0"},
+        {db(1.0), 0x8000000000000000ull, 0x3FFF, "1.0"},
+        {db(-2.5), 0xA000000000000000ull, 0xC000, "-2.5"},
+        {db(0.1), 0xCCCCCCCCCCCCD000ull, 0x3FFB, "0.1 (fração exata do double, sem reamostrar)"},
+        {0x7FEFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFF800ull, 0x43FE, "DBL_MAX"},
+        {0x0010000000000000ull, 0x8000000000000000ull, 0x3C01, "DBL_MIN (menor normal)"},
+        {0x000FFFFFFFFFFFFFull, 0xFFFFFFFFFFFFF000ull, 0x3C00, "maior denormal"},
+        {0x0008000000000000ull, 0x8000000000000000ull, 0x3C00, "denormal 2^-1023"},
+        {0x0000000000000001ull, 0x8000000000000000ull, 0x3BCD, "menor denormal 2^-1074"},
+        {0x8000000000000003ull, 0xC000000000000000ull, 0xBBCE, "-3·2^-1074"},
+        {0x0000000000000005ull, 0xA000000000000000ull, 0x3BCF, "5·2^-1074"},
+        {0x7FF0000000000000ull, 0x8000000000000000ull, 0x7FFF, "+inf"},
+        {0xFFF0000000000000ull, 0x8000000000000000ull, 0xFFFF, "-inf"},
+        {0x7FF8000000000000ull, 0xC000000000000000ull, 0x7FFF, "QNaN"},
+        {0xFFF8000000000000ull, 0xC000000000000000ull, 0xFFFF, "QNaN indefinido → real indefinido"},
+        {0x7FF8000000000001ull, 0xC000000000000800ull, 0x7FFF, "QNaN com payload"},
+        {0x7FF0000000000001ull, 0xC000000000000800ull, 0x7FFF, "SNaN → aquietado, payload preservado"},
+        {0xFFF4000000000000ull, 0xE000000000000000ull, 0xFFFF, "SNaN negativo"},
+        {0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFF800ull, 0x7FFF, "NaN com fração cheia"},
+    };
+    for (const F80Case &c : cases) {
+        const ScF80 v = sc_f64_to_f80(c.d);
+        if (v.mant != c.mant || v.se != c.se || v.pad[0] || v.pad[1] || v.pad[2])
+            std::fprintf(stderr, "  f80 [%s]: 0x%04x:%016" PRIx64 " (esperado 0x%04x:%016" PRIx64 ")\n", c.what, v.se, v.mant, c.se, c.mant);
+        CHECK_EQ(v.mant, c.mant);
+        CHECK_EQ(v.se, c.se);
+    }
+    // Ida e volta exata em todos os expoentes (normais e denormais) + 1M aleatórios.
+    Bulk b("f64→f80 ida e volta");
+    std::mt19937_64 rng(0x5C80F80);
+    auto one = [&](uint64_t d) {
+        const ScF80 v = sc_f64_to_f80(d);
+        const unsigned e = static_cast<unsigned>((d >> 52) & 0x7FF);
+        if (e == 0x7FF) return;
+        const bool normalized = v.mant == 0 || (v.mant >> 63) == 1; // bit inteiro explícito
+        if (!normalized || ref_f80_to_f64(v) != d) b.fail("0x%016" PRIx64 " → 0x%04x:%016" PRIx64, d, v.se, v.mant);
+        else b.ok();
+    };
+    for (uint64_t e = 0; e < 0x7FF; ++e)
+        for (uint64_t f : {0ull, 1ull, 0x000FFFFFFFFFFFFFull, 0x0008000000000000ull, 0x0000000080000001ull}) {
+            one((e << 52) | f);
+            one(0x8000000000000000ull | (e << 52) | f);
+        }
+    for (uint64_t k = 0; k < 64; ++k) one(1ull << k & 0x000FFFFFFFFFFFFFull); // denormais de 1 bit
+    for (int i = 0; i < 1000000; ++i) {
+        const uint64_t d = rng();
+        one(i % 4 == 0 ? (d & 0x800FFFFFFFFFFFFFull) : d); // 25% denormais
+    }
+}
+
+void test_x87_stack() {
+    CpuCtx c;
+    CHECK_EQ(c.x87_top, 0);
+    CHECK_EQ(c.x87_tag, 0);
+    // fld 1.5 → TOP 7, R7 ocupado
+    sc_fld_m64(&c, db(1.5));
+    CHECK_EQ(c.x87_top, 7);
+    CHECK_EQ(c.x87_tag, 0x80);
+    CHECK_EQ(sc_x87_get(&c, 0).mant, 0xC000000000000000ull);
+    CHECK_EQ(sc_x87_get(&c, 0).se, 0x3FFF);
+    // fldz → ST0 = +0, ST1 = 1.5
+    sc_fldz(&c);
+    CHECK_EQ(c.x87_top, 6);
+    CHECK_EQ(c.x87_tag, 0xC0);
+    CHECK_EQ(sc_x87_get(&c, 0).mant, 0);
+    CHECK_EQ(sc_x87_get(&c, 0).se, 0);
+    CHECK_EQ(sc_x87_get(&c, 1).se, 0x3FFF);
+    // fstp st(1): ST1 ← ST0 (+0), pop → ST0 = +0, pilha com 1 elemento
+    sc_fstp_sti(&c, 1);
+    CHECK_EQ(c.x87_top, 7);
+    CHECK_EQ(c.x87_tag, 0x80);
+    CHECK_EQ(sc_x87_get(&c, 0).mant, 0);
+    CHECK_EQ(sc_x87_get(&c, 0).se, 0);
+    // fstp st(0): só desempilha
+    sc_fstp_sti(&c, 0);
+    CHECK_EQ(c.x87_top, 0);
+    CHECK_EQ(c.x87_tag, 0);
+    // esvaziamento: ST0 vazio → real indefinido (IM mascarado)
+    CHECK_EQ(sc_x87_get(&c, 0).mant, SC_F80_INDEFINITE_MANT);
+    CHECK_EQ(sc_x87_get(&c, 0).se, SC_F80_INDEFINITE_SE);
+    sc_fstp_sti(&c, 3); // ST3 ← indefinido, pop de vazio
+    CHECK_EQ(c.x87_top, 1);
+    CHECK_EQ(c.x87_tag, 0x08); // R(0+3) = R3 marcado ocupado
+    c = CpuCtx{};
+    // estouro: 8 empilhamentos ocupam R0..R7; o 9º grava o real indefinido
+    for (int i = 0; i < 8; ++i) sc_fld_m64(&c, db(static_cast<double>(i + 1)));
+    CHECK_EQ(c.x87_tag, 0xFF);
+    CHECK_EQ(c.x87_top, 0);
+    CHECK_EQ(sc_x87_get(&c, 0).se, 0x4002); // 8.0
+    CHECK_EQ(sc_x87_get(&c, 7).se, 0x3FFF); // 1.0
+    sc_fldz(&c);
+    CHECK_EQ(c.x87_top, 7);
+    CHECK_EQ(sc_x87_get(&c, 0).mant, SC_F80_INDEFINITE_MANT);
+    CHECK_EQ(sc_x87_get(&c, 0).se, SC_F80_INDEFINITE_SE);
+    // a sequência real de VscanfCore (%Lf): fld m64; fstp m80; fldz; fstp st(0) → pilha vazia
+    c = CpuCtx{};
+    alignas(16) uint8_t mem[32] = {};
+    const uint64_t x = db(-123.456);
+    std::memcpy(mem, &x, 8);
+    sc_fld_m64(&c, sc_load64(addr_of(mem)));
+    const ScF80 st0 = sc_x87_get(&c, 0);
+    sc_store64(addr_of(mem + 16), st0.mant);
+    sc_store16(addr_of(mem + 24), st0.se);
+    sc_x87_pop(&c);
+    sc_fldz(&c);
+    sc_fstp_sti(&c, 0);
+    CHECK_EQ(c.x87_top, 0);
+    CHECK_EQ(c.x87_tag, 0);
+    // −123.456 = −1,929 · 2^6 → se = 0xC005; significando 0xF6E978D4FDF3B800 (double 0x405EDD2F1A9FBE77)
+    uint64_t mant = 0;
+    std::memcpy(&mant, mem + 16, 8);
+    CHECK_EQ(mant, 0xF6E978D4FDF3B800ull);
+    CHECK_EQ(mem[24], 0x05);
+    CHECK_EQ(mem[25], 0xC0);
+    CHECK_EQ(mem[26], 0); // só 10 bytes escritos
+}
+
+// ================================================================================================
+// sc_lift_ops.h — MMX (mm0..mm7 como uint64_t), D2
+// ================================================================================================
+
+void test_mmx() {
+    // vetores fixos
+    CHECK_EQ(sc_mmx_pminub(0x00FF7F8001FE1080ull, 0xFF00807F02FD2070ull), 0x00007F7F01FD1070ull);
+    CHECK_EQ(sc_mmx_pmaxub(0x00FF7F8001FE1080ull, 0xFF00807F02FD2070ull), 0xFFFF808002FE2080ull);
+    CHECK_EQ(sc_mmx_paddw(0xFFFF7FFF00010000ull, 0x0001000100020000ull), 0x0000800000030000ull);
+    // packsswb: words de a (0..3) e de b (0..3) → bytes com saturação com sinal
+    CHECK_EQ(sc_mmx_packsswb(0x8000007F0080FF80ull, 0x7FFFFF7F0001FFFFull), 0x7F8001FF807F7F80ull);
+    // packuswb: saturação sem sinal a partir de word com sinal
+    CHECK_EQ(sc_mmx_packuswb(0x8000007F0100FF80ull, 0x7FFF00FF0001FFFFull), 0xFFFF0100007FFF00ull);
+    CHECK_EQ(sc_mmx_punpcklbw(0x8877665544332211ull, 0xFFEEDDCCBBAA9988ull), 0xBB44AA3399228811ull);
+    CHECK_EQ(sc_mmx_punpckhbw(0x8877665544332211ull, 0xFFEEDDCCBBAA9988ull), 0xFF88EE77DD66CC55ull);
+    CHECK_EQ(sc_mmx_punpckhdq(0x8877665544332211ull, 0xFFEEDDCCBBAA9988ull), 0xFFEEDDCC88776655ull);
+    // punpcklbw mm, m32: só os 32 bits baixos da fonte importam
+    CHECK_EQ(sc_mmx_punpcklbw(0x8877665544332211ull, 0x00000000BBAA9988ull), sc_mmx_punpcklbw(0x8877665544332211ull, 0x12345678BBAA9988ull));
+    // unpack com zero (UnpackBlock_MMX do VP6): bytes → words
+    CHECK_EQ(sc_mmx_punpcklbw(0x0807060504030201ull, 0), 0x0004000300020001ull);
+    CHECK_EQ(sc_mmx_punpckhbw(0x0807060504030201ull, 0), 0x0008000700060005ull);
+    // Referência cruzada com as versões XMM (já validadas no teste por instrução da Fase 2).
+    Bulk b("MMX vs XMM");
+    std::mt19937_64 rng(0x5C33);
+    for (int i = 0; i < 200000; ++i) {
+        uint64_t a = rng(), c = rng();
+        if (i % 3 == 0) a &= 0x00FF00FF80FF7F00ull; // valores de borda para a saturação
+        if (i % 5 == 0) c |= 0x8000800000000000ull;
+        const ScXmm xa = sc_xmm_u64x2(a, 0), xc = sc_xmm_u64x2(c, 0), xac = sc_xmm_u64x2(a, c);
+        const bool ok = sc_mmx_pminub(a, c) == sc_xu64(sc_pminub(xa, xc), 0) && sc_mmx_pmaxub(a, c) == sc_xu64(sc_pmaxub(xa, xc), 0) &&
+                        sc_mmx_paddw(a, c) == sc_xu64(sc_paddw(xa, xc), 0) &&
+                        sc_mmx_packsswb(a, c) == sc_xu64(sc_packsswb(xac, xac), 0) &&
+                        sc_mmx_packuswb(a, c) == sc_xu64(sc_packuswb(xac, xac), 0) &&
+                        sc_mmx_punpcklbw(a, c) == sc_xu64(sc_punpcklbw(xa, xc), 0) &&
+                        sc_mmx_punpckhbw(a, c) == sc_xu64(sc_punpcklbw(xa, xc), 1) &&
+                        sc_mmx_punpckhdq(a, c) == sc_xu64(sc_punpckldq(xa, xc), 1) && (a ^ c) == sc_xu64(sc_pxor(xa, xc), 0);
+        if (ok) b.ok();
+        else b.fail("a=0x%016" PRIx64 " b=0x%016" PRIx64, a, c);
+    }
+}
+
+// ================================================================================================
+// sc_rcp_rsqrt.h / sc_fp.h — rcpss/rcpps/rsqrtss/rsqrtps (D2)
+// ================================================================================================
+
+uint32_t rcp_u(uint32_t u, uint32_t m = SC_MXCSR_DEFAULT) { return fb(sc_rcpss_f32(bf(u), m)); }
+uint32_t rsq_u(uint32_t u, uint32_t m = SC_MXCSR_DEFAULT) { return fb(sc_rsqrtss_f32(bf(u), m)); }
+
+void test_rcp_rsqrt_special() {
+    // Casos especiais do SDM (valem para qualquer tabela medida que siga o SDM; a Rosetta é
+    // conferida pela ferramenta de medição, entrada por entrada).
+    for (uint32_t m : SC_RCP_MODE_MXCSR) {
+        CHECK_EQ(rcp_u(0x00000000u, m), 0x7F800000u);
+        CHECK_EQ(rcp_u(0x80000000u, m), 0xFF800000u);
+        CHECK_EQ(rcp_u(0x7F800000u, m), 0x00000000u);
+        CHECK_EQ(rcp_u(0xFF800000u, m), 0x80000000u);
+        CHECK_EQ(rsq_u(0x00000000u, m), 0x7F800000u);
+        CHECK_EQ(rsq_u(0x80000000u, m), 0xFF800000u); // rsqrt(−0) = −∞
+        CHECK_EQ(rsq_u(0x7F800000u, m), 0x00000000u);
+    }
+    if (std::strcmp(SC_RCP_LUT_SOURCE, "analytic_sdm_placeholder") != 0) return;
+    for (uint32_t m : SC_RCP_MODE_MXCSR) {
+        CHECK_EQ(rsq_u(0xFF800000u, m), SC_QNAN_F32); // rsqrt(−∞)
+        CHECK_EQ(rsq_u(0xBF800000u, m), SC_QNAN_F32); // rsqrt(−1)
+        CHECK_EQ(rsq_u(0x80000001u, m), 0xFF800000u); // denormal negativo = −0 → −∞
+        CHECK_EQ(rcp_u(0x00000001u, m), 0x7F800000u); // denormal = 0 → ∞ (com ou sem DAZ)
+        CHECK_EQ(rcp_u(0x807FFFFFu, m), 0xFF800000u);
+        CHECK_EQ(rsq_u(0x007FFFFFu, m), 0x7F800000u);
+        CHECK_EQ(rcp_u(0x7F800001u, m), 0x7FC00001u); // SNaN → QNaN da fonte
+        CHECK_EQ(rcp_u(0xFFC12345u, m), 0xFFC12345u); // QNaN intacto
+        CHECK_EQ(rsq_u(0x7FA00000u, m), 0x7FE00000u);
+        CHECK_EQ(rsq_u(0xFF800001u, m), 0xFFC00001u);
+        CHECK_EQ(rcp_u(0x7F000000u, m), 0x00000000u); // 1/2^127 é tiny → +0 (com ou sem FTZ)
+        CHECK_EQ(rcp_u(0xFE800000u, m), 0x80800000u); // −1/2^126 = −FLT_MIN: normal, não tiny
+        CHECK_EQ(rcp_u(0xFF000000u, m), 0x80000000u); // −1/2^127 é tiny → −0
+        CHECK_EQ(rcp_u(0x7F7FFFFFu, m), 0x00000000u);
+    }
+    // Tabela analítica: valores de referência e erro relativo ≤ 1,5·2⁻¹² (limite da Intel).
+    CHECK_EQ(rcp_u(fb(1.0f)), 0x3F800000u);
+    CHECK_EQ(rcp_u(fb(2.0f)), 0x3F000000u);
+    CHECK_EQ(rcp_u(fb(-4.0f)), 0xBE800000u);
+    CHECK_EQ(rsq_u(fb(4.0f)), 0x3F000000u);
+    Bulk b("rcp/rsqrt analítico: erro ≤ 1,5·2⁻¹², escala por expoente e só 12 bits altos");
+    const double lim = 1.5 * std::ldexp(1.0, -12);
+    for (uint32_t e : {127u, 128u}) {
+        for (uint32_t f = 0; f < (1u << 23); ++f) {
+            const uint32_t u = (e << 23) | f;
+            const double x = bf(u);
+            const double r1 = bf(rcp_u(u)), r2 = bf(rsq_u(u));
+            const double e1 = std::fabs(r1 * x - 1.0), e2 = std::fabs(r2 * std::sqrt(x) - 1.0);
+            const uint32_t g = u & ~((1u << 11) - 1); // mesmo grupo de 12 bits altos
+            const bool same = rcp_u(u) == rcp_u(g) && rsq_u(u) == rsq_u(g);
+            if (e1 <= lim && e2 <= lim && same) b.ok();
+            else b.fail("u=0x%08" PRIx32 " rcp=0x%08" PRIx32 " (%.3g) rsqrt=0x%08" PRIx32 " (%.3g)", u, rcp_u(u), e1, rsq_u(u), e2);
+        }
+    }
+    std::mt19937 rng(0x5C9C);
+    for (int i = 0; i < 1000000; ++i) {
+        const uint32_t f = rng() & 0x007FFFFFu;
+        const uint32_t e = 1 + rng() % 252; // resultados normais em rcp
+        const uint32_t u = (e << 23) | f;
+        // rcp(x·2^k) = rcp(x)·2^−k; rsqrt(x·4^k) = rsqrt(x)·2^−k
+        const uint32_t base = (127u << 23) | f;
+        const int32_t sh = static_cast<int32_t>(e) - 127;
+        const uint32_t want_r = static_cast<uint32_t>(static_cast<int32_t>(rcp_u(base)) - sh * (1 << 23));
+        const uint32_t pb = (static_cast<uint32_t>(sh) & 1u) ? 128u : 127u;
+        const uint32_t want_s = static_cast<uint32_t>(static_cast<int32_t>(rsq_u((pb << 23) | f)) - ((sh - static_cast<int32_t>(pb - 127)) / 2) * (1 << 23));
+        if (rcp_u(u) == want_r && rsq_u(u) == want_s && rcp_u(u | 0x80000000u) == (want_r | 0x80000000u)) b.ok();
+        else b.fail("escala u=0x%08" PRIx32, u);
+    }
+}
+
+void test_rcp_rsqrt_model() {
+    // Mecânica do modelo (independente da tabela gerada): LUT de 2 bits, exceções, políticas
+    // "como valor" / "denormal truncado" / NaN fixo — o que uma tabela medida pode usar.
+    static const uint32_t lut_r[4] = {0x3F7F0000u, 0x3F4C0000u, 0x3F2A0000u, 0x3F120000u};
+    static const uint32_t lut_s[8] = {0x3F7E0000u, 0x3F650000u, 0x3F520000u, 0x3F440000u,
+                                      0x3F350000u, 0x3F220000u, 0x3F150000u, 0x3F0A0000u};
+    static const ScRcpRun runs[] = {
+        {0u, 0x40400000u, 0x404FFFFFu, 0x12345678u}, // 3.0..3.25 no modo 0
+        {2u, 0x3F800000u, 0x3F800000u, 0x0BADF00Du}, // 1.0 só no modo FTZ
+        {4u, 0u, 0u, 0u},
+    };
+    ScRcpModel r{};
+    r.kind = SC_RCP_KIND_RCP;
+    r.bits = 2;
+    r.nan_mode = SC_RCP_NAN_FIXED;
+    r.nan_fixed = 0x7FC00000u;
+    r.neg_out = 0;
+    r.den_in[0] = r.den_in[2] = SC_RCP_DEN_AS_VALUE; // sem DAZ: denormal como valor
+    r.tiny_out[0] = r.tiny_out[1] = SC_RCP_TINY_DENORMAL_TRUNC; // sem FTZ: denormal truncado
+    r.lut = lut_r;
+    r.runs = runs;
+    r.nruns = 2;
+    auto ev = [](const ScRcpModel &m, uint32_t u, uint32_t mx) { return sc_rcp_model_eval(m, u, mx); };
+    CHECK_EQ(sc_rcp_mode(0x1F80u), 0u);
+    CHECK_EQ(sc_rcp_mode(0x1FC0u), 1u);
+    CHECK_EQ(sc_rcp_mode(0x9F80u), 2u);
+    CHECK_EQ(sc_rcp_mode(0x9FC0u), 3u);
+    CHECK_EQ(ev(r, 0x3F800000u, 0x1F80u), 0x3F7F0000u);         // 1.0 → lut[0]
+    CHECK_EQ(ev(r, 0x3F800000u, 0x9F80u), 0x0BADF00Du);         // exceção do modo 2
+    CHECK_EQ(ev(r, 0x3FA00000u, 0x1F80u), 0x3F4C0000u);         // 1.25 → lut[1]
+    CHECK_EQ(ev(r, 0x40200000u, 0x1F80u), 0x3ECC0000u);         // 2.5 → lut[1]·2^-1
+    CHECK_EQ(ev(r, 0x40400000u, 0x1F80u), 0x12345678u);         // exceção (início)
+    CHECK_EQ(ev(r, 0x404FFFFFu, 0x1F80u), 0x12345678u);         // exceção (fim)
+    CHECK_EQ(ev(r, 0x40500000u, 0x1F80u), 0x3EAA0000u);         // fora da faixa: 3.25 → lut[2]·2^-1
+    CHECK_EQ(ev(r, 0x40400000u, 0x9F80u), 0x3EAA0000u);         // exceção só vale no modo 0
+    CHECK_EQ(ev(r, 0x7F800001u, 0x1F80u), 0x7FC00000u);         // NaN fixo
+    CHECK_EQ(ev(r, 0xC0000000u, 0x1F80u), 0xBEFF0000u);         // −2 → −lut[0]·2^-1
+    // tiny: 2^126·1.0 → e_out = 126 − 126 = 0 → truncado: (1.f) >> 1
+    CHECK_EQ(ev(r, 0x7E800000u, 0x1F80u), (0x00800000u | 0x7F0000u) >> 1);
+    CHECK_EQ(ev(r, 0x7F000000u, 0x1F80u), (0x00800000u | 0x7F0000u) >> 2);
+    CHECK_EQ(ev(r, 0x7E800000u, 0x9F80u), 0u);                  // modo FTZ: flush
+    // denormal como valor: 2^-149 → E = -22; rcp = lut[0] · 2^149 → estoura → +∞
+    CHECK_EQ(ev(r, 0x00000001u, 0x1F80u), 0x7F800000u);
+    // 0x00200000 = 2^-128: normalizado 1.0·2^-128 (E = −1) → lut[0]·2^128 → expoente 126 + 128 = 254
+    CHECK_EQ(ev(r, 0x00200000u, 0x1F80u), (254u << 23) | 0x7F0000u);
+    CHECK_EQ(ev(r, 0x00200000u, 0x1FC0u), 0x7F800000u);         // modo DAZ: como zero → +∞
+    ScRcpModel s = r;
+    s.kind = SC_RCP_KIND_RSQRT;
+    s.lut = lut_s;
+    s.neg_out = 0xFFC00000u;
+    s.nruns = 0;
+    CHECK_EQ(ev(s, 0x3F800000u, 0x1F80u), 0x3F7E0000u);         // 1.0 → lut[0]
+    CHECK_EQ(ev(s, 0x40000000u, 0x1F80u), 0x3F350000u);         // 2.0 → lut[4] (paridade 1)
+    CHECK_EQ(ev(s, 0x40800000u, 0x1F80u), 0x3EFE0000u);         // 4.0 → lut[0]·2^-1
+    CHECK_EQ(ev(s, 0x3F000000u, 0x1F80u), 0x3FB50000u);         // 0.5 = 2·2^-2 → lut[4]·2
+    CHECK_EQ(ev(s, 0xBF800000u, 0x1F80u), 0xFFC00000u);         // negativo
+    CHECK_EQ(ev(s, 0xFF800000u, 0x1F80u), 0xFFC00000u);         // −∞
+    CHECK_EQ(ev(s, 0x80000000u, 0x1F80u), 0xFF800000u);         // −0 → −∞
+    // denormal como valor: 2^-148 (0x2) → E = -21, paridade de −148 = 0 → lut[0]·2^74
+    CHECK_EQ(ev(s, 0x00000002u, 0x1F80u), ((126u + 74u) << 23) | 0x7E0000u);
+    CHECK_EQ(ev(s, 0x80000002u, 0x1F80u), 0xFFC00000u);         // denormal negativo como valor
+    // empacotadas = escalar por lane
+    const ScXmm x = sc_xmm_u64x2(0x40000000BF800000ull, 0x7F80000000000001ull);
+    const ScXmm pr = sc_rcpps(x, 0x1F80u), ps = sc_rsqrtps(x, 0x9FC0u);
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK_EQ(sc_xu32(pr, i), rcp_u(sc_xu32(x, i), 0x1F80u));
+        CHECK_EQ(sc_xu32(ps, i), rsq_u(sc_xu32(x, i), 0x9FC0u));
+    }
+}
+
+// ================================================================================================
 // sc_flags.h — referência independente (aritmética larga com sinal / simulação bit a bit)
 // ================================================================================================
 
@@ -1681,6 +2004,11 @@ int main(int argc, char **argv) {
     test_fp_daz();
     test_fp_nan_minmax();
     test_fp_cvt_cmp();
+    test_f80();
+    test_x87_stack();
+    test_mmx();
+    test_rcp_rsqrt_special();
+    test_rcp_rsqrt_model();
     test_flags();
 #if defined(__x86_64__)
     test_x86_flags();

@@ -5,6 +5,11 @@
 //! tail calls / stubs (compila), famílias irmãs (compila e executa uma amostra).
 //! Reais (se `SimCitysub` + `out/phase1` existirem): cobertura 188/188 das formas de 99% e
 //! `EA::StdC::FNV1`/`EA::StdC::CRC32` ponta a ponta em arm64.
+//!
+//! Fase 3, Etapa 1: as 25 formas restantes (MMX, x87 soft-f80, rcp/rsqrt) levantadas, compiladas
+//! e executadas em arm64 (x86_64: só compila); `_UnpackBlock_MMX`/`_ReconBlock_MMX` (VP6) reais
+//! ponta a ponta; `VscanfCore` (as 24 instruções x87); cobertura 673/673 e 128.474/128.474
+//! funções sem instrução não suportada.
 
 use iced_x86::Instruction;
 use sc_recomp::lift::cfg;
@@ -780,4 +785,365 @@ int main() {{
     let out = build_run(&tmp("fnv_crc_e2e"), &tu, &harness, &srcs, &["-arch", "arm64"]);
     assert!(out.contains("54 verificações, OK"), "{out}");
     eprintln!("{}", out.trim());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fase 3, Etapa 1: MMX, x87 soft-f80 e rcp/rsqrt (as 25 formas que faltavam para 673/673)
+// ---------------------------------------------------------------------------------------------
+
+/// Levanta cada instrução de `list` (uma por slot de 16 B) isoladamente.
+fn lift_list(list: &[&[u8]]) -> (Program, Vec<lift::LiftedFn>, Vec<String>) {
+    let mut code = Vec::new();
+    for b in list {
+        let mut s = b.to_vec();
+        s.resize(16, 0x90);
+        code.extend(s);
+    }
+    let p = one(&code);
+    let mut fns = Vec::new();
+    let mut forms = Vec::new();
+    for i in 0..list.len() {
+        let a = BASE + 16 * i as u64;
+        let ins = decode_at(&p, a);
+        forms.push(coverage::form_of(&ins));
+        let f = lift::lift_isolated(&p, &ins, &format!("sc_insn_{a:x}")).unwrap_or_else(|e| panic!("{}: {e}", coverage::form_of(&ins)));
+        fns.push(f);
+    }
+    (p, fns, forms)
+}
+
+#[test]
+fn mmx_x87_rcp_rsqrt_levantam_compilam_e_executam() {
+    let list: &[&[u8]] = &[
+        &[0x0F, 0x77],                   // 0  emms
+        &[0x0F, 0x6F, 0x06],             // 1  movq mm0, [rsi]
+        &[0x0F, 0x6F, 0xD0],             // 2  movq mm2, mm0
+        &[0x0F, 0x7F, 0x07],             // 3  movq [rdi], mm0
+        &[0x0F, 0x7F, 0xD9],             // 4  movq mm1, mm3 (0F 7F, forma registrador)
+        &[0x0F, 0x7E, 0x07],             // 5  movd [rdi], mm0
+        &[0x0F, 0x7E, 0xC8],             // 6  movd eax, mm1
+        &[0x0F, 0xDA, 0xC1],             // 7  pminub mm0, mm1
+        &[0x0F, 0xDE, 0xCA],             // 8  pmaxub mm1, mm2
+        &[0x0F, 0xDE, 0x0E],             // 9  pmaxub mm1, [rsi]
+        &[0x0F, 0xEF, 0xFF],             // 10 pxor mm7, mm7
+        &[0x0F, 0xEB, 0xC1],             // 11 por mm0, mm1
+        &[0x0F, 0xFD, 0xC1],             // 12 paddw mm0, mm1
+        &[0x0F, 0x63, 0x56, 0x08],       // 13 packsswb mm2, [rsi+8]
+        &[0x0F, 0x67, 0xC2],             // 14 packuswb mm0, mm2
+        &[0x0F, 0x6A, 0xD0],             // 15 punpckhdq mm2, mm0
+        &[0x0F, 0x68, 0xD7],             // 16 punpckhbw mm2, mm7
+        &[0x0F, 0x60, 0xC7],             // 17 punpcklbw mm0, mm7
+        &[0x0F, 0x60, 0x06],             // 18 punpcklbw mm0, [rsi] (m32)
+        &[0x67, 0x0F, 0x7E, 0x00],       // 19 movd [eax], mm0 (endereço de 32 bits)
+        &[0xDD, 0x06],                   // 20 fld qword ptr [rsi]
+        &[0xD9, 0xEE],                   // 21 fldz
+        &[0xDB, 0x3F],                   // 22 fstp tbyte ptr [rdi]
+        &[0xDD, 0xD8],                   // 23 fstp st(0)
+        &[0xDD, 0xD9],                   // 24 fstp st(1)
+        &[0x0F, 0x53, 0xC1],             // 25 rcpps xmm0, xmm1
+        &[0x0F, 0x53, 0x06],             // 26 rcpps xmm0, [rsi]
+        &[0x0F, 0x52, 0xC1],             // 27 rsqrtps xmm0, xmm1
+        &[0x0F, 0x52, 0x06],             // 28 rsqrtps xmm0, [rsi]
+        &[0xF3, 0x0F, 0x52, 0xC1],       // 29 rsqrtss xmm0, xmm1
+        &[0xF3, 0x0F, 0x53, 0xC1],       // 30 rcpss xmm0, xmm1
+        &[0x67, 0x0F, 0x63, 0x50, 0x08], // 31 packsswb mm2, [eax+8]
+        &[0xA5],                         // 32 movsd (string; fora dos vetores do runner)
+        &[0x48, 0xA5],                   // 33 movsq
+        &[0xF3, 0xA5],                   // 34 rep movsd
+    ];
+    let (_p, fns, forms) = lift_list(list);
+    // As 25 formas novas do SimCitysub estão todas aqui.
+    let want = [
+        "Emms",
+        "Movq_mm_mmm64/m",
+        "Movq_mmm64_mm/m",
+        "Movq_mm_mmm64",
+        "Movd_rm32_mm/m",
+        "Pminub_mm_mmm64",
+        "Pmaxub_mm_mmm64",
+        "Pmaxub_mm_mmm64/m",
+        "Pxor_mm_mmm64",
+        "Por_mm_mmm64",
+        "Paddw_mm_mmm64",
+        "Packsswb_mm_mmm64/m",
+        "Packuswb_mm_mmm64",
+        "Punpckhdq_mm_mmm64",
+        "Punpckhbw_mm_mmm64",
+        "Punpcklbw_mm_mmm32",
+        "Fld_m64fp/m",
+        "Fldz",
+        "Fstp_m80fp/m",
+        "Fstp_sti",
+        "Rsqrtss_xmm_xmmm32",
+        "Rsqrtps_xmm_xmmm128",
+        "Rsqrtps_xmm_xmmm128/m",
+        "Rcpps_xmm_xmmm128",
+        "Rcpps_xmm_xmmm128/m",
+    ];
+    for w in want {
+        assert!(forms.iter().any(|f| f == w), "forma {w} ausente da lista: {forms:?}");
+    }
+    // Endereço de 32 bits (0x67): truncado como no x86.
+    assert!(fns[19].code.contains("static_cast<uint64_t>(static_cast<uint32_t>(ctx->rax))"), "{}", fns[19].code);
+    assert!(fns[31].code.contains("static_cast<uint64_t>(static_cast<uint32_t>(ctx->rax + 0x8ull))"), "{}", fns[31].code);
+    assert!(fns[0].code.contains("emms: no-op"));
+    if !have_clang() {
+        return;
+    }
+    let s = |i: usize| format!("sc_insn_{:x}", BASE + 16 * i as u64);
+    let mut body = String::new();
+    let mut case = |setup: &str, sym: String, check: &str| {
+        body.push_str(&format!(
+            "    {{ CpuCtx c; c.rsp = (uint64_t)(uintptr_t)(stack + 2048); c.rsi = (uint64_t)(uintptr_t)src; c.rdi = (uint64_t)(uintptr_t)dst; std::memset(dst, 0xEE, sizeof dst); {setup} {sym}(&c); {check} }}\n"
+        ));
+    };
+    // ---- MMX ----
+    case("c.mm[3] = 0x1122334455667788ull;", s(0), "CHECK_EQ(c.mm[3], 0x1122334455667788ull); CHECK_EQ(c.rip, (uint64_t)(uintptr_t)c.image_base_host + 0x1002ull);");
+    case("", s(1), "CHECK_EQ(c.mm[0], 0x8877665544332211ull);");
+    case("c.mm[0] = 0xA1B2C3D4E5F60718ull; c.mm[2] = 1;", s(2), "CHECK_EQ(c.mm[2], 0xA1B2C3D4E5F60718ull);");
+    case("c.mm[0] = 0x0102030405060708ull;", s(3), "uint64_t v; std::memcpy(&v, dst, 8); CHECK_EQ(v, 0x0102030405060708ull); CHECK_EQ(dst[8], 0xEE);");
+    case("c.mm[3] = 0xCAFEull; c.mm[1] = 7;", s(4), "CHECK_EQ(c.mm[1], 0xCAFEull);");
+    case("c.mm[0] = 0x0102030405060708ull;", s(5), "uint32_t v; std::memcpy(&v, dst, 4); CHECK_EQ(v, 0x05060708u); CHECK_EQ(dst[4], 0xEE);");
+    case("c.mm[1] = 0x89ABCDEF01234567ull; c.rax = ~0ull;", s(6), "CHECK_EQ(c.rax, 0x01234567ull);");
+    case("c.mm[0] = 0x00FF7F8001FE1080ull; c.mm[1] = 0xFF00807F02FD2070ull;", s(7), "CHECK_EQ(c.mm[0], 0x00007F7F01FD1070ull);");
+    case("c.mm[1] = 0x00FF7F8001FE1080ull; c.mm[2] = 0xFF00807F02FD2070ull;", s(8), "CHECK_EQ(c.mm[1], 0xFFFF808002FE2080ull);");
+    case("c.mm[1] = 0x0000000000000000ull;", s(9), "CHECK_EQ(c.mm[1], 0x8877665544332211ull);");
+    case("c.mm[7] = 0x123456789ull;", s(10), "CHECK_EQ(c.mm[7], 0);");
+    case("c.mm[0] = 0xF0F0000000000001ull; c.mm[1] = 0x0F0F000000000100ull;", s(11), "CHECK_EQ(c.mm[0], 0xFFFF000000000101ull);");
+    case("c.mm[0] = 0xFFFF7FFF00010000ull; c.mm[1] = 0x0001000100020000ull;", s(12), "CHECK_EQ(c.mm[0], 0x0000800000030000ull);");
+    // src+8 = words 0xFF80 (−128), 0x0080 (128), 0x007F, 0x8000 → bytes 4..7; mm2 → bytes 0..3
+    case("c.mm[2] = 0x7FFFFF7F0001FFFFull;", s(13), "CHECK_EQ(c.mm[2], 0x807F7F807F8001FFull);");
+    case("c.mm[0] = 0x8000007F0100FF80ull; c.mm[2] = 0x7FFF00FF0001FFFFull;", s(14), "CHECK_EQ(c.mm[0], 0xFFFF0100007FFF00ull);");
+    case("c.mm[2] = 0x8877665544332211ull; c.mm[0] = 0xFFEEDDCCBBAA9988ull;", s(15), "CHECK_EQ(c.mm[2], 0xFFEEDDCC88776655ull);");
+    case("c.mm[2] = 0x0807060504030201ull; c.mm[7] = 0;", s(16), "CHECK_EQ(c.mm[2], 0x0008000700060005ull);");
+    case("c.mm[0] = 0x0807060504030201ull; c.mm[7] = 0;", s(17), "CHECK_EQ(c.mm[0], 0x0004000300020001ull);");
+    // m32: só src[0..3] (11 22 33 44) entram; src[4..] tem outro conteúdo
+    case("c.mm[0] = 0xA0A0A0A0B0B1B2B3ull;", s(18), "CHECK_EQ(c.mm[0], 0x44B033B122B211B3ull);");
+    // ---- x87 soft-f80 ----
+    case(
+        "const double d = -123.456; std::memcpy(src, &d, 8);",
+        s(20),
+        "CHECK_EQ(c.x87_top, 7); CHECK_EQ(c.x87_tag, 0x80); CHECK_EQ(c.x87_st[7].mant, 0xF6E978D4FDF3B800ull); CHECK_EQ(c.x87_st[7].se, 0xC005);",
+    );
+    case(
+        "const uint64_t snan = 0x7FF0000000000001ull; std::memcpy(src, &snan, 8);",
+        s(20),
+        "CHECK_EQ(c.x87_st[7].mant, 0xC000000000000800ull); CHECK_EQ(c.x87_st[7].se, 0x7FFF);",
+    );
+    case(
+        "const uint64_t den = 0x0000000000000001ull; std::memcpy(src, &den, 8);",
+        s(20),
+        "CHECK_EQ(c.x87_st[7].mant, 0x8000000000000000ull); CHECK_EQ(c.x87_st[7].se, 0x3BCD);",
+    );
+    case("", s(21), "CHECK_EQ(c.x87_top, 7); CHECK_EQ(c.x87_tag, 0x80); CHECK_EQ(c.x87_st[7].mant, 0); CHECK_EQ(c.x87_st[7].se, 0);");
+    // fld [rsi] → fstp tbyte [rdi]: 10 bytes exatos, pilha volta a vazia, byte 10 intocado
+    case(
+        &format!("const double d = -123.456; std::memcpy(src, &d, 8); {}(&c);", s(20)),
+        s(22),
+        "static const uint8_t want[11] = {0x00, 0xB8, 0xF3, 0xFD, 0xD4, 0x78, 0xE9, 0xF6, 0x05, 0xC0, 0xEE}; \
+         for (int i = 0; i < 11; ++i) CHECK_EQ(dst[i], want[i]); CHECK_EQ(c.x87_top, 0); CHECK_EQ(c.x87_tag, 0);",
+    );
+    // fstp tbyte com a pilha vazia: real indefinido (FFFF C000000000000000)
+    case(
+        "",
+        s(22),
+        "static const uint8_t want[10] = {0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0xFF}; for (int i = 0; i < 10; ++i) CHECK_EQ(dst[i], want[i]); CHECK_EQ(c.x87_top, 1);",
+    );
+    // fldz; fstp st(0) (fim do %Lf em VscanfCore) → pilha vazia
+    case(&format!("{}(&c);", s(21)), s(23), "CHECK_EQ(c.x87_top, 0); CHECK_EQ(c.x87_tag, 0);");
+    // fld 1.0; fldz; fstp st(1) → ST0 = +0 (ST1 recebeu o 0 e virou o topo)
+    case(
+        &format!("const double d = 1.0; std::memcpy(src, &d, 8); {}(&c); {}(&c);", s(20), s(21)),
+        s(24),
+        "CHECK_EQ(c.x87_top, 7); CHECK_EQ(c.x87_tag, 0x80); CHECK_EQ(c.x87_st[7].mant, 0); CHECK_EQ(c.x87_st[7].se, 0);",
+    );
+    // ---- rcp / rsqrt: fiação do lifter (valores = runtime; especiais do SDM conferidos) ----
+    let lanes = "c.xmm[1] = sc_xmm_u64x2(0x400000003F800000ull, 0x7F80000080000000ull); c.xmm[0] = sc_xmm_u64x2(~0ull, ~0ull);";
+    case(
+        lanes,
+        s(25),
+        "CHECK_EQ(sc_xu32(c.xmm[0], 0), sc_f32_bits(sc_rcpss_f32(1.0f, 0x1F80u))); CHECK_EQ(sc_xu32(c.xmm[0], 1), sc_f32_bits(sc_rcpss_f32(2.0f, 0x1F80u))); \
+         CHECK_EQ(sc_xu32(c.xmm[0], 2), 0xFF800000u); CHECK_EQ(sc_xu32(c.xmm[0], 3), 0u);",
+    );
+    case(
+        "const float f[4] = {4.0f, 0.25f, -0.0f, 0.0f}; std::memcpy(src, f, 16); c.mxcsr = 0x9F80u;",
+        s(26),
+        "CHECK_EQ(sc_xu32(c.xmm[0], 0), sc_f32_bits(sc_rcpss_f32(4.0f, 0x9F80u))); CHECK_EQ(sc_xu32(c.xmm[0], 2), 0xFF800000u); CHECK_EQ(sc_xu32(c.xmm[0], 3), 0x7F800000u);",
+    );
+    case(
+        lanes,
+        s(27),
+        "CHECK_EQ(sc_xu32(c.xmm[0], 0), sc_f32_bits(sc_rsqrtss_f32(1.0f, 0x1F80u))); CHECK_EQ(sc_xu32(c.xmm[0], 1), sc_f32_bits(sc_rsqrtss_f32(2.0f, 0x1F80u))); \
+         CHECK_EQ(sc_xu32(c.xmm[0], 2), 0xFF800000u); CHECK_EQ(sc_xu32(c.xmm[0], 3), 0u);",
+    );
+    case(
+        "const float f[4] = {4.0f, 16.0f, 0.0f, 1.0f}; std::memcpy(src, f, 16);",
+        s(28),
+        "CHECK_EQ(sc_xu32(c.xmm[0], 1), sc_f32_bits(sc_rsqrtss_f32(16.0f, 0x1F80u))); CHECK_EQ(sc_xu32(c.xmm[0], 2), 0x7F800000u);",
+    );
+    // escalares preservam as lanes 1..3 do destino
+    case(
+        "c.xmm[1] = sc_xmm_u64x2(0x40800000ull, 0); c.xmm[0] = sc_xmm_u64x2(0x1111111122222222ull, 0x3333333344444444ull);",
+        s(29),
+        "CHECK_EQ(sc_xu32(c.xmm[0], 0), sc_f32_bits(sc_rsqrtss_f32(4.0f, 0x1F80u))); CHECK_EQ(sc_xu32(c.xmm[0], 1), 0x11111111u); CHECK_EQ(sc_xu64(c.xmm[0], 1), 0x3333333344444444ull);",
+    );
+    case(
+        "c.xmm[1] = sc_xmm_u64x2(0xFF800000ull, 0); c.xmm[0] = sc_xmm_u64x2(0x1111111122222222ull, 0x3333333344444444ull);",
+        s(30),
+        "CHECK_EQ(sc_xu32(c.xmm[0], 0), 0x80000000u); CHECK_EQ(sc_xu32(c.xmm[0], 1), 0x11111111u); CHECK_EQ(sc_xu64(c.xmm[0], 1), 0x3333333344444444ull);",
+    );
+    // ---- string moves (Movsd_m32_m32 / Movsq_m64_m64); DF = 0 (ABI; o binário não tem `std`) ----
+    case("", s(32), "uint32_t v; std::memcpy(&v, dst, 4); CHECK_EQ(v, 0x44332211u); CHECK_EQ(dst[4], 0xEE); CHECK_EQ(c.rsi, (uint64_t)(uintptr_t)(src + 4)); CHECK_EQ(c.rdi, (uint64_t)(uintptr_t)(dst + 4));");
+    case("", s(33), "uint64_t v; std::memcpy(&v, dst, 8); CHECK_EQ(v, 0x8877665544332211ull); CHECK_EQ(dst[8], 0xEE); CHECK_EQ(c.rsi, (uint64_t)(uintptr_t)(src + 8)); CHECK_EQ(c.rdi, (uint64_t)(uintptr_t)(dst + 8));");
+    case("c.rcx = 3;", s(34), "CHECK_EQ(std::memcmp(dst, src, 12), 0); CHECK_EQ(dst[12], 0xEE); CHECK_EQ(c.rcx, 0); CHECK_EQ(c.rdi, (uint64_t)(uintptr_t)(dst + 12));");
+    let mut harness = String::from(HARNESS_PRELUDE);
+    for f in &fns {
+        harness.push_str(&format!("extern \"C\" void {}(CpuCtx *);\n", f.symbol));
+    }
+    harness.push_str(
+        "alignas(16) static uint8_t src[64] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x80, 0xFF, 0x80, 0x00, 0x7F, 0x00, 0x00, 0x80, 0xA5, 0xA5};\n\
+         alignas(16) static uint8_t dst[64];\nalignas(16) static uint8_t stack[4096];\nint main() {\n",
+    );
+    harness.push_str("    static const uint8_t src0[18] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x80, 0xFF, 0x80, 0x00, 0x7F, 0x00, 0x00, 0x80, 0xA5, 0xA5};\n");
+    harness.push_str(&body.replace("std::memset(dst, 0xEE, sizeof dst);", "std::memset(dst, 0xEE, sizeof dst); std::memcpy(src, src0, sizeof src0);"));
+    harness.push_str("    std::printf(\"%d verificações, %s\\n\", g_checks, g_fail ? \"FALHOU\" : \"OK\");\n    return g_fail;\n}\n");
+    let tu = lift::render_unit(&fns, "teste: MMX + x87 soft-f80 + rcp/rsqrt");
+    let arch: &[&str] = if cfg!(target_os = "macos") { &["-arch", "arm64"] } else { &[] };
+    if cfg!(target_arch = "aarch64") || !cfg!(target_os = "macos") {
+        let out = build_run(&tmp("fase3_familias"), &tu, &harness, &[], arch);
+        assert!(out.contains("OK"), "{out}");
+        eprintln!("{}", out.trim());
+    }
+    // x86_64 (alvo secundário): só compila (sem executar; a Rosetta não é usada aqui).
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let d = tmp("fase3_familias_x86_obj");
+        let p = d.join("lifted.cpp");
+        std::fs::write(&p, &tu).unwrap();
+        lift::compile::compile_object("clang++", &include_dir(), &p, &d.join("lifted.o"), &["-arch", "x86_64"]).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn vp6_mmx_reais_ponta_a_ponta_arm64() {
+    let Some((bin, db, fx)) = real_inputs() else { return };
+    const UNPACK: u64 = 0x100473c60; // _UnpackBlock_MMX (cai em UnpackBlock_Loop0, outra entrada → tail call)
+    const RECON: u64 = 0x100473cc0; // _ReconBlock_MMX
+    let p = Program::load(&bin, &db, &fx).unwrap();
+    assert_eq!(p.func_name(UNPACK), "_UnpackBlock_MMX");
+    assert_eq!(p.func_name(RECON), "_ReconBlock_MMX");
+    let fns = lift::lift_many(&p, &[UNPACK, RECON], true, &BTreeSet::new(), &LiftOptions::default()).unwrap();
+    let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"UnpackBlock_Loop0") && names.contains(&"ReconBlock_Loop1"), "{names:?}");
+    assert!(fns.iter().all(|f| f.unsupported.is_empty()));
+    let tu = lift::render_unit(&fns, "teste: VP6 MMX real");
+    assert!(tu.contains("sc_mmx_punpcklbw") && tu.contains("sc_mmx_packuswb") && tu.contains("sc_mmx_paddw"));
+    if !have_clang() || !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("teste nativo arm64: pulando neste host");
+        return;
+    }
+    let harness = format!(
+        r#"{HARNESS_PRELUDE}
+#include <random>
+extern "C" void sc_fn_100473c60(CpuCtx *ctx);
+extern "C" void sc_fn_100473cc0(CpuCtx *ctx);
+alignas(16) static uint8_t stack[8192];
+static uint8_t fake_image[16];
+int main() {{
+    std::mt19937 rng(0x5C6);
+    int bad = 0;
+    for (int it = 0; it < 2000; ++it) {{
+        const unsigned stride = 8 + (rng() % 40);
+        static uint8_t src[8 * 64];
+        static int16_t blk[64], a[64], b[64];
+        static uint8_t out[8 * 64], ref[8 * 64];
+        for (auto &x : src) x = (uint8_t)rng();
+        for (int i = 0; i < 64; ++i) {{ a[i] = (int16_t)(rng() % 700 - 200); b[i] = (int16_t)rng(); if (it % 7 == 0) b[i] = (int16_t)(rng() % 512 - 256); }}
+        // UnpackBlock_MMX(src, int16 dst[64], stride): bytes → words, 8 linhas
+        CpuCtx c; c.image_base_host = fake_image; c.rsp = (uint64_t)(uintptr_t)(stack + 4096);
+        c.rdi = (uint64_t)(uintptr_t)src; c.rsi = (uint64_t)(uintptr_t)blk; c.rdx = stride;
+        sc_push64(&c, kScGuestReturnSentinel); const uint64_t rsp0 = c.rsp + 8;
+        sc_fn_100473c60(&c);
+        CHECK_EQ(c.rsp, rsp0);
+        for (int r = 0; r < 8; ++r) for (int i = 0; i < 8; ++i) if (blk[r * 8 + i] != src[r * stride + i]) ++bad;
+        // ReconBlock_MMX(int16 a[64], int16 b[64], uint8 dst, stride): sat_u8(a + b) (soma de 16 bits modular)
+        std::memset(out, 0xEE, sizeof out); std::memset(ref, 0xEE, sizeof ref);
+        for (int r = 0; r < 8; ++r) for (int i = 0; i < 8; ++i) {{
+            const int16_t s = (int16_t)(uint16_t)((uint16_t)a[r * 8 + i] + (uint16_t)b[r * 8 + i]);
+            ref[r * stride + i] = (uint8_t)(s < 0 ? 0 : s > 255 ? 255 : s);
+        }}
+        CpuCtx d; d.image_base_host = fake_image; d.rsp = (uint64_t)(uintptr_t)(stack + 4096);
+        d.rdi = (uint64_t)(uintptr_t)a; d.rsi = (uint64_t)(uintptr_t)b; d.rdx = (uint64_t)(uintptr_t)out; d.rcx = stride;
+        sc_push64(&d, kScGuestReturnSentinel);
+        sc_fn_100473cc0(&d);
+        CHECK_EQ(d.rsp, rsp0);
+        if (std::memcmp(out, ref, sizeof out) != 0) ++bad;
+    }}
+    CHECK_EQ(bad, 0);
+    std::printf("%d verificações, %s\n", g_checks, g_fail ? "FALHOU" : "OK");
+    return g_fail;
+}}
+"#
+    );
+    let out = build_run(&tmp("vp6_mmx_e2e"), &tu, &harness, &[], &["-arch", "arm64"]);
+    assert!(out.contains("4001 verificações, OK"), "{out}");
+    eprintln!("{}", out.trim());
+}
+
+#[test]
+fn vscanfcore_x87_levanta_e_compila() {
+    let Some((bin, db, fx)) = real_inputs() else { return };
+    let p = Program::load(&bin, &db, &fx).unwrap();
+    // As três instâncias de EA::StdC::ScanfLocal::VscanfCore (char, wchar_t e char32_t): as 24
+    // instruções x87 do binário (8 em cada: fld m64, fldz, fstp m80 e 5 × fstp st(0)).
+    let addrs: Vec<u64> = p.funcs.keys().copied().filter(|&a| p.func_name(a).starts_with("__ZN2EA4StdC10ScanfLocal10VscanfCore")).collect();
+    assert_eq!(addrs.len(), 3, "{addrs:x?}");
+    assert!(addrs.contains(&0x1001bbdd0));
+    // Todas as 24 instruções x87 do binário (§2.6) estão nestas três funções e só usam st(0).
+    let mut by_form: std::collections::BTreeMap<String, usize> = Default::default();
+    for &a in &addrs {
+        let c = cfg::build(&p, a).unwrap();
+        for ins in c.insns.values() {
+            let f = coverage::form_of(ins);
+            if ins.cpuid_features().contains(&iced_x86::CpuidFeature::FPU) {
+                *by_form.entry(f).or_default() += 1;
+                if ins.code() == iced_x86::Code::Fstp_sti {
+                    assert_eq!(ins.op0_register(), iced_x86::Register::ST0, "fstp st(i) com i != 0 em 0x{:x}", ins.ip());
+                }
+            }
+        }
+    }
+    let n = |f: &str| by_form.get(f).copied().unwrap_or(0);
+    assert_eq!(by_form.values().sum::<usize>(), 24, "{by_form:?}");
+    assert_eq!((n("Fld_m64fp/m"), n("Fldz"), n("Fstp_m80fp/m"), n("Fstp_sti")), (3, 3, 3, 15), "{by_form:?}");
+    let fns = lift::lift_many(&p, &addrs, false, &BTreeSet::new(), &LiftOptions::default()).unwrap();
+    assert!(fns.iter().all(|f| f.unsupported.is_empty()));
+    let tu = lift::render_unit(&fns, "teste: VscanfCore (x87 soft-f80)");
+    let count = |s: &str| tu.matches(s).count();
+    assert_eq!((count("sc_fld_m64(ctx, "), count("sc_fldz(ctx);"), count("sc_fstp_sti(ctx, 0u);"), count("sc_x87_pop(ctx);")), (3, 3, 15, 3));
+    if have_clang() {
+        let d = tmp("vscanfcore");
+        let src = d.join("vscanf.cpp");
+        std::fs::write(&src, &tu).unwrap();
+        lift::compile::compile_object("clang++", &include_dir(), &src, &d.join("vscanf.o"), &[]).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn cobertura_673_formas_100_por_cento() {
+    let Some((bin, db, fx)) = real_inputs() else { return };
+    let forms = root().join("out/phase0/isa_forms.tsv");
+    let p = Program::load(&bin, &db, &fx).unwrap();
+    let cc = have_clang().then(|| coverage::CompileCfg { clang: "clang++".into(), include: include_dir() });
+    let r = coverage::run(&p, &forms, &tmp("coverage_all"), cc.as_ref(), (1, 1)).unwrap();
+    let bad: Vec<String> = r.forms.iter().filter_map(|f| f.error.as_ref().map(|e| format!("{}: {e}", f.form))).collect();
+    assert!(bad.is_empty(), "formas não suportadas:\n{}", bad.join("\n"));
+    assert_eq!((r.supported, r.forms.len()), (673, 673));
+    assert_eq!(r.covered_total, 3_692_006);
+    for (v, res) in &r.compiles {
+        assert!(res.is_ok(), "compilação [{v}] falhou: {}", res.as_ref().unwrap_err());
+    }
+    // E todas as funções do binário levantam sem nenhuma instrução não suportada.
+    let st = lift::scan_all(&p, &BTreeSet::new());
+    assert_eq!((st.functions, st.lifted, st.unsupported_fns, st.cfg_errors.len()), (128_474, 128_474, 0, 0));
+    eprintln!("673/673 formas; {}/{} funções sem instrução não suportada", st.lifted, st.functions);
 }

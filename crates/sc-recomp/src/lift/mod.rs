@@ -5,7 +5,7 @@
 //! - [`cfg`]: CFG intra-função por descida recursiva (D4);
 //! - [`liveness`]: liveness das flags de status (D2);
 //! - [`stack_safety`]: frame pointer provado + escape do frame (D5);
-//! - [`operands`], [`ops_int`], [`ops_sse`]: semântica por instrução;
+//! - [`operands`], [`ops_int`], [`ops_sse`], [`ops_mmx`], [`ops_x87`]: semântica por instrução;
 //! - [`emit`]: função inteira e instrução isolada; [`coverage`]: `lift-coverage`.
 
 pub mod cfg;
@@ -16,7 +16,9 @@ pub mod insn_tests;
 pub mod liveness;
 pub mod operands;
 pub mod ops_int;
+pub mod ops_mmx;
 pub mod ops_sse;
+pub mod ops_x87;
 pub mod program;
 pub mod stack_safety;
 pub mod stub_map;
@@ -84,6 +86,25 @@ pub fn write_output(prog: &Program, fns: &[LiftedFn], out: &Path, what: &str, ta
     for f in fns {
         let p = out.join(format!("{}.cpp", f.symbol));
         std::fs::write(&p, render_unit(std::slice::from_ref(f), what))?;
+        v.push(p);
+    }
+    Ok(v)
+}
+
+/// Grava `fns` (em ordem de endereço) em `out/unit_NNNNN.cpp`, `per_unit` funções por unidade
+/// (`sc-recomp lift --split N`): compilação paralela de conferência de todas as funções.
+pub fn write_units(fns: &[LiftedFn], out: &Path, per_unit: usize, what: &str) -> Result<Vec<PathBuf>> {
+    if per_unit == 0 {
+        bail!("--split 0");
+    }
+    std::fs::create_dir_all(out)?;
+    let mut sorted: Vec<&LiftedFn> = fns.iter().collect();
+    sorted.sort_by_key(|f| f.addr);
+    let mut v = Vec::new();
+    for (i, chunk) in sorted.chunks(per_unit).enumerate() {
+        let p = out.join(format!("unit_{i:05}.cpp"));
+        let owned: Vec<LiftedFn> = chunk.iter().map(|f| (*f).clone()).collect();
+        std::fs::write(&p, render_unit(&owned, &format!("{what}, unidade {i}")))?;
         v.push(p);
     }
     Ok(v)

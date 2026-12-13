@@ -186,3 +186,27 @@ if(EXISTS "${SC_POC20_LIFTED}" AND NOT SC_POC20_X86_64)
     set_tests_properties(sc_poc20_verify_mutacao PROPERTIES LABELS poc20 WILL_FAIL TRUE TIMEOUT 600)
   endif()
 endif()
+
+# ---- Fase 3, Etapa 1: rcpss/rcpps/rsqrtss/rsqrtps (D2) ---------------------------------------------
+# A referência é a Rosetta 2, medida uma vez sobre as 2^32 entradas × 4 modos de MXCSR:
+#   out/build-x86_64/sc_rcp_rsqrt_measure --measure --out runtime/include/sc_rcp_rsqrt_lut_data.h
+# (sob Rosetta 2; o próprio --measure prova 0 divergência do modelo gerado). Até lá o header é o
+# placeholder analítico (`--analytic`, SC_RCP_LUT_SOURCE = "analytic_sdm_placeholder"), que roda em
+# qualquer arquitetura e é conferido aqui byte a byte. Com a tabela medida, o x86_64 ganha o teste
+# --verify-runtime (runtime compilado × hardware, 2^32 × 4).
+add_executable(sc_rcp_rsqrt_measure tools/sc_rcp_rsqrt_measure.cpp)
+target_include_directories(sc_rcp_rsqrt_measure PRIVATE include)
+target_compile_options(sc_rcp_rsqrt_measure PRIVATE -O2 -Wpedantic ${SC_CXX_FLAGS})
+file(STRINGS include/sc_rcp_rsqrt_lut_data.h SC_RCP_LUT_SOURCE_LINE REGEX "^#define SC_RCP_LUT_SOURCE ")
+if(SC_RCP_LUT_SOURCE_LINE MATCHES "analytic_sdm_placeholder")
+  add_test(NAME sc_rcp_rsqrt_lut_analytic_determinismo
+    COMMAND ${CMAKE_COMMAND}
+      -DTOOL=$<TARGET_FILE:sc_rcp_rsqrt_measure>
+      -DEXPECTED=${CMAKE_CURRENT_SOURCE_DIR}/include/sc_rcp_rsqrt_lut_data.h
+      -DOUT=${CMAKE_BINARY_DIR}/sc_rcp_rsqrt_lut_data.h
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/sc_rcp_rsqrt_check.cmake)
+  set_tests_properties(sc_rcp_rsqrt_lut_analytic_determinismo PROPERTIES LABELS rcp_rsqrt TIMEOUT 120)
+elseif(SC_POC20_X86_64)
+  add_test(NAME sc_rcp_rsqrt_verify_runtime COMMAND sc_rcp_rsqrt_measure --verify-runtime)
+  set_tests_properties(sc_rcp_rsqrt_verify_runtime PROPERTIES LABELS rcp_rsqrt TIMEOUT 7200)
+endif()

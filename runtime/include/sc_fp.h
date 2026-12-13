@@ -37,6 +37,15 @@
  *    pelo caminho do lifter; fegetenv é shim, D2).
  *
  * Arredondamento: o código gerado assume nearest. sc_ldmxcsr com RC != 0 aborta (D2).
+ *
+ * rcpss/rcpps/rsqrtss/rsqrtps (D2): pelo modelo + tabela de sc_rcp_rsqrt.h /
+ * sc_rcp_rsqrt_lut_data.h (referência = Rosetta 2, ver SC_RCP_LUT_SOURCE).
+ *
+ * x87 soft-f80 mínimo (D2; as 24 instruções do binário, todas em EA::StdC::ScanfLocal::VscanfCore):
+ * fld m64, fldz, fstp m80, fstp st(i) sobre CpuCtx::x87_st/x87_top/x87_tag. Só cópia/conversão
+ * exata (sem aritmética): o controle de precisão/arredondamento do x87_cw não influi. Exceções
+ * x87 mascaradas (x87_cw padrão 0x037F): estouro/esvaziamento da pilha produzem o "real
+ * indefinido" (QNaN 0xFFFF:C000000000000000), como o hardware com IM = 1.
  */
 #ifndef SC_FP_H
 #define SC_FP_H
@@ -50,6 +59,7 @@
 #include <cstring>
 
 #include "sc_cpu_ctx.h"
+#include "sc_rcp_rsqrt_lut_data.h"
 
 #ifndef SC_ALWAYS_INLINE
 #define SC_ALWAYS_INLINE inline __attribute__((always_inline))
@@ -392,5 +402,93 @@ inline void sc_ldmxcsr(CpuCtx *ctx, uint32_t val) {
     ctx->mxcsr = val;
 }
 SC_ALWAYS_INLINE uint32_t sc_stmxcsr(const CpuCtx *ctx) { return ctx->mxcsr; }
+
+/* ---- rcp / rsqrt (D2: tabela medida sob Rosetta 2) --------------------------------------------- */
+
+SC_ALWAYS_INLINE float sc_rcpss_f32(float b, uint32_t mxcsr) { return sc_f32_from(sc_rcp_model_eval(sc_rcp_model, sc_f32_bits(b), mxcsr)); }
+SC_ALWAYS_INLINE float sc_rsqrtss_f32(float b, uint32_t mxcsr) { return sc_f32_from(sc_rcp_model_eval(sc_rsqrt_model, sc_f32_bits(b), mxcsr)); }
+SC_ALWAYS_INLINE ScXmm sc_rcpps(ScXmm b, uint32_t m) {
+    return sc_fp_detail::map_ps(b, b, [m](float x, float) { return sc_rcpss_f32(x, m); });
+}
+SC_ALWAYS_INLINE ScXmm sc_rsqrtps(ScXmm b, uint32_t m) {
+    return sc_fp_detail::map_ps(b, b, [m](float x, float) { return sc_rsqrtss_f32(x, m); });
+}
+
+/* ---- x87 soft-f80 (D2) -------------------------------------------------------------------------- */
+
+inline constexpr uint16_t SC_F80_EXP_BIAS = 16383;
+/* "Real indefinido" (QNaN negativo de 80 bits): resposta mascarada a operação inválida/pilha. */
+inline constexpr uint64_t SC_F80_INDEFINITE_MANT = 0xC000000000000000ull;
+inline constexpr uint16_t SC_F80_INDEFINITE_SE = 0xFFFF;
+
+SC_ALWAYS_INLINE ScF80 sc_f80_make(uint64_t mant, uint16_t se) {
+    ScF80 r;
+    r.mant = mant;
+    r.se = se;
+    return r;
+}
+SC_ALWAYS_INLINE ScF80 sc_f80_indefinite() { return sc_f80_make(SC_F80_INDEFINITE_MANT, SC_F80_INDEFINITE_SE); }
+
+/* double (bits IEEE 754 binary64) → estendido de 80 bits, exato (Intel SDM vol. 1 §4.2.2, §8.2;
+ * FLD m64fp):
+ *   ±0         → mant 0, expoente 0;
+ *   normal     → mant = 1·f·2¹¹ (bit inteiro explícito), expoente e − 1023 + 16383;
+ *   denormal   → normalizado (o x87 não tem DAZ; #D mascarado): o valor f·2⁻¹⁰⁷⁴ vira
+ *                mant = f << lz (bit 63 ligado), expoente 16383 − 1074 + 63 − lz;
+ *   ±∞         → mant 0x8000000000000000, expoente 0x7FFF;
+ *   NaN        → mant = 1·f·2¹¹ com o bit quieto (62) ligado: SNaN vira QNaN (#IA mascarado),
+ *                payload preservado. */
+SC_ALWAYS_INLINE ScF80 sc_f64_to_f80(uint64_t d) {
+    const uint16_t s = static_cast<uint16_t>((d >> 48) & 0x8000u);
+    const uint32_t e = static_cast<uint32_t>((d >> 52) & 0x7FFu);
+    const uint64_t f = d & 0x000FFFFFFFFFFFFFull;
+    if (e == 0x7FFu) {
+        if (f == 0) return sc_f80_make(0x8000000000000000ull, static_cast<uint16_t>(s | 0x7FFFu));
+        return sc_f80_make(0xC000000000000000ull | (f << 11), static_cast<uint16_t>(s | 0x7FFFu));
+    }
+    if (e == 0) {
+        if (f == 0) return sc_f80_make(0, s);
+        const int lz = __builtin_clzll(f); /* 12..63 */
+        return sc_f80_make(f << lz, static_cast<uint16_t>(s | static_cast<uint16_t>(SC_F80_EXP_BIAS - 1074 + 63 - lz)));
+    }
+    return sc_f80_make(0x8000000000000000ull | (f << 11), static_cast<uint16_t>(s | static_cast<uint16_t>(e - 1023u + SC_F80_EXP_BIAS)));
+}
+
+/* Registrador físico de ST(i). */
+SC_ALWAYS_INLINE unsigned sc_x87_phys(const CpuCtx *ctx, unsigned i) { return (ctx->x87_top + i) & 7u; }
+SC_ALWAYS_INLINE bool sc_x87_empty(const CpuCtx *ctx, unsigned i) { return !((ctx->x87_tag >> sc_x87_phys(ctx, i)) & 1u); }
+
+/* Leitura de ST(i); registrador vazio → esvaziamento da pilha (#IS mascarado) → real indefinido. */
+SC_ALWAYS_INLINE ScF80 sc_x87_get(const CpuCtx *ctx, unsigned i) {
+    if (sc_x87_empty(ctx, i)) return sc_f80_indefinite();
+    return ctx->x87_st[sc_x87_phys(ctx, i)];
+}
+/* Escrita de ST(i) (marca ocupado). */
+SC_ALWAYS_INLINE void sc_x87_set(CpuCtx *ctx, unsigned i, ScF80 v) {
+    const unsigned p = sc_x87_phys(ctx, i);
+    ctx->x87_st[p] = v;
+    ctx->x87_tag = static_cast<uint8_t>(ctx->x87_tag | (1u << p));
+}
+/* Empilha: TOP − 1. Destino ocupado → estouro da pilha (#IS mascarado) → real indefinido. */
+SC_ALWAYS_INLINE void sc_x87_push(CpuCtx *ctx, ScF80 v) {
+    ctx->x87_top = static_cast<uint8_t>((ctx->x87_top - 1u) & 7u);
+    sc_x87_set(ctx, 0, ((ctx->x87_tag >> ctx->x87_top) & 1u) ? sc_f80_indefinite() : v);
+}
+/* Desempilha: marca ST(0) vazio, TOP + 1. */
+SC_ALWAYS_INLINE void sc_x87_pop(CpuCtx *ctx) {
+    ctx->x87_tag = static_cast<uint8_t>(ctx->x87_tag & ~(1u << ctx->x87_top));
+    ctx->x87_top = static_cast<uint8_t>((ctx->x87_top + 1u) & 7u);
+}
+
+/* FLD m64fp (bits do double lidos da memória guest pelo lifter). */
+SC_ALWAYS_INLINE void sc_fld_m64(CpuCtx *ctx, uint64_t d) { sc_x87_push(ctx, sc_f64_to_f80(d)); }
+/* FLDZ: +0.0. */
+SC_ALWAYS_INLINE void sc_fldz(CpuCtx *ctx) { sc_x87_push(ctx, sc_f80_make(0, 0)); }
+/* FSTP ST(i): ST(i) ← ST(0) e desempilha (i = 0: só desempilha, o valor some junto). */
+SC_ALWAYS_INLINE void sc_fstp_sti(CpuCtx *ctx, unsigned i) {
+    sc_x87_set(ctx, i & 7u, sc_x87_get(ctx, 0));
+    sc_x87_pop(ctx);
+}
+/* FSTP m80fp: o lifter grava sc_x87_get(ctx, 0) (mant em ea, se em ea + 8) e chama sc_x87_pop. */
 
 #endif /* SC_FP_H */
