@@ -21,6 +21,10 @@ pub struct Report {
     pub text_table_unaligned: usize,
     pub unaligned_entries: usize,
     pub oracle_overrides: usize,
+    /// `emit`: definições com corpo levantado do `x86_64`.
+    pub lifted: usize,
+    /// `emit`: declarações `extern "C"` de chamados diretos nos fontes (soma por arquivo).
+    pub callee_decls: usize,
 }
 
 fn parse_sym(s: &str) -> Option<u64> {
@@ -69,7 +73,6 @@ fn strip_line_comment(l: &str) -> &str {
 }
 
 pub fn verify(files: &BTreeMap<String, String>, inp: &Input, ovs: &Overrides) -> Result<Report> {
-    let m = &inp.meta;
     let all: BTreeSet<u64> = inp.funcs.keys().copied().collect();
     let manual: BTreeSet<u64> = ovs.iter().filter(|(_, o)| o.mode == Mode::Manual).map(|(a, _)| *a).collect();
     let stub: BTreeSet<u64> = ovs.iter().filter(|(_, o)| o.mode == Mode::Stub).map(|(a, _)| *a).collect();
@@ -112,6 +115,17 @@ pub fn verify(files: &BTreeMap<String, String>, inp: &Input, ovs: &Overrides) ->
         let miss: Vec<String> = expected_defined.difference(&defined).take(10).map(|a| format!("{a:#x}")).collect();
         bail!("definições em src/recomp ≠ functions − manual; sobrando {extra:?}, faltando {miss:?}");
     }
+
+    verify_tables(files, inp, ovs, &mut r)?;
+    Ok(r)
+}
+
+/// Passos 2–5 (comuns a `skeleton` e `emit`): `dispatch_table.cpp` (declarações, D4) e
+/// `oracle_overrides.cpp` (Gate 1(e)).
+pub fn verify_tables(files: &BTreeMap<String, String>, inp: &Input, ovs: &Overrides, r: &mut Report) -> Result<()> {
+    let m = &inp.meta;
+    let all: BTreeSet<u64> = inp.funcs.keys().copied().collect();
+    let manual: BTreeSet<u64> = ovs.iter().filter(|(_, o)| o.mode == Mode::Manual).map(|(a, _)| *a).collect();
 
     // 2. dispatch_table.cpp: declarações.
     let d = files.get(DISPATCH_FILE).context("sem dispatch_table.cpp")?;
@@ -223,5 +237,82 @@ pub fn verify(files: &BTreeMap<String, String>, inp: &Input, ovs: &Overrides) ->
         );
     }
     r.oracle_overrides = seen.len();
+    Ok(())
+}
+
+/// Corpo neutro de uma função `mode = "stub"` na árvore do `emit`: devolve 0 e emula o `ret`
+/// (o chamador levantado empurrou o endereço de retorno guest, D6).
+pub fn emit_stub_line(a: u64) -> String {
+    format!("extern \"C\" void sc_fn_{a:x}(CpuCtx *ctx) {{ ctx->rax = 0; ctx->rsp += 8; }}")
+}
+
+/// Verificação da árvore do `sc-recomp emit` (relendo o texto): cada fonte inclui
+/// `sc_lift_rt.h`; as definições são exatamente `functions − manual`, cada uma uma vez, os
+/// `stub` com o corpo neutro e o resto levantado; nenhum `manual` definido; todo `sc_fn_<hex>`
+/// usado num fonte está declarado nele antes do primeiro uso, e as declarações estão em ordem de
+/// endereço (D1); mais os passos 2–5 de [`verify_tables`].
+pub fn verify_emit(files: &BTreeMap<String, String>, inp: &Input, ovs: &Overrides) -> Result<Report> {
+    let all: BTreeSet<u64> = inp.funcs.keys().copied().collect();
+    let manual: BTreeSet<u64> = ovs.iter().filter(|(_, o)| o.mode == Mode::Manual).map(|(a, _)| *a).collect();
+    let stub: BTreeSet<u64> = ovs.iter().filter(|(_, o)| o.mode == Mode::Stub).map(|(a, _)| *a).collect();
+    let mut r = Report::default();
+    let mut defined = BTreeSet::new();
+    for (path, text) in files {
+        if !path.ends_with(".cpp") || path == DISPATCH_FILE || path == ORACLE_FILE {
+            continue;
+        }
+        ensure!(text.contains("\n#include \"sc_lift_rt.h\"\n"), "{path}: sem #include \"sc_lift_rt.h\"");
+        ensure!(!text.contains("sc_unimplemented_fn"), "{path}: sobrou corpo sc_unimplemented_fn");
+        let mut declared = BTreeSet::new();
+        let mut prev_decl: Option<u64> = None;
+        let mut in_decls = true;
+        for l in text.lines() {
+            if let Some(rest) = l.strip_prefix("extern \"C\" void ") {
+                let a = parse_sym(rest).with_context(|| format!("{path}: linha inválida `{l}`"))?;
+                let decl = format!("extern \"C\" void sc_fn_{a:x}(CpuCtx *ctx);");
+                if strip_line_comment(l).trim_end() == decl {
+                    ensure!(in_decls, "{path}: declaração de {a:#x} fora do bloco de declarações");
+                    ensure!(prev_decl.is_none_or(|p| p < a), "{path}: declarações fora de ordem em {a:#x}");
+                    prev_decl = Some(a);
+                    declared.insert(a);
+                    r.callee_decls += 1;
+                    continue;
+                }
+                in_decls = false;
+                ensure!(declared.contains(&a), "{path}: {a:#x} definida sem declaração prévia");
+                ensure!(!manual.contains(&a), "{path}: {a:#x} é `manual` mas tem definição em src/recomp");
+                ensure!(defined.insert(a), "{path}: {a:#x} definida mais de uma vez");
+                if stub.contains(&a) {
+                    ensure!(*l == emit_stub_line(a), "{path}: stub {a:#x} fora do contrato `{l}`");
+                    r.stub += 1;
+                } else {
+                    ensure!(*l == format!("extern \"C\" void sc_fn_{a:x}(CpuCtx *ctx) {{"), "{path}: assinatura fora do contrato `{l}`");
+                    r.lifted += 1;
+                }
+                continue;
+            }
+            if l.starts_with("//") {
+                continue;
+            }
+            // Todo `sc_fn_<hex>` referenciado no corpo precisa estar declarado neste arquivo.
+            let mut rest = l;
+            while let Some(i) = rest.find("sc_fn_") {
+                let tail = &rest[i..];
+                if let Some(a) = parse_sym(tail) {
+                    ensure!(declared.contains(&a), "{path}: {a:#x} usada sem declaração: `{l}`");
+                }
+                rest = &tail[6..];
+            }
+        }
+    }
+    r.defined = defined.len();
+    let expected: BTreeSet<u64> = all.difference(&manual).copied().collect();
+    if defined != expected {
+        let extra: Vec<String> = defined.difference(&expected).take(10).map(|a| format!("{a:#x}")).collect();
+        let miss: Vec<String> = expected.difference(&defined).take(10).map(|a| format!("{a:#x}")).collect();
+        bail!("definições em src/recomp ≠ functions − manual; sobrando {extra:?}, faltando {miss:?}");
+    }
+    ensure!(r.stub == stub.len(), "stubs definidos {} ≠ {} em overrides.toml", r.stub, stub.len());
+    verify_tables(files, inp, ovs, &mut r)?;
     Ok(r)
 }

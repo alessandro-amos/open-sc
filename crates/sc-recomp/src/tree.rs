@@ -42,7 +42,14 @@ pub fn tree_hash<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> S
 
 /// sha256 de cada arquivo da árvore em memória.
 pub fn file_hashes(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    files.iter().map(|(p, c)| (p.clone(), hex_sha256(c.as_bytes()))).collect()
+    file_hashes_jobs(files, crate::par::default_jobs())
+}
+
+/// [`file_hashes`] em `jobs` threads (mesmo resultado).
+pub fn file_hashes_jobs(files: &BTreeMap<String, String>, jobs: usize) -> BTreeMap<String, String> {
+    let v: Vec<(&String, &String)> = files.iter().collect();
+    let h = crate::par::map(&v, jobs, |(_, c)| hex_sha256(c.as_bytes()));
+    v.iter().zip(h).map(|((p, _), h)| ((*p).clone(), h)).collect()
 }
 
 /// Lista recursiva de arquivos (caminho relativo com `/` → conteúdo), em ordem.
@@ -73,10 +80,43 @@ pub fn read_tree(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 
 /// Hash canônico recalculado a partir do disco.
 pub fn hash_dir(root: &Path) -> Result<(String, usize)> {
-    let t = read_tree(root)?;
-    let hashes: BTreeMap<String, String> =
-        t.iter().filter(|(p, _)| p.as_str() != HASH_FILE).map(|(p, c)| (p.clone(), hex_sha256(c))).collect();
+    hash_dir_jobs(root, crate::par::default_jobs())
+}
+
+/// [`hash_dir`] lendo e calculando em `jobs` threads (mesmo resultado).
+pub fn hash_dir_jobs(root: &Path, jobs: usize) -> Result<(String, usize)> {
+    let mut paths = Vec::new();
+    list_files(root, root, &mut paths)?;
+    paths.retain(|(rel, _)| rel != HASH_FILE);
+    let hs = crate::par::map(&paths, jobs, |(_, p)| {
+        std::fs::read(p).map(|c| hex_sha256(&c)).with_context(|| format!("lendo {}", p.display()))
+    });
+    let mut hashes = BTreeMap::new();
+    for ((rel, _), h) in paths.iter().zip(hs) {
+        hashes.insert(rel.clone(), h?);
+    }
     Ok((tree_hash(hashes.iter().map(|(p, h)| (p.as_str(), h.as_str()))), hashes.len()))
+}
+
+/// Arquivos sob `dir` (caminho relativo a `root` com `/`, caminho completo), em ordem.
+fn list_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("listando {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let p = e.path();
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            list_files(root, &p, out)?;
+        } else if ft.is_file() {
+            let rel = p.strip_prefix(root)?.to_str().context("caminho não UTF-8")?.replace('\\', "/");
+            out.push((rel, p));
+        } else {
+            bail!("entrada inesperada (nem arquivo nem diretório): {}", p.display());
+        }
+    }
+    Ok(())
 }
 
 /// Lê o hash gravado em `tree_sha256.txt`.
@@ -101,6 +141,11 @@ fn is_empty_dir(dir: &Path) -> Result<bool> {
 /// `tree_sha256.txt` escrito pelo sc-recomp. Gera num diretório irmão temporário e troca no fim.
 /// Devolve o hash canônico (recalculado do disco e conferido contra o da memória).
 pub fn write_tree(out: &Path, files: &BTreeMap<String, String>) -> Result<String> {
+    write_tree_jobs(out, files, crate::par::default_jobs())
+}
+
+/// [`write_tree`] gravando e calculando hashes em `jobs` threads (mesma árvore, mesmo hash).
+pub fn write_tree_jobs(out: &Path, files: &BTreeMap<String, String>, jobs: usize) -> Result<String> {
     let name = out.file_name().and_then(|n| n.to_str()).context("--out sem nome de diretório")?;
     let parent = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -121,20 +166,29 @@ pub fn write_tree(out: &Path, files: &BTreeMap<String, String>) -> Result<String
         std::fs::remove_dir_all(&tmp)?;
     }
     std::fs::create_dir_all(&tmp)?;
-    for (rel, content) in files {
+    let mut dirs = std::collections::BTreeSet::new();
+    for rel in files.keys() {
         ensure!(
             !rel.starts_with('/') && !rel.split('/').any(|c| c.is_empty() || c == "." || c == ".."),
             "caminho gerado inválido: {rel}"
         );
-        let p = tmp.join(rel);
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
+        if let Some(d) = tmp.join(rel).parent() {
+            dirs.insert(d.to_path_buf());
         }
-        std::fs::write(&p, content.as_bytes()).with_context(|| format!("gravando {}", p.display()))?;
     }
-    let mem_hashes = file_hashes(files);
+    for d in &dirs {
+        std::fs::create_dir_all(d)?;
+    }
+    let entries: Vec<(&String, &String)> = files.iter().collect();
+    for r in crate::par::map(&entries, jobs, |(rel, content)| {
+        let p = tmp.join(rel);
+        std::fs::write(&p, content.as_bytes()).with_context(|| format!("gravando {}", p.display()))
+    }) {
+        r?;
+    }
+    let mem_hashes = file_hashes_jobs(files, jobs);
     let mem = tree_hash(mem_hashes.iter().map(|(p, h)| (p.as_str(), h.as_str())));
-    let (disk, n) = hash_dir(&tmp)?;
+    let (disk, n) = hash_dir_jobs(&tmp, jobs)?;
     ensure!(
         disk == mem && n == files.len(),
         "hash do disco ({disk}, {n} arquivos) difere do da memória ({mem}, {} arquivos) — FS sem distinção de caixa?",

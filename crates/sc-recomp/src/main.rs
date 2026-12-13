@@ -8,6 +8,8 @@ const DEFAULT_BIN: &str = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
 fn usage() -> ! {
     eprintln!(
         "uso:\n  sc-recomp skeleton [--db out/phase1/symbols.sqlite] [--overrides overrides.toml] [--out src/recomp]\n\
+         \x20 sc-recomp emit [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups out/phase1/fixups.bin]\n\
+         \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
          \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
@@ -19,6 +21,8 @@ fn usage() -> ! {
          \x20                [--bin CAMINHO] [--db ...] [--fixups ...] [--no-real]\n\
          \n  skeleton       Fase 1: esqueleto C++20 (uma função por função original), dispatch_table.cpp,\n\
          \x20                oracle_overrides.cpp, sources.cmake e tree_sha256.txt; confere Gates 1(d) e 1(e)\n\
+         \x20 emit           Fase 3: mesma árvore do skeleton com todas as funções levantadas (manual: só\n\
+         \x20                declaradas; stub: corpo neutro), em N threads; confere Gates 1(d) e 1(e)\n\
          \x20 lift           Fase 2: levanta as funções pedidas (e, com --transitive, os chamados diretos) para\n\
          \x20                C++20 que inclui sc_lift_rt.h\n\
          \x20 lift-coverage  Fase 2: levanta isoladamente uma instância real de cada forma do conjunto de 99%\n\
@@ -45,6 +49,7 @@ fn main() -> Result<()> {
     let Some(cmd) = args.first() else { usage() };
     match cmd.as_str() {
         "skeleton" => skeleton(&args[1..]),
+        "emit" => emit_cmd(&args[1..]),
         "lift" => lift_cmd(&args[1..]),
         "lift-coverage" => coverage_cmd(&args[1..]),
         "lift-stats" => stats_cmd(&args[1..]),
@@ -123,6 +128,74 @@ impl Common {
         let fx = self.fixups.clone().unwrap_or_else(|| lift::default_fixups(&self.db));
         lift::Program::load(&self.bin, &self.db, &fx)
     }
+}
+
+fn emit_cmd(args: &[String]) -> Result<()> {
+    let mut c = Common::new();
+    let mut ov = PathBuf::from("overrides.toml");
+    let mut out = PathBuf::from("src/recomp");
+    let mut opts = sc_recomp::game::EmitOptions::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if c.take(a, &mut it) {
+            continue;
+        }
+        match a.as_str() {
+            "--overrides" => ov = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--out" => out = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--jobs" | "-j" => {
+                opts.jobs = it.next().unwrap_or_else(|| usage()).parse().context("--jobs")?;
+                if opts.jobs == 0 {
+                    bail!("--jobs 0");
+                }
+            }
+            "--allow-unsupported" => opts.lift.allow_unsupported = true,
+            "-h" | "--help" => usage(),
+            _ => bail!("argumento desconhecido: {a}"),
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let fx = c.fixups.clone().unwrap_or_else(|| lift::default_fixups(&c.db));
+    let o = sc_recomp::emit_tree(&c.bin, &c.db, &fx, &ov, &out, &opts)?;
+    let total = t0.elapsed();
+    let s = &o.stats;
+    let r = &o.report;
+    println!(
+        "funções: {} (levantadas: {}, stub: {}, manual em src/manual: {}) | {} instruções, {} blocos, {} não suportadas",
+        s.functions, s.lifted, s.stub, s.manual, s.insns, s.blocks, s.unsupported
+    );
+    println!(
+        "D5: {} funções com pilha segura em [rsp] | D7: {}/{} LSDAs levantadas, {} calls em try/catch | D6: {} sites setjmp em {} funções, {} longjmp em {}",
+        s.relax_rsp, s.eh_fns, s.lsda_total, s.eh_calls, s.setjmp_sites, s.setjmp_fns, s.longjmp_sites, s.longjmp_fns
+    );
+    println!(
+        "arquivos: {} ({} .cpp = {} fontes + dispatch_table.cpp + oracle_overrides.cpp; sources.cmake; tree_sha256.txt), {:.1} MB em {}",
+        o.files_written,
+        s.cpp_files,
+        s.source_files,
+        s.bytes as f64 / 1e6,
+        out.display()
+    );
+    println!(
+        "D4 g_sc_text_table: {} entradas, {} preenchidas | g_sc_unaligned_table: {} | declarações de chamados: {}",
+        r.text_table_len, r.text_table_filled, r.unaligned_entries, r.callee_decls
+    );
+    println!(
+        "Gate 1(e) overrides.toml: {} manual em oracle_overrides.cpp = conjunto manual; {} stub; {} definições em src/recomp ({} levantadas) → PASSOU",
+        r.oracle_overrides, r.stub, r.defined, r.lifted
+    );
+    println!(
+        "tempo: {:.2}s total (carga {:.2}s, levantamento {:.2}s, montagem {:.2}s, verificação {:.2}s, gravação {:.2}s) com {} threads",
+        total.as_secs_f64(),
+        o.load.as_secs_f64(),
+        o.timings.lift.as_secs_f64(),
+        o.timings.render.as_secs_f64(),
+        o.timings.verify.as_secs_f64(),
+        o.write.as_secs_f64(),
+        opts.jobs
+    );
+    println!("Gate 1(d) tree_sha256 = {}", o.tree_sha256);
+    Ok(())
 }
 
 fn lift_cmd(args: &[String]) -> Result<()> {

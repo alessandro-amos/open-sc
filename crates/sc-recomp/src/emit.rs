@@ -70,7 +70,7 @@ pub struct Generated {
 }
 
 /// Validações da entrada que o gerador assume (falham cedo, com diagnóstico).
-fn check_input(inp: &Input) -> Result<()> {
+pub fn check_input(inp: &Input) -> Result<()> {
     let m = &inp.meta;
     ensure!(m.text_vmaddr & 0xF == 0, "text_vmaddr {:#x} não é múltiplo de 16 (D4)", m.text_vmaddr);
     ensure!(m.text_vmaddr >= m.image_base, "text_vmaddr < image_base");
@@ -115,10 +115,81 @@ fn check_input(inp: &Input) -> Result<()> {
     Ok(())
 }
 
-fn banner(o: &mut String, what: &str) {
-    o.push_str("// Gerado por `sc-recomp skeleton` (Fase 1) a partir de symbols.sqlite + overrides.toml.\n");
-    o.push_str("// NAO EDITAR: regenerar com `cargo run -p sc-recomp --release -- skeleton`.\n");
+/// Quem gerou a árvore (cabeçalho de cada arquivo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// `sc-recomp skeleton` (Fase 1): corpos `sc_unimplemented_fn`.
+    Skeleton,
+    /// `sc-recomp emit` (Fase 3): corpos levantados do `x86_64`.
+    Emit,
+}
+
+impl Tool {
+    fn cmd(self) -> &'static str {
+        match self {
+            Tool::Skeleton => "skeleton",
+            Tool::Emit => "emit",
+        }
+    }
+    fn phase(self) -> &'static str {
+        match self {
+            Tool::Skeleton => "Fase 1",
+            Tool::Emit => "Fase 3",
+        }
+    }
+    fn inputs(self) -> &'static str {
+        match self {
+            Tool::Skeleton => "symbols.sqlite + overrides.toml",
+            Tool::Emit => "SimCitysub + symbols.sqlite + fixups.bin + overrides.toml",
+        }
+    }
+}
+
+pub fn banner(o: &mut String, tool: Tool, what: &str) {
+    let _ = writeln!(o, "// Gerado por `sc-recomp {}` ({}) a partir de {}.", tool.cmd(), tool.phase(), tool.inputs());
+    let _ = writeln!(o, "// NAO EDITAR: regenerar com `cargo run -p sc-recomp --release -- {}`.", tool.cmd());
     let _ = writeln!(o, "// {what}");
+}
+
+/// Agrupa as funções pelo `.cpp` de destino (caminho relativo seguro para FS sem caixa), cada
+/// grupo em ordem de endereço.
+pub fn group_sources(inp: &Input) -> BTreeMap<String, Vec<&Func>> {
+    let norm: BTreeMap<u64, String> =
+        inp.funcs.values().map(|f| (f.addr, paths::normalize_source(&f.source_path, &f.module))).collect();
+    let distinct: BTreeSet<String> = norm.values().cloned().collect();
+    let canon = paths::canonicalize(&distinct);
+    let mut groups: BTreeMap<String, Vec<&Func>> = BTreeMap::new();
+    for f in inp.funcs.values() {
+        groups.entry(canon[&norm[&f.addr]].clone()).or_default().push(f);
+    }
+    groups
+}
+
+/// Comentários `// Origem:` e `// Modulo:` do cabeçalho de um `.cpp` de funções.
+pub fn origin_header(o: &mut String, funcs: &[&Func], counts: &str) {
+    let origins: BTreeSet<&str> = funcs.iter().map(|f| f.source_path.as_str()).collect();
+    let modules: BTreeSet<&str> = funcs.iter().map(|f| f.module.as_str()).collect();
+    for src in &origins {
+        if src.is_empty() {
+            o.push_str("// Origem: (sem SO; agrupado por modulo)\n");
+        } else {
+            let _ = writeln!(o, "// Origem: {}", c_string(src));
+        }
+    }
+    let mods: Vec<String> = modules.iter().map(|m| c_string(m)).collect();
+    let _ = writeln!(o, "// Modulo: {} | funcoes: {} ({counts})", mods.join(", "), funcs.len());
+}
+
+/// Comentário por função: `// 0x... size=0x... [jump_tables=N] [desalinhada] "nome"`.
+pub fn func_comment(o: &mut String, f: &Func, jts: u32) {
+    let _ = write!(o, "\n// {:#x} size={:#x}", f.addr, f.size);
+    if jts > 0 {
+        let _ = write!(o, " jump_tables={jts}");
+    }
+    if f.addr & 0xF != 0 {
+        o.push_str(" desalinhada");
+    }
+    let _ = writeln!(o, " {}", c_string(&f.name));
 }
 
 pub fn generate(inp: &Input, ovs: &Overrides) -> Result<Generated> {
@@ -126,56 +197,23 @@ pub fn generate(inp: &Input, ovs: &Overrides) -> Result<Generated> {
     for a in ovs.keys() {
         ensure!(inp.funcs.contains_key(a), "override {a:#x} não existe em functions");
     }
-    let m = &inp.meta;
     let jt = inp.jump_tables_per_func();
-
-    // 1. Função → caminho normalizado → caminho final (seguro para FS sem caixa).
-    let norm: BTreeMap<u64, String> =
-        inp.funcs.values().map(|f| (f.addr, paths::normalize_source(&f.source_path, &f.module))).collect();
-    let distinct: BTreeSet<String> = norm.values().cloned().collect();
-    let canon = paths::canonicalize(&distinct);
-    let mut groups: BTreeMap<&str, Vec<&Func>> = BTreeMap::new();
-    for f in inp.funcs.values() {
-        groups.entry(canon[&norm[&f.addr]].as_str()).or_default().push(f);
-    }
+    let groups = group_sources(inp);
 
     let mut files = BTreeMap::new();
     let mut st = Stats { functions: inp.funcs.len(), ..Stats::default() };
 
     // 2. Um `.cpp` por arquivo original.
     for (path, funcs) in &groups {
-        let origins: BTreeSet<&str> = funcs.iter().map(|f| f.source_path.as_str()).collect();
-        let modules: BTreeSet<&str> = funcs.iter().map(|f| f.module.as_str()).collect();
         let n_manual = funcs.iter().filter(|f| ovs.get(&f.addr).is_some_and(|o| o.mode == Mode::Manual)).count();
         let n_stub = funcs.iter().filter(|f| ovs.get(&f.addr).is_some_and(|o| o.mode == Mode::Stub)).count();
         let mut o = String::with_capacity(funcs.len() * 256 + 512);
-        banner(&mut o, "Esqueleto: uma funcao C++ por funcao original, em ordem de endereco.");
-        for src in &origins {
-            if src.is_empty() {
-                o.push_str("// Origem: (sem SO; agrupado por modulo)\n");
-            } else {
-                let _ = writeln!(o, "// Origem: {}", c_string(src));
-            }
-        }
-        let mods: Vec<String> = modules.iter().map(|m| c_string(m)).collect();
-        let _ = writeln!(
-            o,
-            "// Modulo: {} | funcoes: {} (stub: {n_stub}, manual em src/manual: {n_manual})",
-            mods.join(", "),
-            funcs.len()
-        );
+        banner(&mut o, Tool::Skeleton, "Esqueleto: uma funcao C++ por funcao original, em ordem de endereco.");
+        origin_header(&mut o, funcs, &format!("stub: {n_stub}, manual em src/manual: {n_manual}"));
         o.push_str("#include \"sc_recomp.h\"\n");
         for f in funcs {
             let sym = fn_symbol(f.addr);
-            let jts = jt.get(&f.addr).copied().unwrap_or(0);
-            let _ = write!(o, "\n// {:#x} size={:#x}", f.addr, f.size);
-            if jts > 0 {
-                let _ = write!(o, " jump_tables={jts}");
-            }
-            if f.addr & 0xF != 0 {
-                o.push_str(" desalinhada");
-            }
-            let _ = writeln!(o, " {}", c_string(&f.name));
+            func_comment(&mut o, f, jt.get(&f.addr).copied().unwrap_or(0));
             match ovs.get(&f.addr).map(|ov| ov.mode) {
                 Some(Mode::Manual) => {
                     let _ = writeln!(o, "// override manual: definicao de {sym} em src/manual/");
@@ -193,9 +231,37 @@ pub fn generate(inp: &Input, ovs: &Overrides) -> Result<Generated> {
                 }
             }
         }
-        files.insert((*path).to_string(), o);
+        files.insert(path.clone(), o);
     }
     st.source_files = groups.len();
+
+    let t = add_tables(&mut files, inp, ovs, Tool::Skeleton)?;
+    st.text_table_len = t.text_table_len;
+    st.aligned = t.aligned;
+    st.unaligned = t.unaligned;
+    st.cpp_files = t.cpp_files;
+    Ok(Generated { files, stats: st })
+}
+
+/// Contagens de [`add_tables`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableStats {
+    pub text_table_len: u64,
+    pub aligned: usize,
+    pub unaligned: usize,
+    pub cpp_files: usize,
+}
+
+/// Acrescenta a `files` (que já tem os `.cpp` de funções) `dispatch_table.cpp`,
+/// `oracle_overrides.cpp` e `sources.cmake` — os mesmos para `skeleton` e `emit`, a menos do
+/// cabeçalho (contrato de `sc_recomp.h`).
+pub fn add_tables(files: &mut BTreeMap<String, String>, inp: &Input, ovs: &Overrides, tool: Tool) -> Result<TableStats> {
+    let m = &inp.meta;
+    let mut st = TableStats::default();
+    ensure!(
+        !files.contains_key(DISPATCH_FILE) && !files.contains_key(ORACLE_FILE) && !files.contains_key(CMAKE_FILE),
+        "um .cpp de funções colide com {DISPATCH_FILE}/{ORACLE_FILE}/{CMAKE_FILE}"
+    );
 
     // 3. dispatch_table.cpp
     let text_len = m.text_size.div_ceil(16);
@@ -214,7 +280,7 @@ pub fn generate(inp: &Input, ovs: &Overrides) -> Result<Generated> {
     }
     st.unaligned = unaligned.len();
     let mut o = String::with_capacity(inp.funcs.len() * 48 + text_len as usize * 12);
-    banner(&mut o, "Tabelas de dispatch (D4): tabela direta para addr&0xF==0, vetor ordenado para desalinhadas.");
+    banner(&mut o, tool, "Tabelas de dispatch (D4): tabela direta para addr&0xF==0, vetor ordenado para desalinhadas.");
     let _ = writeln!(
         o,
         "// binary_sha256={} image_base={:#x} text_vmaddr={:#x} text_size={:#x} funcoes={} imports={} jump_tables={}",
@@ -269,7 +335,7 @@ pub fn generate(inp: &Input, ovs: &Overrides) -> Result<Generated> {
     let manual: Vec<(u64, &str)> =
         ovs.iter().filter(|(_, ov)| ov.mode == Mode::Manual).map(|(a, ov)| (*a, ov.reason.as_str())).collect();
     let mut o = String::new();
-    banner(&mut o, "Desvios do oraculo (D9) = funcoes `mode = \"manual\"` de overrides.toml (Gate 1(e)).");
+    banner(&mut o, tool, "Desvios do oraculo (D9) = funcoes `mode = \"manual\"` de overrides.toml (Gate 1(e)).");
     o.push_str("#include \"sc_recomp.h\"\n\n");
     for (a, _) in &manual {
         let _ = writeln!(o, "extern \"C\" void {}(CpuCtx* ctx); // {}", fn_symbol(*a), c_string(&inp.funcs[a].name));
@@ -290,7 +356,7 @@ pub fn generate(inp: &Input, ovs: &Overrides) -> Result<Generated> {
 
     // 5. sources.cmake — todos os `.cpp` gerados, em ordem lexicográfica.
     let mut o = String::new();
-    o.push_str("# Gerado por `sc-recomp skeleton` (Fase 1). NAO EDITAR.\n");
+    let _ = writeln!(o, "# Gerado por `sc-recomp {}` ({}). NAO EDITAR.", tool.cmd(), tool.phase());
     o.push_str("# Uso: include(${SC_RECOMP_DIR}/sources.cmake) -> SC_RECOMP_SOURCES\n");
     o.push_str("set(SC_RECOMP_SOURCES\n");
     for p in files.keys().filter(|p| p.ends_with(".cpp")) {
@@ -300,7 +366,7 @@ pub fn generate(inp: &Input, ovs: &Overrides) -> Result<Generated> {
     st.cpp_files = files.keys().filter(|p| p.ends_with(".cpp")).count();
     files.insert(CMAKE_FILE.to_string(), o);
 
-    Ok(Generated { files, stats: st })
+    Ok(st)
 }
 
 #[cfg(test)]

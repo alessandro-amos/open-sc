@@ -73,6 +73,11 @@ pub struct LiftedFn {
     pub entry_live: Flags,
     /// Instruções emitidas como `sc_trap_unsupported` (só com `allow_unsupported`).
     pub unsupported: Vec<String>,
+    /// D7: `call` envolvidos em `try`/`catch` (call site com landing pad).
+    pub eh_calls: usize,
+    /// D6: sites de `setjmp`/`longjmp` intrínsecos.
+    pub setjmp_sites: usize,
+    pub longjmp_sites: usize,
 }
 
 pub fn fn_symbol(addr: u64) -> String {
@@ -777,6 +782,9 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
         safety,
         entry_live,
         unsupported: em.unsupported,
+        eh_calls: em.eh_wrapped,
+        setjmp_sites: em.setjmp_sites,
+        longjmp_sites: em.longjmp_sites,
     })
 }
 

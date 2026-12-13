@@ -1,0 +1,255 @@
+//! `sc-recomp emit` (Fase 3): a árvore `src/recomp/` com o jogo inteiro levantado.
+//!
+//! Mesma estrutura de arquivos do `skeleton` ([`emit::group_sources`]: um `.cpp` por `.cpp`
+//! original, mais `dispatch_table.cpp`, `oracle_overrides.cpp` e `sources.cmake`), mas cada
+//! função vem de [`lift_function`] (D2/D4/D5/D6/D7):
+//! - `mode = "manual"`: nenhuma definição (vem de `src/manual/`); só declarada onde é chamada;
+//! - `mode = "stub"`: corpo neutro `ctx->rax = 0; ctx->rsp += 8;` ([`verify::emit_stub_line`]);
+//! - o resto: o código `x86_64` levantado.
+//!
+//! Cada fonte inclui `sc_lift_rt.h` e declara, em ordem de endereço, as funções definidas nele e
+//! todas as chamadas diretamente por ele.
+//!
+//! Determinismo (D1): o levantamento por função e a montagem por arquivo rodam em `jobs` threads
+//! ([`par::map`]), mas cada resultado depende só da sua entrada e é recolocado na ordem de
+//! endereço / caminho; a árvore (e o `tree_sha256`) é a mesma para qualquer `jobs`.
+
+use crate::emit::{self, Tool, c_string, fn_symbol};
+use crate::lift::{LiftOptions, LiftedFn, Program, lift_function};
+use crate::model::{Func, Input};
+use crate::overrides::{Mode, Overrides};
+use crate::{par, verify};
+use anyhow::{Result, bail, ensure};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+/// Flags de compilação do código gerado (mesmas do runtime, D2), citadas no cabeçalho.
+pub const CXXFLAGS_LINE: &str =
+    "-std=c++20 -O2 -fno-strict-aliasing -fwrapv -ffp-contract=off -DSC_TSO=1 -Wall -Wextra -Wpedantic -Werror -I runtime/include";
+
+#[derive(Debug, Clone, Copy)]
+pub struct EmitOptions {
+    pub jobs: usize,
+    pub lift: LiftOptions,
+}
+
+impl Default for EmitOptions {
+    fn default() -> Self {
+        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default() }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmitStats {
+    pub functions: usize,
+    pub lifted: usize,
+    pub stub: usize,
+    pub manual: usize,
+    /// `.cpp` de funções / todos os `.cpp`.
+    pub source_files: usize,
+    pub cpp_files: usize,
+    pub insns: usize,
+    pub blocks: usize,
+    /// D5: funções com acessos a `[rsp]` relaxados.
+    pub relax_rsp: usize,
+    /// D7: funções levantadas com LSDA, de `lsda_total` (as demais são `manual`/`stub`).
+    pub eh_fns: usize,
+    pub lsda_total: usize,
+    pub eh_calls: usize,
+    /// D6: funções (e sites) com `setjmp`/`longjmp` intrínsecos.
+    pub setjmp_fns: usize,
+    pub setjmp_sites: usize,
+    pub longjmp_fns: usize,
+    pub longjmp_sites: usize,
+    /// Instruções como `sc_trap_unsupported` (só com `allow_unsupported`).
+    pub unsupported: usize,
+    pub text_table_len: u64,
+    pub aligned: usize,
+    pub unaligned: usize,
+    /// Bytes de todos os arquivos gerados.
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timings {
+    pub lift: Duration,
+    pub render: Duration,
+    pub verify: Duration,
+}
+
+pub struct EmitGenerated {
+    /// Caminho relativo (`/`) → conteúdo. Não inclui `tree_sha256.txt`.
+    pub files: BTreeMap<String, String>,
+    pub stats: EmitStats,
+    pub report: verify::Report,
+    pub timings: Timings,
+}
+
+/// `symbols.sqlite` (gerador) e `Program` (lifter) precisam descrever o mesmo binário.
+pub fn check_program(inp: &Input, prog: &Program) -> Result<()> {
+    ensure!(
+        inp.meta.image_base == prog.image_base,
+        "image_base: symbols.sqlite {:#x} ≠ programa {:#x}",
+        inp.meta.image_base,
+        prog.image_base
+    );
+    let mut bad = Vec::new();
+    for (a, f) in &inp.funcs {
+        match prog.funcs.get(a) {
+            None => bad.push(format!("{a:#x}: função ausente do programa")),
+            Some(p) if p.name != f.name => bad.push(format!("{a:#x}: nome {:?} ≠ {:?}", p.name, f.name)),
+            Some(_) => {}
+        }
+    }
+    for a in prog.funcs.keys() {
+        if !inp.funcs.contains_key(a) {
+            bad.push(format!("{a:#x}: função do programa ausente de symbols.sqlite"));
+        }
+    }
+    if !bad.is_empty() {
+        bad.truncate(20);
+        bail!("symbols.sqlite e programa divergem:\n  {}", bad.join("\n  "));
+    }
+    Ok(())
+}
+
+/// Um `.cpp` de funções da árvore do `emit`.
+fn render_source(
+    funcs: &[&Func],
+    ovs: &Overrides,
+    lifted: &BTreeMap<u64, &LiftedFn>,
+    jt: &BTreeMap<u64, u32>,
+) -> String {
+    let mode = |a: u64| ovs.get(&a).map(|o| o.mode);
+    let n_manual = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Manual)).count();
+    let n_stub = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Stub)).count();
+    let n_lifted = funcs.len() - n_manual - n_stub;
+
+    // Declarações: definidas aqui ∪ chamadas diretamente daqui, em ordem de endereço (D1).
+    let defined: BTreeSet<u64> =
+        funcs.iter().map(|f| f.addr).filter(|a| mode(*a) != Some(Mode::Manual)).collect();
+    let mut decls = defined.clone();
+    for f in funcs {
+        if let Some(l) = lifted.get(&f.addr) {
+            decls.extend(l.callees.iter().copied());
+        }
+    }
+    let manual_decl = decls.iter().filter(|a| mode(**a) == Some(Mode::Manual)).count();
+    let code_len: usize = funcs.iter().filter_map(|f| lifted.get(&f.addr)).map(|l| l.code.len() + 128).sum();
+
+    let mut o = String::with_capacity(code_len + decls.len() * 48 + 1024);
+    emit::banner(&mut o, Tool::Emit, "Codigo levantado (x86_64 -> C++20): uma funcao C++ por funcao original, em ordem de endereco.");
+    let _ = writeln!(o, "// Compilar com: {CXXFLAGS_LINE} (nunca -ffast-math).");
+    emit::origin_header(&mut o, funcs, &format!("levantadas: {n_lifted}, stub: {n_stub}, manual em src/manual: {n_manual}"));
+    o.push_str("#include \"sc_lift_rt.h\"\n\n");
+    let _ = writeln!(
+        o,
+        "// Declaracoes (ordem de endereco): {} definidas aqui, {} de outras unidades ({manual_decl} manual).",
+        defined.len(),
+        decls.len() - defined.len()
+    );
+    for &a in &decls {
+        let _ = write!(o, "extern \"C\" void {}(CpuCtx *ctx);", fn_symbol(a));
+        if mode(a) == Some(Mode::Manual) {
+            o.push_str(" // manual (src/manual)");
+        } else if !defined.contains(&a) {
+            o.push_str(" // outra unidade");
+        }
+        o.push('\n');
+    }
+    for f in funcs {
+        emit::func_comment(&mut o, f, jt.get(&f.addr).copied().unwrap_or(0));
+        let sym = fn_symbol(f.addr);
+        match ovs.get(&f.addr) {
+            Some(ov) if ov.mode == Mode::Manual => {
+                let _ = writeln!(o, "// override manual: definicao de {sym} em src/manual/ ({})", c_string(&ov.reason));
+            }
+            Some(ov) => {
+                let _ = writeln!(o, "// override stub: {}", c_string(&ov.reason));
+                o.push_str(&verify::emit_stub_line(f.addr));
+                o.push('\n');
+            }
+            None => o.push_str(&lifted[&f.addr].code),
+        }
+    }
+    o
+}
+
+/// Gera em memória a árvore do `emit` e a verifica ([`verify::verify_emit`]).
+pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions) -> Result<EmitGenerated> {
+    emit::check_input(inp)?;
+    for a in ovs.keys() {
+        ensure!(inp.funcs.contains_key(a), "override {a:#x} não existe em functions");
+    }
+    check_program(inp, prog)?;
+    let jobs = opts.jobs.max(1);
+
+    // 1. Levanta todas as funções que não são override, em paralelo (resultado por endereço).
+    let t0 = Instant::now();
+    let todo: Vec<u64> = inp.funcs.keys().copied().filter(|a| !ovs.contains_key(a)).collect();
+    let results = par::map(&todo, jobs, |&a| lift_function(prog, a, &opts.lift));
+    let mut errors = Vec::new();
+    let mut fns: Vec<LiftedFn> = Vec::with_capacity(results.len());
+    for (a, r) in todo.iter().zip(results) {
+        match r {
+            Ok(f) => fns.push(f),
+            Err(e) => errors.push(format!("{a:#x} ({}): {e:#}", prog.func_name(*a))),
+        }
+    }
+    if !errors.is_empty() {
+        let n = errors.len();
+        errors.truncate(30);
+        bail!("emit: {n} funções não levantaram:\n  {}", errors.join("\n  "));
+    }
+    let lift_t = t0.elapsed();
+
+    // 2. Um `.cpp` por arquivo original (em paralelo; recolocado por caminho).
+    let t1 = Instant::now();
+    let by_addr: BTreeMap<u64, &LiftedFn> = fns.iter().map(|f| (f.addr, f)).collect();
+    let jt = inp.jump_tables_per_func();
+    let groups: Vec<(String, Vec<&Func>)> = emit::group_sources(inp).into_iter().collect();
+    let rendered = par::map(&groups, jobs, |(_, funcs)| render_source(funcs, ovs, &by_addr, &jt));
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for ((path, _), text) in groups.iter().zip(rendered) {
+        files.insert(path.clone(), text);
+    }
+    let t = emit::add_tables(&mut files, inp, ovs, Tool::Emit)?;
+    let render_t = t1.elapsed();
+
+    let mut st = EmitStats {
+        functions: inp.funcs.len(),
+        lifted: fns.len(),
+        stub: ovs.values().filter(|o| o.mode == Mode::Stub).count(),
+        manual: ovs.values().filter(|o| o.mode == Mode::Manual).count(),
+        source_files: groups.len(),
+        cpp_files: t.cpp_files,
+        lsda_total: prog.eh.len(),
+        text_table_len: t.text_table_len,
+        aligned: t.aligned,
+        unaligned: t.unaligned,
+        bytes: files.values().map(|c| c.len()).sum(),
+        ..EmitStats::default()
+    };
+    for f in &fns {
+        st.insns += f.insns;
+        st.blocks += f.blocks;
+        st.relax_rsp += f.safety.relax_rsp() as usize;
+        st.eh_fns += prog.eh.contains_key(&f.addr) as usize;
+        st.eh_calls += f.eh_calls;
+        st.setjmp_fns += (f.setjmp_sites > 0) as usize;
+        st.setjmp_sites += f.setjmp_sites;
+        st.longjmp_fns += (f.longjmp_sites > 0) as usize;
+        st.longjmp_sites += f.longjmp_sites;
+        st.unsupported += f.unsupported.len();
+    }
+    drop(by_addr);
+    drop(fns);
+
+    // 3. Verificação independente do texto gerado.
+    let t2 = Instant::now();
+    let report = verify::verify_emit(&files, inp, ovs)?;
+    ensure!(report.lifted == st.lifted && report.stub == st.stub, "contagens da verificação ≠ do gerador");
+    let timings = Timings { lift: lift_t, render: render_t, verify: t2.elapsed() };
+    Ok(EmitGenerated { files, stats: st, report, timings })
+}
