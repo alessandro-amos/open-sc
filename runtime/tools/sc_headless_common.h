@@ -12,7 +12,8 @@
  * os dois processos com `diff`); tempos e progresso vão para stderr.
  *
  *   sc_headless --stage init|dbpf|ecogame [--bin SimCitysub] [--fixups out/phase1/fixups.bin]
- *               [--data-dir …/SimCityData] [--package <x.package>] [--city <x.egb|ref-city.save>]
+ *               [--data-dir …/SimCityData] [--user-data-dir …/SimCityUserData] [--package <x.package>]
+ *               [--city <x.egb|ref-city.save>]
  *               [--ticks 1000] [--checkpoint-every 100] [--mxcsr 0x1F80|0x9F80] [--deterministic]
  *               [--out-dir <dir>] [--max-records N] [--arena-mb 2048] [--skip-setup-resources] [--verbose] [--quiet]
  *
@@ -75,8 +76,11 @@ inline constexpr uint64_t kJobManagerInit = 0x10048c540;       /* SP::cJobManage
 inline constexpr uint64_t kSpSetJobManager = 0x10047db70;
 inline constexpr uint32_t kDirIdData = 0xa02149;               /* SP::GetDataDir() */
 inline constexpr uint32_t kDirIdUser = 0xa02151;               /* diretório do usuário */
-inline constexpr uint32_t kDirIdRegionGames = 0x8f03c82;       /* jogos de região (%ls%s/state.egb); GB::InitGameVersions exige 0x8f03c83 ou este */
-inline constexpr uint32_t kDirIdRegionGames2 = 0x8f03c83;
+/* <usuário>/EcoGame/ (GB::cEcoGame::Init 0x10039c930 = GetDirFromID(0xa02151) + L"EcoGame/"): pacotes de
+ * scripts GlassBox (*-Scripts_<versão>.package). GB::InitGameVersions 0x10042c490 varre
+ * GetDirFromID(0x8f03c83) ou, se nulo, este (10042cdde) com L"*.package" — é daí que sai
+ * (anon)::sGameToVersionInfoMap (B7). Também é o diretório de LoadRegionGame (%ls%s/state.egb). */
+inline constexpr uint32_t kDirIdEcoGame = 0x8f03c82;
 /* SP::cAppSystem::PreInit 0x10086c7a0 (ordem replicada em stage_ecogame) */
 inline constexpr uint64_t kThreadGetThreadId = 0x10015c870;    /* EA::Thread::GetThreadId() */
 inline constexpr uint64_t kSpSetMainThreadId = 0x100490df0;    /* SP::SetMainThreadId(unsigned long long) */
@@ -95,6 +99,7 @@ inline constexpr uint64_t kAsyncRmCtor = 0x1004b32f0;          /* SP::cAsyncReso
 inline constexpr uint64_t kAsyncRmSize = 0xEF0;
 inline constexpr uint64_t kResManSetAsync = 0x10015e990;       /* EA::ResourceMan::SetAsync(IAsync*) */
 inline constexpr uint64_t kSpSetAsyncResourceManager = 0x10047dbe0;
+inline constexpr uint64_t kSpInitCacheSystem = 0x1004ae890;    /* SP::InitCacheSystem(ResourceMan::Manager*) (sRegistry + LRU) */
 /* SP::cAppSystem::Init 0x10086f9c0 */
 inline constexpr uint64_t kIdGeneratorCtor = 0x10048b210;      /* SP::cIDGenerator::cIDGenerator() C1 */
 inline constexpr uint64_t kIdGeneratorSize = 0x70;
@@ -103,6 +108,7 @@ inline constexpr uint64_t kSpApplyBuiltInPropertySettings = 0x1004c97a0;
 /* §3 GlassBox */
 inline constexpr uint64_t kGbRegisterRulesResourceFactory = 0x10040f6e0; /* GB::RegisterRulesResourceFactory(bool, bool) */
 inline constexpr uint64_t kGbInitGameVersions = 0x10042c490;   /* GB::InitGameVersions(eastl::vector<…>*) */
+inline constexpr uint64_t kGameToVersionInfoMap = 0x100fc96f0; /* (anon)::sGameToVersionInfoMap (__bss) */
 inline constexpr uint64_t kGbCreateEcoGame = 0x1003c1920;      /* GB::CreateEcoGame() → cEcoGame* (0x2258 B) */
 inline constexpr uint64_t kEcoGameWriteInternal = 0x1003ba330; /* GB::cEcoGame::WriteInternal(EA::IO::IStream*) */
 inline constexpr uint64_t kFileStreamCtor = 0x1001e0b00;       /* EA::IO::FileStream::FileStream(char const*) C1 */
@@ -131,7 +137,7 @@ inline constexpr uint64_t kMsgSetup = 0x28;
 inline constexpr uint64_t kAsyncAddRef = 0x00;
 /* GB::cEcoGame (0x100f625f0) */
 inline constexpr uint64_t kEgRelease = 0x08, kEgInitCore = 0x30, kEgLoadGame = 0x48, kEgUpdateBySimTicks = 0xb0,
-                          kEgSimTicks = 0xd0, kEgNumUnitSlots = 0x240, kEgNumZoneSlots = 0x2a0, kEgNumMaps = 0x228;
+                          kEgSimTicks = 0xd0, kEgNumUnitSlots = 0x240, kEgNumValidUnitSlots = 0x248, kEgNumZoneSlots = 0x2a0, kEgNumMaps = 0x228;
 } // namespace vt
 
 /* EA::IO: AccessFlags / CreationDisposition / ShareFlags. */
@@ -263,6 +269,7 @@ struct Options {
     std::string bin = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
     std::string fixups = "out/phase1/fixups.bin";
     std::string data_dir = "/Applications/SimCity.app/Contents/Resources/SimCityData";
+    std::string user_data_dir; /* vazio → <data-dir>/../SimCityUserData (cSimCityApp::Init sem -devDirs) */
     std::string package; /* vazio → <data-dir>/SimCity_App.package */
     std::string city;    /* vazio → ecogame para depois de InitCore */
     std::string out_dir;
@@ -281,7 +288,8 @@ struct Options {
 inline void usage(const char *tool) {
     std::fprintf(stderr,
                  "uso: %s [--stage init|dbpf|ecogame] [--bin SimCitysub] [--fixups fixups.bin]\n"
-                 "        [--data-dir SimCityData] [--package x.package] [--city x.egb|ref-city.save]\n"
+                 "        [--data-dir SimCityData] [--user-data-dir SimCityUserData] [--package x.package]\n"
+                 "        [--city x.egb|ref-city.save]\n"
                  "        [--ticks N=1000] [--checkpoint-every K=100] [--mxcsr 0x1F80|0x9F80] [--deterministic]\n"
                  "        [--out-dir dir] [--max-records N] [--arena-mb MB=2048] [--skip-setup-resources] [--verbose] [--quiet]\n",
                  tool);
@@ -341,6 +349,8 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
             if (!next(&o->fixups)) return false;
         } else if (a == "--data-dir") {
             if (!next(&o->data_dir)) return false;
+        } else if (a == "--user-data-dir") {
+            if (!next(&o->user_data_dir)) return false;
         } else if (a == "--package") {
             if (!next(&o->package)) return false;
         } else if (a == "--city") {
@@ -390,6 +400,11 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
     }
     while (o->data_dir.size() > 1 && o->data_dir.back() == '/') o->data_dir.pop_back();
     if (o->package.empty()) o->package = o->data_dir + "/SimCity_App.package";
+    if (o->user_data_dir.empty()) {
+        const size_t sl = o->data_dir.find_last_of('/');
+        o->user_data_dir = (sl == std::string::npos ? std::string(".") : o->data_dir.substr(0, sl)) + "/SimCityUserData";
+    }
+    while (o->user_data_dir.size() > 1 && o->user_data_dir.back() == '/') o->user_data_dir.pop_back();
     return true;
 }
 
@@ -940,6 +955,7 @@ inline void stage_ecogame(State &st) {
              {ga::kMsgServerCtor, "EA::Messaging::Server::Server"},
              {ga::kAsyncRmCtor, "SP::cAsyncResourceManager::cAsyncResourceManager"},
              {ga::kSpCreateGarbageMan, "SP::CreateGarbageMan"},
+             {ga::kSpInitCacheSystem, "SP::InitCacheSystem"},
              {ga::kSpSetupResources, "SP::SetupResources"},
              {ga::kGbRegisterRulesResourceFactory, "GB::RegisterRulesResourceFactory"},
              {ga::kGbInitGameVersions, "GB::InitGameVersions"},
@@ -989,20 +1005,29 @@ inline void stage_ecogame(State &st) {
     vcall(st, arm, vt::kAsyncAddRef, {}, "cAsyncResourceManager::AddRef");
     call_guest_addr(st, ga::kResManSetAsync, {arm}, "EA::ResourceMan::SetAsync");
     call_guest_addr(st, ga::kSpSetAsyncResourceManager, {arm}, "SP::SetAsyncResourceManager");
+    /* 6b. caches de recursos (PreInit 10086d730, logo depois do Trace::Server): sem isso (anon)::sRegistry
+     *     fica nulo e SP::FlushAllCaches (chamado por GB::InitGameVersions) desreferencia nulo */
+    call_guest_addr(st, ga::kSpInitCacheSystem, {rm}, "SP::InitCacheSystem(rm)");
     /* 7. diretório de dados (SP::GetDataDir, id 0xa02149), com separador final */
     const std::string data_dir = o.data_dir + "/";
     const uint64_t wdata = gwstr16(st, data_dir);
     call_guest_addr(st, ga::kSpRegisterDirectory, {ga::kDirIdData, wdata}, "SP::RegisterDirectory(0xa02149)");
-    /*    usuário e jogos de região (SetupDirectories usaria ~/Library/Application Support/…): diretório de
-     *    rascunho, vazio, igual nos dois lados (D9) */
+    /*    usuário (0xa02151): no app é <bundle>/Resources/SimCityUserData/ (cSimCityApp::Init sem -devDirs);
+     *    aqui um diretório de rascunho, vazio e igual nos dois lados (D9), para nada ser gravado no bundle. */
     {
         const std::string user = checkpoint_dir(st) + "/user/";
-        const std::string region = user + "RegionGames/";
-        if (!ensure_dir(region)) die(st, "não consegui criar " + region);
+        if (!ensure_dir(user)) die(st, "não consegui criar " + user);
         call_guest_addr(st, ga::kSpRegisterDirectory, {ga::kDirIdUser, gwstr16(st, user)}, "SP::RegisterDirectory(0xa02151)");
-        const uint64_t wreg = gwstr16(st, region);
-        call_guest_addr(st, ga::kSpRegisterDirectory, {ga::kDirIdRegionGames, wreg}, "SP::RegisterDirectory(0x8f03c82)");
-        call_guest_addr(st, ga::kSpRegisterDirectory, {ga::kDirIdRegionGames2, wreg}, "SP::RegisterDirectory(0x8f03c83)");
+    }
+    /*    EcoGame (0x8f03c82) = <SimCityUserData>/EcoGame/, exatamente o que cEcoGame::Init montaria sobre o
+     *    diretório de usuário do app: os 82 *-Scripts_*.package que GB::InitGameVersions registra (B7).
+     *    Só leitura (root:wheel 0644 no bundle). 0x8f03c83 (override) fica sem registro: no binário só há leituras dele. */
+    const std::string ecogame_dir = o.user_data_dir + "/EcoGame/";
+    {
+        struct stat sb;
+        if (::stat(ecogame_dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode))
+            die(st, "diretório EcoGame ausente: " + ecogame_dir + " (use --user-data-dir)");
+        call_guest_addr(st, ga::kSpRegisterDirectory, {ga::kDirIdEcoGame, gwstr16(st, ecogame_dir)}, "SP::RegisterDirectory(0x8f03c82)");
     }
     /* 8. pacotes de SimCityData (passa por SP::GetSystemInfo → ObjC: boot_analysis.md §4) */
     if (!o.skip_setup_resources) {
@@ -1027,6 +1052,11 @@ inline void stage_ecogame(State &st) {
     /* 10–11. regras GlassBox e versões dos scripts */
     call_guest_addr(st, ga::kGbRegisterRulesResourceFactory, {1, 1}, "GB::RegisterRulesResourceFactory(true, true)");
     call_guest_addr(st, ga::kGbInitGameVersions, {0}, "GB::InitGameVersions(nullptr)");
+    /* (anon)::sGameToVersionInfoMap = 2 eastl::hash_map (40 B cada; nº de elementos em +0x14), um por
+     * grupo kEcosystemGroup + {0, 1} (jogo base / DLC). */
+    fact(st, "ecogame.game_versions",
+         fmt("base=%u dlc=%u", gload<uint32_t>(st.host(ga::kGameToVersionInfoMap) + 0x14),
+             gload<uint32_t>(st.host(ga::kGameToVersionInfoMap) + 40 + 0x14)));
     /* 12. jogo (caminho de SC::cTerrainRegion::LoadRegionGame) */
     const uint64_t game = call_guest_addr(st, ga::kGbCreateEcoGame, {}, "GB::CreateEcoGame");
     if (!game) die(st, "GB::CreateEcoGame devolveu 0");
@@ -1059,23 +1089,37 @@ inline void stage_ecogame(State &st) {
     if (!(loaded & 0xFF)) die(st, "cEcoGame::LoadGame falhou");
     fact(st, "ecogame.loaded.simticks", fmt("%u", uint32_t(vcall(st, game, vt::kEgSimTicks, {}, "cEcoGame::SimTicks"))));
     fact(st, "ecogame.loaded.unit_slots", fmt("%u", uint32_t(vcall(st, game, vt::kEgNumUnitSlots, {}, "cEcoGame::NumUnitSlots"))));
+    fact(st, "ecogame.loaded.valid_unit_slots",
+         fmt("%u", uint32_t(vcall(st, game, vt::kEgNumValidUnitSlots, {}, "cEcoGame::NumValidUnitSlots"))));
     fact(st, "ecogame.loaded.zone_slots", fmt("%u", uint32_t(vcall(st, game, vt::kEgNumZoneSlots, {}, "cEcoGame::NumZoneSlots"))));
     fact(st, "ecogame.loaded.maps", fmt("%u", uint32_t(vcall(st, game, vt::kEgNumMaps, {}, "cEcoGame::NumMaps"))));
     perf(st, "ecogame_load_ms", ms_since(t0));
 
     /* 14. ticks com MXCSR do gate (0x1F80 / 0x9F80) e checkpoints a cada K ticks (tick 0 = pós-carga). */
     checkpoint(st, game, 0);
-    t0 = std::chrono::steady_clock::now();
+    /* Tempo só de UpdateBySimTicks (os checkpoints — WriteInternal + gzip + SHA-256 — ficam à parte). */
+    double tick_ms = 0, ckpt_ms = 0;
     for (uint32_t t = 1; t <= o.ticks; ++t) {
         set_progress("tick %u/%u", t, o.ticks);
+        const auto t1 = std::chrono::steady_clock::now();
         vcall(st, game, vt::kEgUpdateBySimTicks, {1}, "cEcoGame::UpdateBySimTicks(1)");
+        tick_ms += ms_since(t1);
         if (o.deterministic) sc_shims_det_advance_clock(kTickClockNs);
-        if ((o.checkpoint_every && t % o.checkpoint_every == 0) || t == o.ticks) checkpoint(st, game, t);
+        if ((o.checkpoint_every && t % o.checkpoint_every == 0) || t == o.ticks) {
+            const auto t2 = std::chrono::steady_clock::now();
+            checkpoint(st, game, t);
+            ckpt_ms += ms_since(t2);
+        }
     }
-    const double tick_ms = ms_since(t0);
     fact(st, "ecogame.ticks", fmt("%u", o.ticks));
     fact(st, "ecogame.final.simticks", fmt("%u", uint32_t(vcall(st, game, vt::kEgSimTicks, {}, "cEcoGame::SimTicks"))));
+    /* MXCSR da thread do tick depois dos N ticks: só os bits de controle (6..15) — as flags de exceção
+     * (0..5) são acumuladas pelo hardware no oráculo e não são modeladas no runtime (sc_fp.h). Prova que o
+     * modo do gate (0x1F80 / 0x9F80 = FTZ) continuou valendo durante toda a simulação. */
+    fact(st, "ecogame.final.mxcsr_control", fmt("0x%04X", st.ctx.mxcsr & 0xFFC0u));
+    log(st, "mxcsr final (com flags) = 0x%04X", st.ctx.mxcsr);
     perf(st, "ticks_ms", tick_ms);
+    perf(st, "checkpoints_ms", ckpt_ms);
     if (o.ticks) perf(st, "ms_por_tick", tick_ms / o.ticks);
 }
 
@@ -1159,7 +1203,10 @@ inline int run_main(int argc, char **argv, const Backend &be) {
     }
     if (be.report) be.report(*st);
     write_outputs(*st);
-    if (!st->tmp_dir.empty()) ::rmdir(st->tmp_dir.c_str());
+    if (!st->tmp_dir.empty()) { /* só diretórios vazios: rascunho do usuário + o temporário */
+        ::rmdir((st->tmp_dir + "/user").c_str());
+        ::rmdir(st->tmp_dir.c_str());
+    }
     fact(*st, "result", "ok");
     std::fflush(stdout);
     /* Sem destrutores: threads guest (jobs) podem continuar vivas; os atexit guest não rodam. */
