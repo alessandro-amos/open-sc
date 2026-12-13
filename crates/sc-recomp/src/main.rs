@@ -15,6 +15,8 @@ fn usage() -> ! {
          \x20                [--forms out/phase0/isa_forms.tsv] [--out-dir out/phase2/lift-coverage]\n\
          \x20                [--clang clang++] [--include runtime/include] [--no-compile] [--all-forms]\n\
          \x20 sc-recomp lift-stats [--bin CAMINHO] [--db ...] [--fixups ...] [--overrides overrides.toml]\n\
+         \x20 sc-recomp emit-insn-tests [--out out/phase2] [--forms out/phase0/isa_forms.tsv] [--vectors 10000]\n\
+         \x20                [--bin CAMINHO] [--db ...] [--fixups ...] [--no-real]\n\
          \n  skeleton       Fase 1: esqueleto C++20 (uma função por função original), dispatch_table.cpp,\n\
          \x20                oracle_overrides.cpp, sources.cmake e tree_sha256.txt; confere Gates 1(d) e 1(e)\n\
          \x20 lift           Fase 2: levanta as funções pedidas (e, com --transitive, os chamados diretos) para\n\
@@ -22,7 +24,9 @@ fn usage() -> ! {
          \x20 lift-coverage  Fase 2: levanta isoladamente uma instância real de cada forma do conjunto de 99%\n\
          \x20                (emit_all_defined_flags) e compila com -Werror; exit != 0 se faltar alguma\n\
          \x20 lift-stats     Fase 2: levanta em memória todas as funções (sem compilar) e resume cobertura,\n\
-         \x20                D5 (pilha segura) e switches por índice"
+         \x20                D5 (pilha segura) e switches por índice\n\
+         \x20 emit-insn-tests Fase 2 (D2): casos do teste diferencial por instrução (insn_cases.bin) e os\n\
+         \x20                wrappers levantados (lifted_insns.cpp) das formas do conjunto de 99%"
     );
     std::process::exit(2)
 }
@@ -44,6 +48,7 @@ fn main() -> Result<()> {
         "lift" => lift_cmd(&args[1..]),
         "lift-coverage" => coverage_cmd(&args[1..]),
         "lift-stats" => stats_cmd(&args[1..]),
+        "emit-insn-tests" => insn_tests_cmd(&args[1..]),
         "-h" | "--help" => usage(),
         _ => bail!("subcomando desconhecido: {cmd}"),
     }
@@ -292,5 +297,73 @@ fn stats_cmd(args: &[String]) -> Result<()> {
     for e in st.cfg_errors.iter().take(20) {
         println!("  erro: {e}");
     }
+    Ok(())
+}
+
+fn insn_tests_cmd(args: &[String]) -> Result<()> {
+    use sc_recomp::lift::insn_tests::{self, EmitConfig, class};
+    let mut c = Common::new();
+    let mut forms = PathBuf::from("out/phase0/isa_forms.tsv");
+    let mut out = insn_tests::default_out().to_path_buf();
+    let mut vectors = insn_tests::DEFAULT_VECTORS;
+    let mut real = true;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if c.take(a, &mut it) {
+            continue;
+        }
+        match a.as_str() {
+            "--forms" => forms = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--out" => out = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--vectors" => vectors = it.next().unwrap_or_else(|| usage()).parse().context("--vectors")?,
+            "--no-real" => real = false,
+            "-h" | "--help" => usage(),
+            _ => bail!("argumento desconhecido: {a}"),
+        }
+    }
+    let program = if real {
+        match c.load() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("emit-insn-tests: sem instâncias reais ({e:#}); só variantes sintéticas");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let cfg = EmitConfig { forms_path: forms, out_dir: out, vectors, program, coverage: (99, 100) };
+    let r = insn_tests::run(&cfg)?;
+    let mut by_class = [0usize; 8];
+    let mut reals = 0usize;
+    for (i, f) in r.forms.iter().enumerate() {
+        by_class[f.class as usize] += 1;
+        let nreal = f.variants.iter().filter(|v| v.real).count();
+        reals += nreal;
+        println!(
+            "{:>3} {:<28} {:>8} {:<13} {:>2} variantes{}  ex.: {}",
+            i + 1,
+            f.name,
+            f.total,
+            class::NAMES[f.class as usize],
+            f.variants.len(),
+            if nreal > 0 { " (1 real)" } else { "" },
+            f.variants.last().map(|v| v.disasm.as_str()).unwrap_or("-")
+        );
+    }
+    let pct = 100.0 * r.covered_total as f64 / r.grand_total as f64;
+    println!(
+        "emit-insn-tests: {} formas ({:.3}% de {} instruções), {} variantes ({} com operandos de instância real), {} vetores por forma",
+        r.forms.len(),
+        pct,
+        r.grand_total,
+        r.variants,
+        reals,
+        vectors
+    );
+    let classes: Vec<String> = by_class.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| format!("{} {n}", class::NAMES[i])).collect();
+    println!("  por classe: {}", classes.join(", "));
+    println!("  {} (FNV-1a 0x{:016x})", r.cases_path.display(), r.cases_hash);
+    println!("  {}", r.cpp_path.display());
     Ok(())
 }

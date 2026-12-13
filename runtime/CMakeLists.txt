@@ -79,3 +79,46 @@ add_custom_target(check_runtime_primitives
   DEPENDS test_runtime_primitives_tso1 test_runtime_primitives_tso0 test_runtime_primitives_plain
           test_runtime_primitives_ubsan
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
+# ---- Fase 2, Etapa 3/4: teste diferencial por instrução (D2) --------------------------------------
+#   cargo run -p sc-recomp --release -- emit-insn-tests --out out/phase2   → insn_cases.bin + lifted_insns.cpp
+#   out/build-x86_64/sc_insn_ref (x86_64 real: Linux Intel na CI; local sob Rosetta 2)  → ref_vectors.bin
+#   out/build-arm64/sc_insn_verify_{tso1,tso0,ubsan}                                  → 0 divergência
+# O runner só depende de tools/sc_insn_harness.h (compila fora deste CMake em Linux:
+#   c++ -std=c++20 -O2 runtime/tools/sc_insn_ref.cpp -o sc_insn_ref).
+set(SC_INSN_DIR "${SC_REPO_ROOT}/out/phase2" CACHE PATH "saída de sc-recomp emit-insn-tests e de sc_insn_ref")
+set(SC_INSN_CASES "${SC_INSN_DIR}/insn_cases.bin")
+set(SC_INSN_REF "${SC_INSN_DIR}/ref_vectors.bin")
+set(SC_INSN_LIFTED "${SC_INSN_DIR}/lifted_insns.cpp")
+
+if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
+  add_executable(sc_insn_ref tools/sc_insn_ref.cpp)
+  target_compile_options(sc_insn_ref PRIVATE -O2 ${SC_CXX_FLAGS})
+  if(EXISTS "${SC_INSN_CASES}" AND EXISTS "${SC_INSN_REF}")
+    # Determinismo: regerar os vetores de referência dá o mesmo arquivo byte a byte.
+    add_test(NAME sc_insn_ref_determinismo
+      COMMAND ${CMAKE_COMMAND}
+        -DREF=$<TARGET_FILE:sc_insn_ref> -DCASES=${SC_INSN_CASES} -DEXPECTED=${SC_INSN_REF}
+        -DOUT=${CMAKE_BINARY_DIR}/ref_vectors.bin -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/sc_insn_ref_check.cmake)
+    set_tests_properties(sc_insn_ref_determinismo PROPERTIES LABELS insn_diff TIMEOUT 1200)
+  endif()
+endif()
+
+if(EXISTS "${SC_INSN_LIFTED}")
+  function(sc_add_insn_verify_variant name)
+    cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
+    add_executable(${name} tools/sc_insn_verify.cpp ${SC_INSN_LIFTED} ${SC_RT_ALL_SOURCES})
+    target_include_directories(${name} PRIVATE include src tools)
+    target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS};${V_COPTS}>")
+    target_link_options(${name} PRIVATE ${V_LOPTS})
+    if(EXISTS "${SC_INSN_CASES}" AND EXISTS "${SC_INSN_REF}")
+      add_test(NAME ${name} COMMAND ${name} --cases ${SC_INSN_CASES} --ref ${SC_INSN_REF} --label ${name})
+      set_tests_properties(${name} PROPERTIES LABELS insn_diff TIMEOUT 1800)
+    endif()
+  endfunction()
+  sc_add_insn_verify_variant(sc_insn_verify_tso1 COPTS -O3 -DSC_TSO=1)
+  sc_add_insn_verify_variant(sc_insn_verify_tso0 COPTS -O3 -DSC_TSO=0)
+  sc_add_insn_verify_variant(sc_insn_verify_ubsan
+    COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
+    LOPTS -fsanitize=undefined)
+endif()

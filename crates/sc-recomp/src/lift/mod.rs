@@ -12,6 +12,7 @@ pub mod cfg;
 pub mod compile;
 pub mod coverage;
 pub mod emit;
+pub mod insn_tests;
 pub mod liveness;
 pub mod operands;
 pub mod ops_int;

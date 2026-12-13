@@ -1,0 +1,10 @@
+# ctest: roda sc_insn_ref de novo e confere que ref_vectors.bin sai idêntico byte a byte.
+execute_process(COMMAND ${REF} --cases ${CASES} --out ${OUT} --quiet RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "sc_insn_ref falhou (${rc})")
+endif()
+execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files ${OUT} ${EXPECTED} RESULT_VARIABLE same)
+if(NOT same EQUAL 0)
+  message(FATAL_ERROR "ref_vectors.bin regenerado difere de ${EXPECTED}")
+endif()
+message(STATUS "ref_vectors.bin regenerado idêntico a ${EXPECTED}")
