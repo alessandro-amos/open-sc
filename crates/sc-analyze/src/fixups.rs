@@ -11,14 +11,13 @@ pub enum BindKind {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // tipos/ordinais/offsets lazy vão para fixups.bin (Fase 1)
 pub struct Rebase {
     pub addr: u64,
     pub kind: u8,
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
+#[allow(dead_code)] // `ordinal`/`lazy_off`: só auditoria; o carregador aplica todo bind de imediato (D3)
 pub struct Bind {
     pub addr: u64,
     pub symbol: String,

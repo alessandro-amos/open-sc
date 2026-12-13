@@ -56,6 +56,16 @@ pub struct FuncMeta {
     pub module: String,
 }
 
+/// STABS `FUN` que cobre o endereço `e` (a de maior início ≤ `e`, se `e` cai dentro dela).
+pub fn stab_covering(st: &Symtab, e: u64) -> Option<&crate::symtab::StabFun> {
+    let idx = st.funs.partition_point(|f| f.addr <= e);
+    if idx == 0 {
+        return None;
+    }
+    let f = &st.funs[idx - 1];
+    if e < f.addr + f.size.max(1) { Some(f) } else { None }
+}
+
 pub fn func_meta(st: &Symtab, entries: &BTreeSet<u64>) -> BTreeMap<u64, FuncMeta> {
     let mut out = BTreeMap::new();
     let syms: BTreeMap<u64, &str> = st
@@ -65,14 +75,7 @@ pub fn func_meta(st: &Symtab, entries: &BTreeSet<u64>) -> BTreeMap<u64, FuncMeta
         .map(|n| (n.n_value, n.name.as_str()))
         .collect();
     for &e in entries {
-        // STABS FUN que cobre a entrada
-        let idx = st.funs.partition_point(|f| f.addr <= e);
-        let sf = if idx > 0 {
-            let f = &st.funs[idx - 1];
-            if e < f.addr + f.size.max(1) { Some(f) } else { None }
-        } else {
-            None
-        };
+        let sf = stab_covering(st, e);
         let name = syms
             .get(&e)
             .map(|s| s.to_string())
@@ -193,26 +196,91 @@ fn operand_form(ins: &Instruction) -> String {
     s
 }
 
-pub struct Audit<'a> {
-    pub ok: bool,
-    pub code: Code<'a>,
-    pub funcs: BTreeMap<u64, FuncInfo>,
-    pub meta: BTreeMap<u64, FuncMeta>,
-    pub lists: crate::lists::Lists,
-}
-
-pub fn run<'a>(cx: &Ctx<'a>, out: &Path) -> Result<Audit<'a>> {
-    std::fs::create_dir_all(out)?;
-    let (code, funcs) = explore_all(cx);
-    let meta = func_meta(cx.st, &code.entries);
-
-    // instruções únicas (código compartilhado conta uma vez)
+/// Instruções únicas (código compartilhado conta uma vez): endereço → (dona de menor endereço, instrução).
+pub fn unique_insns(funcs: &BTreeMap<u64, FuncInfo>) -> BTreeMap<u64, (u64, Instruction)> {
     let mut insn_owner: BTreeMap<u64, (u64, Instruction)> = BTreeMap::new();
     for f in funcs.values() {
         for (&a, i) in &f.insns {
             insn_owner.entry(a).or_insert((f.entry, *i));
         }
     }
+    insn_owner
+}
+
+/// Atribuição dos bytes de `__text` (Gate 1(a)).
+pub struct TextCoverage {
+    pub size: u64,
+    pub code: usize,
+    pub table: usize,
+    pub padding: usize,
+    /// Bytes logo após chamada a import que não retorna.
+    pub dead: usize,
+    /// Faixas não atribuídas (início, tamanho).
+    pub gaps: Vec<(u64, usize)>,
+}
+
+impl TextCoverage {
+    pub fn unassigned(&self) -> usize {
+        self.gaps.iter().map(|g| g.1).sum()
+    }
+}
+
+pub fn text_coverage(cx: &Ctx, code: &Code, funcs: &BTreeMap<u64, FuncInfo>, insn_owner: &BTreeMap<u64, (u64, Instruction)>) -> TextCoverage {
+    let text = cx.img.text();
+    let mut covered = vec![0u8; text.size as usize]; // 0 nada, 1 código, 2 tabela
+    for (&a, (_, i)) in insn_owner {
+        let o = (a - text.addr) as usize;
+        for b in &mut covered[o..o + i.len()] {
+            *b = 1;
+        }
+    }
+    for f in funcs.values() {
+        for &(s, e) in &f.tables {
+            if text.contains(s) {
+                let o = (s - text.addr) as usize;
+                let eo = ((e.min(text.end())) - text.addr) as usize;
+                for b in &mut covered[o..eo] {
+                    if *b == 0 {
+                        *b = 2;
+                    }
+                }
+            }
+        }
+    }
+    let code_b = covered.iter().filter(|b| **b == 1).count();
+    let tab_b = covered.iter().filter(|b| **b == 2).count();
+    // bytes não cobertos: padding (nop/int3/zero) ou desconhecido
+    let bytes = cx.img.section_bytes(text);
+    let mut pad = 0usize;
+    let mut dead = 0usize;
+    let mut gaps: Vec<(u64, usize)> = vec![];
+    let mut i = 0;
+    while i < covered.len() {
+        if covered[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < covered.len() && covered[i] == 0 {
+            i += 1;
+        }
+        if is_padding(&bytes[s..i]) {
+            pad += i - s;
+        } else if after_noreturn_import(insn_owner, code, text.addr + s as u64) {
+            dead += i - s;
+        } else {
+            gaps.push((text.addr + s as u64, i - s));
+        }
+    }
+    TextCoverage { size: text.size, code: code_b, table: tab_b, padding: pad, dead, gaps }
+}
+
+/// Fase 0 completa; devolve `true` se o gate passou.
+pub fn run(cx: &Ctx, out: &Path) -> Result<bool> {
+    std::fs::create_dir_all(out)?;
+    let (code, funcs) = explore_all(cx);
+    let meta = func_meta(cx.st, &code.entries);
+    let insn_owner = unique_insns(&funcs);
     let mut summary = String::new();
     let total_insn = insn_owner.len();
     writeln!(summary, "funções exploradas: {}", funcs.len())?;
@@ -395,53 +463,9 @@ pub fn run<'a>(cx: &Ctx<'a>, out: &Path) -> Result<Audit<'a>> {
     std::fs::write(out.join("noreturn_local.tsv"), nr)?;
 
     // cobertura de bytes do __text
-    let text = cx.img.text();
-    let mut covered = vec![0u8; text.size as usize]; // 0 nada, 1 código, 2 tabela
-    for (&a, (_, i)) in &insn_owner {
-        let o = (a - text.addr) as usize;
-        for b in &mut covered[o..o + i.len()] {
-            *b = 1;
-        }
-    }
-    for f in funcs.values() {
-        for &(s, e) in &f.tables {
-            if text.contains(s) {
-                let o = (s - text.addr) as usize;
-                let eo = ((e.min(text.end())) - text.addr) as usize;
-                for b in &mut covered[o..eo] {
-                    if *b == 0 {
-                        *b = 2;
-                    }
-                }
-            }
-        }
-    }
-    let code_b = covered.iter().filter(|b| **b == 1).count();
-    let tab_b = covered.iter().filter(|b| **b == 2).count();
-    // bytes não cobertos: padding (nop/int3/zero) ou desconhecido
-    let bytes = cx.img.section_bytes(text);
-    let mut pad = 0usize;
-    let mut dead = 0usize;
-    let mut gaps: Vec<(u64, usize)> = vec![];
-    let mut i = 0;
-    while i < covered.len() {
-        if covered[i] != 0 {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < covered.len() && covered[i] == 0 {
-            i += 1;
-        }
-        if is_padding(&bytes[s..i]) {
-            pad += i - s;
-        } else if after_noreturn_import(&insn_owner, &code, text.addr + s as u64) {
-            dead += i - s;
-        } else {
-            gaps.push((text.addr + s as u64, i - s));
-        }
-    }
-    let gap_b: usize = gaps.iter().map(|g| g.1).sum();
+    let cov = text_coverage(cx, &code, &funcs, &insn_owner);
+    let (text, code_b, tab_b, pad, dead, gaps) = (cx.img.text(), cov.code, cov.table, cov.padding, cov.dead, &cov.gaps);
+    let gap_b = cov.unassigned();
     writeln!(
         summary,
         "__text {} B: código {code_b}, tabela {tab_b}, padding {pad}, morto após noreturn de import {dead}, não atribuído {gap_b} em {} faixas",
@@ -449,14 +473,14 @@ pub fn run<'a>(cx: &Ctx<'a>, out: &Path) -> Result<Audit<'a>> {
         gaps.len()
     )?;
     let mut gs = String::new();
-    for (a, n) in &gaps {
+    for (a, n) in gaps {
         let owner = code.entries.range(..=*a).next_back().copied().unwrap_or(0);
         let nm = meta.get(&owner).map(|m| m.name.as_str()).unwrap_or("?");
         writeln!(gs, "{a:#x}\t{n}\t{owner:#x}\t{nm}")?;
     }
     std::fs::write(out.join("text_gaps.tsv"), gs)?;
 
-    let lists = crate::lists::run(cx, &code, &funcs, &meta, out)?;
+    let lists = crate::lists::run(cx, &code, &funcs, &meta, Some(out))?;
     let list_pending = lists.pending;
     summary.push_str(&lists.summary);
     let invalid = an_kinds.values().sum::<usize>();
@@ -468,7 +492,7 @@ pub fn run<'a>(cx: &Ctx<'a>, out: &Path) -> Result<Audit<'a>> {
     )?;
     print!("{summary}");
     std::fs::write(out.join("summary.txt"), &summary)?;
-    Ok(Audit { ok, code, funcs, meta, lists })
+    Ok(ok)
 }
 
 /// O byte `a` vem logo depois de uma chamada a import que não retorna?

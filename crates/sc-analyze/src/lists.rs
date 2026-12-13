@@ -211,7 +211,14 @@ pub struct Lists {
     pub platform: BTreeMap<u64, String>,
 }
 
-pub fn run(cx: &Ctx, code: &Code, funcs: &BTreeMap<u64, FuncInfo>, meta: &BTreeMap<u64, FuncMeta>, out: &Path) -> Result<Lists> {
+/// Calcula as listas; com `out`, grava também os `.tsv` da Fase 0.
+pub fn run(cx: &Ctx, code: &Code, funcs: &BTreeMap<u64, FuncInfo>, meta: &BTreeMap<u64, FuncMeta>, out: Option<&Path>) -> Result<Lists> {
+    let put = |name: &str, body: &str| -> Result<()> {
+        if let Some(o) = out {
+            std::fs::write(o.join(name), body)?;
+        }
+        Ok(())
+    };
     let mut cb_out: BTreeMap<String, String> = BTreeMap::new();
     let mut summary = String::new();
     // ---- biblioteca de cada import (ordinal em n_desc) ----
@@ -328,7 +335,7 @@ pub fn run(cx: &Ctx, code: &Code, funcs: &BTreeMap<u64, FuncInfo>, meta: &BTreeM
         let v: Vec<&str> = via.get(n).map(|s| s.iter().copied().collect()).unwrap_or_default();
         writeln!(t, "{n}\t{lib}\t{ks}\t{}", v.join(","))?;
     }
-    std::fs::write(out.join("imports.tsv"), t)?;
+    put("imports.tsv", &t)?;
     writeln!(summary, "imports: {} (função {nfunc}, dado {ndata}, ausentes no host {nabs})", imports.len())?;
 
     // ---- data_imports.tsv (D3) ----
@@ -339,7 +346,7 @@ pub fn run(cx: &Ctx, code: &Code, funcs: &BTreeMap<u64, FuncInfo>, meta: &BTreeM
             writeln!(d, "{n}\t{lib}\t{s}\t{}", v.join(","))?;
         }
     }
-    std::fs::write(out.join("data_imports.tsv"), d)?;
+    put("data_imports.tsv", &d)?;
     let mut ab = String::new();
     for (n, lib) in &imports {
         if kinds[n] == ImportKind::Absent {
@@ -403,8 +410,8 @@ pub fn run(cx: &Ctx, code: &Code, funcs: &BTreeMap<u64, FuncInfo>, meta: &BTreeM
             }
         }
     }
-    std::fs::write(out.join("callbacks_review.tsv"), rv)?;
-    std::fs::write(out.join("callbacks.tsv"), c)?;
+    put("callbacks_review.tsv", &rv)?;
+    put("callbacks.tsv", &c)?;
     writeln!(summary, "imports que recebem callback: {ncb}")?;
     writeln!(
         summary,
@@ -464,7 +471,7 @@ pub fn run(cx: &Ctx, code: &Code, funcs: &BTreeMap<u64, FuncInfo>, meta: &BTreeM
         }
         writeln!(o, "{a:#x}\t{}\t{}\t{}", m.map(|m| m.name.as_str()).unwrap_or("?"), m.map(|m| m.module.as_str()).unwrap_or("?"), w.join("; "))?;
     }
-    std::fs::write(out.join("platform_overrides.tsv"), o)?;
+    put("platform_overrides.tsv", &o)?;
     writeln!(summary, "funções para override de plataforma (D8): {} {by_reason:?}", ov.len())?;
     let pending = struct_only.len() + kinds.values().filter(|k| **k == ImportKind::Absent).count();
     let platform = ov

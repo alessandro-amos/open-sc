@@ -29,7 +29,6 @@ impl Nlist {
 
 /// Função segundo os STABS.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // `object` alimenta symbols.sqlite (Fase 1)
 pub struct StabFun {
     pub addr: u64,
     pub size: u64,

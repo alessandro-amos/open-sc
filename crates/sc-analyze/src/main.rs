@@ -3,7 +3,9 @@ mod cfg;
 mod consts;
 mod eh;
 mod fixups;
+mod fixups_bin;
 mod imports;
+mod index;
 mod lists;
 mod macho;
 mod overrides;
@@ -17,7 +19,7 @@ const DEFAULT_BIN: &str = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
 fn usage() -> ! {
     eprintln!(
         "uso: sc-analyze <subcomando> [--bin CAMINHO]\n\
-         subcomandos:\n  info      segmentos, seções, contagens de símbolos/STABS/fixups\n  audit [DIR]  Fase 0: descida recursiva, ISA, jmp indireto (saída em DIR, padrão out/phase0)"
+         subcomandos:\n  info      segmentos, seções, contagens de símbolos/STABS/fixups\n  audit [DIR]  Fase 0: descida recursiva, ISA, jmp indireto (saída em DIR, padrão out/phase0)\n  index [DIR]  Fase 1: symbols.sqlite + fixups.bin e Gate 1(a,b,c) (saída em DIR, padrão out/phase1)"
     );
     std::process::exit(2)
 }
@@ -34,15 +36,22 @@ fn main() -> Result<()> {
     let img = macho::Image::parse(&data)?;
     match cmd.as_str() {
         "info" => info(&img),
-        "audit" => {
+        "audit" | "index" => {
             let st = symtab::Symtab::parse(&img);
             let fx = fixups::parse(&img)?;
             let imps = imports::Imports::build(&img, &st, &fx);
             let ov = overrides::Overrides::load(std::path::Path::new("overrides.toml"))?;
             let eh = eh::parse(&img)?;
             let cx = audit::Ctx { img: &img, st: &st, fx: &fx, imps: &imps, ov: &ov, eh: &eh };
-            let out = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_else(|| "out/phase0".into()));
-            let ok = audit::run(&cx, &out)?.ok;
+            let ok = if cmd == "audit" {
+                let out = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_else(|| "out/phase0".into()));
+                audit::run(&cx, &out)?
+            } else {
+                let out = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_else(|| "out/phase1".into()));
+                let o = index::run(&cx, &out)?;
+                print!("{}{}", o.summary, o.hash_lines());
+                o.ok
+            };
             if !ok {
                 std::process::exit(1);
             }

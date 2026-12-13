@@ -76,7 +76,6 @@ pub enum IjmpKind {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // `func` é consumido pelo sc-recomp (Fase 1)
 pub struct Ijmp {
     pub func: u64,
     pub addr: u64,
@@ -520,7 +519,8 @@ impl<'a> Code<'a> {
         Ijmp { func: entry, addr: a, kind, targets, text: text.into() }
     }
 
-    fn table_entry(&self, tbl: u64, k: u32, absolute: bool) -> Option<u64> {
+    /// Alvo da entrada `k` de uma jump table (relativa: `tbl + i32`, absoluta: `u64`).
+    pub fn table_entry(&self, tbl: u64, k: u32, absolute: bool) -> Option<u64> {
         if absolute {
             self.img.u64_at(tbl + 8 * k as u64)
         } else {

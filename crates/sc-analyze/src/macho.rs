@@ -33,7 +33,6 @@ impl Section {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct Segment {
     pub index: u8,
     pub name: String,
@@ -41,6 +40,8 @@ pub struct Segment {
     pub vmsize: u64,
     pub fileoff: u64,
     pub filesize: u64,
+    pub maxprot: u32,
+    pub initprot: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,7 +51,7 @@ pub struct Blob {
 }
 
 #[derive(Debug, Default)]
-#[allow(dead_code)] // export trie: Fase 1
+#[allow(dead_code)] // export trie: ainda não consumida
 pub struct DyldInfo {
     pub rebase: Blob,
     pub bind: Blob,
@@ -122,6 +123,8 @@ impl<'a> Image<'a> {
                         vmsize: seg.vmsize.get(e),
                         fileoff: seg.fileoff.get(e),
                         filesize: seg.filesize.get(e),
+                        maxprot: seg.maxprot.get(e).0,
+                        initprot: seg.initprot.get(e).0,
                     });
                     seg_idx += 1;
                     for s in seg.sections(e, sdata)? {
