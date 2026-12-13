@@ -100,6 +100,50 @@ sc_add_eh_setjmp_variant(test_eh_setjmp_ubsan
   COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
   LOPTS -fsanitize=undefined)
 
+# ---- Fase 3, Etapa 3: shims do sistema (libSystem.B.dylib, libc++.1.dylib, imports de dado, D9) ----
+# Mesmo fonte em arm64 (sc-runtime) e x86_64 (sc-oracle). Os .cpp de shims compilam com -Wpedantic.
+set(SC_SHIMS_SOURCES
+  src/shims/sc_shims_register.cpp
+  src/shims/sc_shims_det.cpp
+  src/shims/sc_shims_mem_str.cpp
+  src/shims/sc_shims_math_fp.cpp
+  src/shims/sc_shims_variadic.cpp
+  src/shims/sc_shims_io_os.cpp
+  src/shims/sc_shims_callbacks.cpp
+  src/shims/sc_shims_mach.cpp
+  src/shims/sc_shims_threads.cpp
+  src/shims/sc_shims_cxx.cpp
+  src/shims/sc_shims_data.cpp)
+set_source_files_properties(${SC_SHIMS_SOURCES} tests/test_shims.cpp PROPERTIES COMPILE_OPTIONS -Wpedantic)
+set(SC_SHIMS_LIBS)
+if(APPLE)
+  list(APPEND SC_SHIMS_LIBS "-framework CoreFoundation")
+endif()
+
+add_library(sc_shims STATIC ${SC_SHIMS_SOURCES})
+target_include_directories(sc_shims PUBLIC include PRIVATE src src/shims)
+target_link_libraries(sc_shims PUBLIC sc_runtime ${SC_SHIMS_LIBS})
+target_compile_options(sc_shims PRIVATE ${SC_CXX_FLAGS})
+
+function(sc_add_shims_variant name)
+  cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
+  add_executable(${name} tests/test_shims.cpp ${SC_SHIMS_SOURCES} ${SC_RT_ALL_SOURCES})
+  target_include_directories(${name} PRIVATE include src src/shims)
+  target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS};${V_COPTS}>")
+  target_link_options(${name} PRIVATE ${V_LOPTS})
+  target_link_libraries(${name} PRIVATE ${SC_SHIMS_LIBS})
+  target_compile_definitions(${name} PRIVATE
+    SC_TEST_BINARY_PATH="${SC_BINARY_PATH}"
+    SC_TEST_FIXUPS_PATH="${SC_FIXUPS_PATH}"
+    SC_TEST_PHASE0_DIR="${SC_REPO_ROOT}/out/phase0")
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES LABELS shims TIMEOUT 300)
+endfunction()
+sc_add_shims_variant(test_shims COPTS -O2 -DSC_TSO=1)
+sc_add_shims_variant(test_shims_ubsan
+  COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
+  LOPTS -fsanitize=undefined)
+
 # ---- Fase 2, Etapa 3/4: teste diferencial por instrução (D2) --------------------------------------
 #   cargo run -p sc-recomp --release -- emit-insn-tests --out out/phase2   → insn_cases.bin + lifted_insns.cpp
 #   out/build-x86_64/sc_insn_ref (x86_64 real: Linux Intel na CI; local sob Rosetta 2)  → ref_vectors.bin
