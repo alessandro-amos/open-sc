@@ -69,8 +69,13 @@ pub fn load(path: &Path) -> Result<Vec<FunctionOv>> {
     parse_str(&s).with_context(|| format!("em {}", path.display()))
 }
 
+/// Tamanho do desvio do `sc-oracle` (`movabs rax, imm64; jmp rax`, `kScOraclePatchSize`): uma
+/// função `manual` precisa ter pelo menos isso, senão o desvio invade a função seguinte.
+pub const ORACLE_PATCH_SIZE: u64 = 12;
+
 /// Gate 1(e), parte de entrada: todo `[[function]]` existe em `functions`, sem endereço
-/// duplicado, `mode` ∈ {manual, stub}, `reason` preenchido e `name` (se dado) igual ao da tabela.
+/// duplicado, `mode` ∈ {manual, stub}, `reason` preenchido, `name` (se dado) igual ao da tabela e,
+/// para `manual`, `size >= 12` (o desvio do oráculo cabe na função).
 pub fn validate(list: &[FunctionOv], funcs: &BTreeMap<u64, Func>) -> Result<Overrides> {
     let mut out = Overrides::new();
     let mut errors = Vec::new();
@@ -91,6 +96,12 @@ pub fn validate(list: &[FunctionOv], funcs: &BTreeMap<u64, Func>) -> Result<Over
                     && n != &f.name
                 {
                     errors.push(format!("{a:#x}: name {n:?} difere de functions.name {:?}", f.name));
+                }
+                if mode == Mode::Manual && f.size < ORACLE_PATCH_SIZE {
+                    errors.push(format!(
+                        "{a:#x}: função `manual` com {} B (< {ORACLE_PATCH_SIZE}): o desvio do sc-oracle invadiria a seguinte",
+                        f.size
+                    ));
                 }
             }
         }

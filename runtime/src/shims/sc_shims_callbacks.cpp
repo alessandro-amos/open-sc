@@ -298,10 +298,17 @@ thread_local bool t_dlerror_set = false;
 std::mutex g_dlsym_handler_mu;
 ScDlsymHandler g_dlsym_handler;
 
+/* Etapa 4/6: símbolos de dlsym com tratamento específico (EAWebKit/gglibsteam_api). */
+std::map<std::string, ScFn, std::less<>> g_dlsym_registry;
+
 constexpr uint32_t kNeutralStubs = 4096;
 std::array<std::atomic<bool>, kNeutralStubs> g_neutral_logged{};
+std::array<std::atomic<uint64_t>, kNeutralStubs + 1> g_neutral_calls{}; // [kNeutralStubs] = transbordo
+std::atomic<uint64_t> g_neutral_calls_total{0};
 
 void neutral_stub_impl(CpuCtx *ctx, uint32_t idx) {
+    g_neutral_calls[idx < kNeutralStubs ? idx : kNeutralStubs].fetch_add(1, std::memory_order_relaxed);
+    g_neutral_calls_total.fetch_add(1, std::memory_order_relaxed);
     if (idx < kNeutralStubs && !g_neutral_logged[idx].exchange(true) && !globals().cfg.quiet) {
         const std::string n = globals().loader ? globals().loader->dlsym_slot_name(static_cast<int32_t>(idx)) : std::string("?");
         std::fprintf(stderr, "sc: stub neutro de dlsym chamado: '%s' (rax = 0, xmm0 = 0)\n", n.c_str());
@@ -385,11 +392,15 @@ void s_dlsym(CpuCtx *ctx) {
         ret(ctx);
         return;
     }
-    // 2. handler da Etapa 4 / 3. shim conhecido / 4. stub neutro
+    // 2. handler (ScDlsymHandler) / 2b. registro por símbolo (Etapa 4) / 3. shim conhecido / 4. stub neutro
     ScFn fn = nullptr;
     {
         std::lock_guard<std::mutex> g(g_dlsym_handler_mu);
         if (g_dlsym_handler) fn = g_dlsym_handler(sym);
+        if (!fn) {
+            auto it = g_dlsym_registry.find(std::string_view(sym));
+            if (it != g_dlsym_registry.end()) fn = it->second;
+        }
     }
     if (!fn) fn = sc_shims_find(mangled);
     ScLoader *l = globals().loader;
@@ -409,7 +420,19 @@ void s_dlsym(CpuCtx *ctx) {
         return;
     }
     if (!rt->import_shim(rt->loader()->header().import_func_count + static_cast<uint32_t>(idx))) {
-        if (!fn) fn = static_cast<uint32_t>(idx) < kNeutralStubs ? kNeutral[static_cast<size_t>(idx)] : neutral_stub_overflow;
+        if (!fn) {
+            fn = static_cast<uint32_t>(idx) < kNeutralStubs ? kNeutral[static_cast<size_t>(idx)] : neutral_stub_overflow;
+            // D8 (EAWebKit, gglibsteam_api…): o corte é aqui — registra de qual handle veio o símbolo.
+            std::string from = "RTLD_DEFAULT";
+            {
+                std::lock_guard<std::mutex> g(g_dl_mu);
+                for (const auto &kv : g_dl_handles)
+                    if (addr(kv.second) == a0(ctx)) from = kv.first;
+            }
+            if (a0(ctx) == addr(&g_main_handle)) from = "(programa principal)";
+            log_once((std::string("dlsym:") + sym).c_str(), "dlsym(\"%s\", \"%s\"): stub neutro registrado (D8; rax = 0)", from.c_str(),
+                     sym);
+        }
         rt->register_dlsym_slot(static_cast<uint32_t>(idx), fn);
     }
     ctx->rax = slot;
@@ -662,6 +685,24 @@ void sc_shims_set_dlsym_handler(ScDlsymHandler handler) {
     std::lock_guard<std::mutex> g(g_dlsym_handler_mu);
     g_dlsym_handler = std::move(handler);
 }
+
+void sc_shims_dlsym_register(std::string_view symbol, ScFn fn) {
+    std::lock_guard<std::mutex> g(g_dlsym_handler_mu);
+    if (fn) g_dlsym_registry[std::string(symbol)] = fn;
+    else if (auto it = g_dlsym_registry.find(symbol); it != g_dlsym_registry.end()) g_dlsym_registry.erase(it);
+}
+
+uint64_t sc_shims_dlsym_neutral_calls(std::string_view symbol) {
+    ScLoader *l = globals().loader;
+    if (!l) return 0;
+    const uint32_t n = l->dlsym_slots_used();
+    for (uint32_t i = 0; i < n; ++i)
+        if (l->dlsym_slot_name(static_cast<int32_t>(i)) == symbol)
+            return g_neutral_calls[i < kNeutralStubs ? i : kNeutralStubs].load(std::memory_order_relaxed);
+    return 0;
+}
+
+uint64_t sc_shims_dlsym_neutral_calls_total() { return g_neutral_calls_total.load(std::memory_order_relaxed); }
 
 void sc_shims_run_atexit(CpuCtx *ctx) {
     for (;;) {

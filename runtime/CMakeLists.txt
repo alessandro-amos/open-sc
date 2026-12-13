@@ -113,7 +113,9 @@ set(SC_SHIMS_SOURCES
   src/shims/sc_shims_mach.cpp
   src/shims/sc_shims_threads.cpp
   src/shims/sc_shims_cxx.cpp
-  src/shims/sc_shims_data.cpp)
+  src/shims/sc_shims_data.cpp
+  src/shims/sc_shims_gl_noop.cpp
+  src/shims/sc_shims_platform.cpp)
 set_source_files_properties(${SC_SHIMS_SOURCES} tests/test_shims.cpp PROPERTIES COMPILE_OPTIONS -Wpedantic)
 set(SC_SHIMS_LIBS)
 if(APPLE)
@@ -141,6 +143,53 @@ function(sc_add_shims_variant name)
 endfunction()
 sc_add_shims_variant(test_shims COPTS -O2 -DSC_TSO=1)
 sc_add_shims_variant(test_shims_ubsan
+  COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
+  LOPTS -fsanitize=undefined)
+
+# ---- Fase 3, Etapa 4: GL no-op, plataforma headless (803/803 imports de função) e overrides D8 ------
+# src/manual/ (overrides `manual` de overrides.toml) compila em arm64 (sc-runtime) e x86_64 (sc-oracle).
+# O teste linka também src/recomp/oracle_overrides.cpp (gerado por `sc-recomp skeleton`) quando
+# existir, para conferir que o ScLoader aceita g_sc_oracle_overrides; os tamanhos das funções vêm de
+# out/phase1/symbols.sqlite (SQLite3 do sistema).
+set(SC_MANUAL_SOURCES "${SC_REPO_ROOT}/src/manual/sc_manual_d8.cpp")
+set(SC_ORACLE_OVERRIDES_CPP "${SC_REPO_ROOT}/src/recomp/oracle_overrides.cpp")
+set(SC_SYMBOLS_DB "${SC_REPO_ROOT}/out/phase1/symbols.sqlite" CACHE FILEPATH "symbols.sqlite gerado por sc-analyze index")
+set_source_files_properties(${SC_MANUAL_SOURCES} tests/test_shims_headless.cpp PROPERTIES COMPILE_OPTIONS -Wpedantic)
+
+add_library(sc_manual STATIC ${SC_MANUAL_SOURCES})
+target_include_directories(sc_manual PUBLIC include "${SC_REPO_ROOT}/src/manual")
+target_link_libraries(sc_manual PUBLIC sc_runtime)
+target_compile_options(sc_manual PRIVATE ${SC_CXX_FLAGS})
+
+find_package(SQLite3)
+function(sc_add_shims_headless_variant name)
+  cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
+  set(srcs tests/test_shims_headless.cpp ${SC_SHIMS_SOURCES} ${SC_RT_ALL_SOURCES} ${SC_MANUAL_SOURCES})
+  set(defs
+    SC_TEST_BINARY_PATH="${SC_BINARY_PATH}"
+    SC_TEST_FIXUPS_PATH="${SC_FIXUPS_PATH}"
+    SC_TEST_PHASE0_DIR="${SC_REPO_ROOT}/out/phase0"
+    SC_TEST_OVERRIDES_TOML="${SC_REPO_ROOT}/overrides.toml"
+    SC_TEST_SYMBOLS_DB="${SC_SYMBOLS_DB}")
+  if(EXISTS "${SC_ORACLE_OVERRIDES_CPP}")
+    list(APPEND srcs "${SC_ORACLE_OVERRIDES_CPP}")
+    list(APPEND defs SC_TEST_HAVE_ORACLE_OVERRIDES=1)
+  endif()
+  add_executable(${name} ${srcs})
+  target_include_directories(${name} PRIVATE include src src/shims "${SC_REPO_ROOT}/src/manual")
+  target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS};${V_COPTS}>")
+  target_link_options(${name} PRIVATE ${V_LOPTS})
+  target_link_libraries(${name} PRIVATE ${SC_SHIMS_LIBS})
+  if(SQLite3_FOUND)
+    target_link_libraries(${name} PRIVATE SQLite::SQLite3)
+    list(APPEND defs SC_TEST_HAVE_SQLITE=1)
+  endif()
+  target_compile_definitions(${name} PRIVATE ${defs})
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES LABELS shims_headless TIMEOUT 300)
+endfunction()
+sc_add_shims_headless_variant(test_shims_headless COPTS -O2 -DSC_TSO=1)
+sc_add_shims_headless_variant(test_shims_headless_ubsan
   COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
   LOPTS -fsanitize=undefined)
 

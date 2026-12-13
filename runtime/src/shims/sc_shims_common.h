@@ -215,6 +215,10 @@ std::span<const Entry> table_threads();
 std::span<const Entry> table_det();
 std::span<const Entry> table_cxx();
 std::span<const Entry> table_misc();
+/* Etapa 4/6 (fora da tabela core; registradas por sc_register_gl_noop_shims /
+ * sc_register_platform_headless_shims, mas visíveis a sc_shims_find e portanto ao dlsym). */
+std::span<const Entry> table_gl();
+std::span<const Entry> table_platform();
 
 /* ---- estado global ---------------------------------------------------------------------------- */
 
@@ -280,6 +284,10 @@ uint64_t *vtable_std_exception();         /* 5 entradas */
 uint64_t *vtable_class_type_info();       /* 16 entradas */
 uint64_t *vtable_std_runtime_error();     /* 5 entradas */
 inline constexpr size_t kVtableClassTypeInfoSlots = 16;
+
+/* Cópia segura (sem SIGSEGV) de uma string C de memória guest possivelmente inválida: no máximo
+ * cap-1 bytes, sempre terminada; false se o ponteiro é nulo ou ilegível. */
+bool safe_read_cstr(uint64_t p, char *out, size_t cap);
 
 /* Aloca um slot de dlsym (faixa de imports) ligado a `fn`. 0 se esgotado ou sem runtime. */
 uint64_t synth_slot(const char *name, ScFn fn);

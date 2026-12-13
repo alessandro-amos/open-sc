@@ -169,6 +169,17 @@ fn gate_1e_rejeita_overrides_invalidos() {
         let e = sc_recomp::generate_checked(&inp, &list).err().expect(toml);
         assert!(format!("{e:#}").contains(msg), "{toml}: {e:#}");
     }
+    // `manual` com menos de 12 B: o desvio do sc-oracle invadiria a função seguinte. `stub` pode.
+    let mut tiny = synthetic();
+    tiny.funcs.get_mut(&0x100001bd0).unwrap().size = 11;
+    let list = overrides::parse_str("[[function]]\naddr = 0x100001bd0\nmode = \"manual\"\nreason = \"x\"\n").unwrap();
+    let e = sc_recomp::generate_checked(&tiny, &list).err().expect("manual < 12 B");
+    assert!(format!("{e:#}").contains("< 12"), "{e:#}");
+    let list = overrides::parse_str("[[function]]\naddr = 0x100001bd0\nmode = \"stub\"\nreason = \"x\"\n").unwrap();
+    assert!(sc_recomp::generate_checked(&tiny, &list).is_ok());
+    tiny.funcs.get_mut(&0x100001bd0).unwrap().size = 12;
+    let list = overrides::parse_str("[[function]]\naddr = 0x100001bd0\nmode = \"manual\"\nreason = \"x\"\n").unwrap();
+    assert!(sc_recomp::generate_checked(&tiny, &list).is_ok());
     // Erro de digitação em tabela/chave nunca some em silêncio.
     assert!(overrides::parse_str("[[functon]]\naddr = 1\nmode = \"manual\"\n").is_err());
     assert!(overrides::parse_str("[[function]]\naddr = 1\nmod = \"manual\"\n").is_err());

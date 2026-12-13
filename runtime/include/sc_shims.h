@@ -1,6 +1,8 @@
 /*
- * sc_shims.h — camada de shims do sistema (Fase 3, etapa 3/6): libSystem.B.dylib, libc++.1.dylib e
- * imports de dado, com o modo determinístico de D9.
+ * sc_shims.h — camada de shims do sistema (Fase 3, etapas 3/6 e 4/6): libSystem.B.dylib, libc++.1.dylib
+ * e imports de dado, com o modo determinístico de D9 (etapa 3); OpenGL no-op e plataforma headless
+ * (ObjC/CoreFoundation/áudio/CoreGraphics/CoreVideo/Foundation/IOKit/Security/SystemConfiguration,
+ * D8) fechando 100% dos imports de função do SimCitysub (etapa 4).
  *
  * Convenção (D6): todo shim é `void shim(CpuCtx *ctx)`, lê os argumentos pela System V AMD64
  * (rdi, rsi, rdx, rcx, r8, r9; xmm0..7; pilha guest a partir de ctx->rsp + 8, acima do endereço de
@@ -25,6 +27,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "sc_cpu_ctx.h"
 #include "sc_loader.h"
@@ -101,5 +104,36 @@ uint64_t sc_shims_det_clock_peek();
 
 /* Roda os destrutores registrados por ___cxa_atexit (ordem inversa), como o exit do guest. */
 void sc_shims_run_atexit(CpuCtx *ctx);
+
+/* ---- Etapa 4/6: OpenGL no-op, plataforma headless e dlsym (D8) ---------------------------------- */
+
+/* Os 337 imports de OpenGL (gl* e CGL*): estado mínimo coerente (IDs monotônicos >= 1, buffers com
+ * armazenamento real para glMapBuffer*, consultas de OpenGL 3.3 Core, compilação/link sempre OK). */
+bool sc_register_gl_noop_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string *err = nullptr);
+
+/* Os imports de função restantes (libobjc, CoreFoundation, AudioToolbox/AudioUnit/CoreAudio,
+ * CoreGraphics/CoreVideo, Foundation, IOKit, Security, SystemConfiguration). objc_msgSend* sem
+ * override → abort com o nome do seletor (D8). */
+bool sc_register_platform_headless_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string *err = nullptr);
+
+/* core + GL no-op + plataforma. Falha (com a lista em *err) se sobrar import de função sem shim. */
+bool sc_register_all_headless_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string *err = nullptr);
+
+/* Imports de função do loader do runtime ainda sem shim registrado (vazio = 100%). */
+std::vector<std::string> sc_shims_unregistered_imports(const ScRuntime &rt);
+
+/* D9: zera o estado do GL no-op (geradores de ID voltam a 1, buffers/shaders/bindings somem) e o
+ * estado de handles da plataforma headless (grafos de áudio, display links, seletores internados
+ * continuam válidos). */
+void sc_gl_noop_reset();
+void sc_platform_headless_reset();
+
+/* Símbolo de dlsym tratado por um ScFn específico (EAWebKit/gglibsteam_api, Etapa 5). Consultado
+ * depois do ScDlsymHandler e antes da tabela de shims; nullptr remove. */
+void sc_shims_dlsym_register(std::string_view symbol, ScFn fn);
+/* Diagnóstico do stub neutro de dlsym: nº de chamadas executadas no slot de `symbol` (0 se o
+ * símbolo nunca passou por dlsym ou não caiu no stub neutro) e total de chamadas neutras. */
+uint64_t sc_shims_dlsym_neutral_calls(std::string_view symbol);
+uint64_t sc_shims_dlsym_neutral_calls_total();
 
 #endif /* SC_SHIMS_H */

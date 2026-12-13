@@ -1,6 +1,10 @@
 // sc_shims_register.cpp — estado global, utilidades comuns e registro da tabela de shims no
 // ScRuntime (sc_register_core_shims). A tabela é a união das tabelas temáticas; um nome repetido
 // entre tabelas é erro de programação (detectado aqui).
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <cinttypes>
 #include <cstdarg>
 #include <map>
@@ -107,6 +111,39 @@ std::string_view import_name_at(uint64_t host_addr) {
     return id < 0 ? std::string_view{} : l->import_name(static_cast<uint32_t>(id));
 }
 
+bool safe_read_cstr(uint64_t p, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    if (p == 0) return false;
+    // write(2) num pipe devolve EFAULT em vez de SIGSEGV: copia página a página até o NUL.
+    int fds[2];
+    if (::pipe(fds) != 0) return false;
+    size_t n = 0;
+    bool ok = true;
+    while (n + 1 < cap) {
+        const uint64_t a = p + n;
+        const size_t to_page = static_cast<size_t>(4096 - (a & 4095));
+        const size_t want = std::min(to_page, cap - 1 - n);
+        const ssize_t w = ::write(fds[1], ptr<const void>(a), want);
+        if (w <= 0) {
+            ok = n > 0;
+            break;
+        }
+        const ssize_t r = ::read(fds[0], out + n, static_cast<size_t>(w));
+        if (r != w) {
+            ok = false;
+            break;
+        }
+        const void *z = std::memchr(out + n, 0, static_cast<size_t>(w));
+        n += static_cast<size_t>(w);
+        if (z) break;
+    }
+    ::close(fds[0]);
+    ::close(fds[1]);
+    out[std::min(n, cap - 1)] = 0;
+    return ok;
+}
+
 uint64_t synth_slot(const char *name, ScFn fn) {
     ScLoader *l = globals().loader;
     ScRuntime *rt = globals().rt;
@@ -148,6 +185,39 @@ const Table &table() {
         return r;
     }();
     return t;
+}
+
+/* Tabelas da Etapa 4/6 (GL no-op + plataforma headless): sem nome repetido entre elas nem com a core. */
+const Table &headless_table() {
+    static const Table t = [] {
+        Table r;
+        const Table &core = table();
+        for (const auto &part : {table_gl(), table_platform()})
+            for (const Entry &e : part) {
+                if (core.by_name.count(e.name) && r.error.empty()) r.error = std::string("shim headless duplica a tabela core: ") + e.name;
+                if (!r.by_name.emplace(e.name, e.fn).second && r.error.empty())
+                    r.error = std::string("shim duplicado entre tabelas headless: ") + e.name;
+            }
+        return r;
+    }();
+    return t;
+}
+
+bool register_part(ScRuntime &rt, std::span<const Entry> part, std::string *err) {
+    if (!headless_table().error.empty()) {
+        if (err) *err = headless_table().error;
+        return false;
+    }
+    std::map<std::string_view, ScFn> by_name;
+    for (const Entry &e : part) by_name.emplace(e.name, e.fn);
+    ScLoader *l = rt.loader();
+    for (uint32_t id = 0; id < l->import_count(); ++id) {
+        if (l->import_is_data(id)) continue;
+        auto it = by_name.find(l->import_name(id));
+        if (it == by_name.end()) continue;
+        if (!rt.register_import(id, it->second, err)) return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -209,7 +279,57 @@ bool sc_register_core_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string 
 ScFn sc_shims_find(std::string_view import_name) {
     const Table &t = table();
     auto it = t.by_name.find(import_name);
-    return it == t.by_name.end() ? nullptr : it->second;
+    if (it != t.by_name.end()) return it->second;
+    const Table &h = headless_table();
+    auto ih = h.by_name.find(import_name);
+    return ih == h.by_name.end() ? nullptr : ih->second;
+}
+
+static bool headless_prereq(ScRuntime &rt, const ScShimConfig &cfg, std::string *err) {
+    if (!sc_shims_init(cfg, err)) return false;
+    Globals &G = globals();
+    G.rt = &rt;
+    G.loader = rt.loader();
+    return true;
+}
+
+bool sc_register_gl_noop_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string *err) {
+    if (!headless_prereq(rt, cfg, err) || !register_part(rt, table_gl(), err)) return false;
+    if (err) err->clear();
+    return true;
+}
+
+bool sc_register_platform_headless_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string *err) {
+    if (!headless_prereq(rt, cfg, err) || !register_part(rt, table_platform(), err)) return false;
+    if (err) err->clear();
+    return true;
+}
+
+std::vector<std::string> sc_shims_unregistered_imports(const ScRuntime &rt) {
+    std::vector<std::string> out;
+    const ScLoader *l = rt.loader();
+    for (uint32_t id = 0; id < l->import_count(); ++id) {
+        if (l->import_is_data(id)) continue;
+        const int64_t slot = rt.import_slot_of(l->import_slot_host(id));
+        if (slot < 0 || !rt.import_shim(static_cast<uint32_t>(slot))) out.emplace_back(l->import_name(id));
+    }
+    return out;
+}
+
+bool sc_register_all_headless_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string *err) {
+    if (!sc_register_core_shims(rt, cfg, err)) return false;
+    if (!sc_register_gl_noop_shims(rt, cfg, err)) return false;
+    if (!sc_register_platform_headless_shims(rt, cfg, err)) return false;
+    const std::vector<std::string> missing = sc_shims_unregistered_imports(rt);
+    if (!missing.empty()) {
+        if (err) {
+            *err = "sc_register_all_headless_shims: " + std::to_string(missing.size()) + " import(s) de função sem shim:";
+            for (const std::string &m : missing) *err += " " + m;
+        }
+        return false;
+    }
+    if (err) err->clear();
+    return true;
 }
 
 size_t sc_shims_table_size() { return table().by_name.size(); }

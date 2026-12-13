@@ -13,3 +13,370 @@
 # 0x100515f2a: `cmp dword [rbp-0x74], 3; ja` → índice ≤ 3 → 4 entradas. Tabela em 0x1005160e8.
 site = 0x100515faf
 entries = 4
+
+# ---------------------------------------------------------------------------------------------
+# Overrides `manual` (D8) — Fase 3, etapa 4/6. Implementação em src/manual/sc_manual_d8.cpp
+# (sc_manual_d8_overrides() lista o mesmo conjunto; test_shims_headless confere os dois).
+# No sc-oracle cada um vira desvio de 12 B no __text (Gate 1(e)): todos têm size >= 12 em
+# out/phase1/symbols.sqlite (conferido pelo sc-recomp skeleton).
+# ---------------------------------------------------------------------------------------------
+
+# EA::Debug::ExceptionHandlerApple (Core/UTFDiagnostics)
+
+[[function]]
+addr = 0x1000ff560   # size = 448
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple19HandleMachExceptionEjjjiPxjPiPjjS4_S4_"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ff730   # size = 192
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple18MachThreadFunctionEv"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ff7f0   # size = 288
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerAppleC2EPNS0_16ExceptionHandlerE"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ff920   # size = 16
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple17OldExceptionPortsC1Ev"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ff930   # size = 48
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple7SetModeENS0_16ExceptionHandler4ModeE"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ff970   # size = 16
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerAppleC1EPNS0_16ExceptionHandlerE"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ff980   # size = 80
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerAppleD2Ev"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ff9d0   # size = 144
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple10SetEnabledEb"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffa60   # size = 16
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerAppleD1Ev"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffa70   # size = 16
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple17InitSignalHandlerEv"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffa80   # size = 16
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple21ShutdownSignalHandlerEv"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffa90   # size = 352
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple15InitMachHandlerEv"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffbf0   # size = 192
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple19ShutdownMachHandlerEv"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffcb0   # size = 16
+mode = "manual"
+name = "__ZNK2EA5Debug21ExceptionHandlerApple9IsEnabledEv"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffcc0   # size = 16
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple17OldExceptionPortsC2Ev"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffcd0   # size = 512
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple20ForwardMachExceptionEjjiPxj"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1000ffed0   # size = 736
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple26ReadThreadExceptionContextEjPj"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1001001b0   # size = 160
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple27GetMachExceptionDescriptionERN5eastl12fixed_stringIcLi128ELb1ENS2_9allocatorEEE"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1001004a0   # size = 16
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple9SetActionENS0_16ExceptionHandler6ActionEi"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1001004b0   # size = 32
+mode = "manual"
+name = "__ZNK2EA5Debug21ExceptionHandlerApple9GetActionEPi"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1001004d0   # size = 352
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple25SimulateExceptionHandlingEi"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x100100640   # size = 192
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple10RunTrappedEPFvPvES2_"
+reason = "D8: RunTrapped chama o callback guest direto (sem try/catch nem task_set_exception_ports)"
+
+[[function]]
+addr = 0x100100700   # size = 400
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple24HandleCaughtCPPExceptionERSt9exception"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1001008d0   # size = 16
+mode = "manual"
+name = "__ZNK2EA5Debug21ExceptionHandlerApple19GetExceptionContextEv"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x1001008e0   # size = 64
+mode = "manual"
+name = "__ZNK2EA5Debug21ExceptionHandlerApple20GetExceptionThreadIdERP17_opaque_pthread_tPcm"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+[[function]]
+addr = 0x100100920   # size = 96
+mode = "manual"
+name = "__ZN2EA5Debug21ExceptionHandlerApple23GetExceptionDescriptionEPcm"
+reason = "D8: handler de crash (ExceptionHandlerApple) headless, sem portas Mach/threads/sinais"
+
+# OriginSDK offline (Core/OriginSDK)
+
+[[function]]
+addr = 0x10004f3e0   # size = 16
+mode = "manual"
+name = "_OriginCheckOnline"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f3f0   # size = 16
+mode = "manual"
+name = "_OriginDestroyHandle"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f400   # size = 16
+mode = "manual"
+name = "_OriginGetDefaultUser"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f410   # size = 16
+mode = "manual"
+name = "_OriginGetErrorDescription"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f420   # size = 16
+mode = "manual"
+name = "_OriginGetErrorInfo"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f430   # size = 16
+mode = "manual"
+name = "_OriginGetGameInfo"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f440   # size = 16
+mode = "manual"
+name = "_OriginGetPresenceVisibility"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f450   # size = 16
+mode = "manual"
+name = "_OriginGetProfileSync"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f460   # size = 16
+mode = "manual"
+name = "_OriginGetSetting"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f470   # size = 16
+mode = "manual"
+name = "_OriginQueryEntitlements"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f480   # size = 16
+mode = "manual"
+name = "_OriginQueryFriends"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f490   # size = 16
+mode = "manual"
+name = "_OriginQueryImage"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f4a0   # size = 16
+mode = "manual"
+name = "_OriginReadEnumeration"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f4b0   # size = 16
+mode = "manual"
+name = "_OriginReadEnumerationSync"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f4c0   # size = 16
+mode = "manual"
+name = "_OriginRegisterErrorCallback"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f4d0   # size = 16
+mode = "manual"
+name = "_OriginRegisterEventCallback"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f4e0   # size = 16
+mode = "manual"
+name = "_OriginRequestFriendUI"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f4f0   # size = 16
+mode = "manual"
+name = "_OriginRequestTicket"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f500   # size = 16
+mode = "manual"
+name = "_OriginRequestTicketSync"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f510   # size = 16
+mode = "manual"
+name = "_OriginSetPresence"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f520   # size = 16
+mode = "manual"
+name = "_OriginShowBrowserUI"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f530   # size = 16
+mode = "manual"
+name = "_OriginShowCheckoutUI"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f540   # size = 16
+mode = "manual"
+name = "_OriginShowComposeChatUI"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f550   # size = 16
+mode = "manual"
+name = "_OriginShowFindFriendsUI"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f560   # size = 16
+mode = "manual"
+name = "_OriginShowIGO"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f570   # size = 16
+mode = "manual"
+name = "_OriginShowStoreUI"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f580   # size = 16
+mode = "manual"
+name = "_OriginShutdown"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f590   # size = 16
+mode = "manual"
+name = "_OriginStartup"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f5a0   # size = 16
+mode = "manual"
+name = "_OriginUpdate"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f5b0   # size = 16
+mode = "manual"
+name = "_OriginGetPresence"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004f5c0   # size = 16
+mode = "manual"
+name = "_OriginShowStoreUIEX"
+reason = "D8: OriginSDK em modo offline"
+
+[[function]]
+addr = 0x10004fc30   # size = 25
+mode = "manual"
+name = "__Z15ValidateReceiptv"
+reason = "D8: OriginSDK offline - recibo da App Store (ObjC + exit(173)) aceito"
+
+# ARCLite (Apple/arclite)
+
+[[function]]
+addr = 0x100dbebc0   # size = 1233
+mode = "manual"
+name = "__ZL15__ARCLite__loadv"
+reason = "D8/D3: +load do ARCLite (patch de lazy pointers ObjC) nao roda"
