@@ -274,7 +274,8 @@ Por que não Python: regerar 127 mil funções a cada mudança no lifter precisa
 - **Gate:** `ref-city` renderizando em janela nativa `arm64`, com percurso de câmera gravado de 60 s, a **≥ 30 fps de média** no M1 Max. Abaixo disso → aplicar o critério de D5 nos módulos mais quentes do perfil e medir de novo. Esgotadas as unidades elegíveis, o fps é registrado, a Fase 5 começa e a ordem de migração passa a ser a dos módulos mais quentes do perfil (C++ migrado não paga TSO emulado).
 
 ### Fase 5 — Migração incremental + Batch API (contínuo)
-- [ ] Extrator de offsets de struct (`[reg + 0xNN]`) por classe, com hierarquia vinda de vtables + nomes demangled.
+- [ ] **Passo 5.1 — Extrator factual de tipos + anotador:** cruza `symbols.sqlite` (demangled, vtables, `operator new(N)` → `sizeof`) + **trace de `vptr` em execução** nos 1.000 ticks da Fase 3 + dicionário reverso de hashes FNV (strings do binário e `.package`); emite headers `.h` de layout por classe e anota em comentário os slots virtuais e hashes no `.cpp` levantado (sem alterar a semântica).
+- [ ] **Passo 5.2 — `emit --typed` condicional:** só construir pass SSA + estruturação de controle sobre o lifter se o piloto da Batch API abaixo tiver taxa de aprovação insuficiente mesmo com o Passo 5.1.
 - [ ] Harness diferencial: versão recompilada vs C++ migrado, com shims controlados (D9), alocador determinístico (arena com endereços reproduzíveis) e comparação do grafo de objetos alcançável a partir dos argumentos (não dos endereços).
 - [ ] Piloto de $1–2 na Batch API em `GBEcoGameEffect.cpp`: medir taxa de compilação e de aprovação no diferencial.
 - [ ] Ordem de migração: `GlassBox` → `SCTransport` → `SCTerrain`/`SCGraphicsCityBoxBoundary` → `SCUI`.
