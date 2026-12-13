@@ -1,0 +1,10 @@
+# ctest: roda sc_poc20_oracle de novo e confere que poc20_ref.bin sai idêntico byte a byte.
+execute_process(COMMAND ${ORACLE} --bin ${BIN} --fixups ${FIXUPS} --out ${OUT} --quiet RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "sc_poc20_oracle falhou (${rc})")
+endif()
+execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files ${OUT} ${EXPECTED} RESULT_VARIABLE same)
+if(NOT same EQUAL 0)
+  message(FATAL_ERROR "poc20_ref.bin regenerado difere de ${EXPECTED}")
+endif()
+message(STATUS "poc20_ref.bin regenerado idêntico a ${EXPECTED}")

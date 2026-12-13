@@ -625,6 +625,42 @@ pub fn lift_isolated(prog: &Program, ins: &Instruction, symbol: &str) -> Result<
     Ok(LiftedFn { addr: ins.ip(), symbol: symbol.to_string(), code, insns: 1, blocks: 1, entry_live: ALL, ..Default::default() })
 }
 
+/// Tabela auxiliar da unidade (`sc-recomp lift --table <nome>`), para registrar no dispatch (D4)
+/// as funções levantadas sem depender do esqueleto da Fase 1:
+/// ```text
+/// extern "C" const ScLiftedFnEntry <nome>[] = { {offset_de_imagem, sc_fn_<hex>, "símbolo"}, ... };
+/// extern "C" const uint32_t <nome>_count = N;
+/// ```
+/// Em ordem de endereço (D1). `nome` precisa ser identificador C.
+pub fn render_table(fns: &[LiftedFn], name: &str, image_base: u64) -> Result<String> {
+    let ident = !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !ident {
+        bail!("--table {name:?}: não é identificador C");
+    }
+    let mut sorted: Vec<&LiftedFn> = fns.iter().collect();
+    sorted.sort_by_key(|f| (f.addr, f.symbol.clone()));
+    sorted.dedup_by_key(|f| f.addr);
+    let mut o = String::new();
+    let _ = writeln!(o, "// Tabela auxiliar (--table {name}): {} funções levantadas nesta unidade.", sorted.len());
+    let _ = writeln!(o, "extern \"C\" const ScLiftedFnEntry {name}[];");
+    let _ = writeln!(o, "extern \"C\" const uint32_t {name}_count;");
+    let _ = writeln!(o, "extern \"C\" const ScLiftedFnEntry {name}[] = {{");
+    for f in &sorted {
+        let _ = writeln!(
+            o,
+            "    {{0x{:x}ull, {}, {}}},",
+            f.addr.wrapping_sub(image_base),
+            f.symbol,
+            crate::emit::c_string(&f.name)
+        );
+    }
+    o.push_str("};\n");
+    let _ = writeln!(o, "extern \"C\" const uint32_t {name}_count = {};", sorted.len());
+    Ok(o)
+}
+
 /// Unidade de tradução: banner, `#include "sc_lift_rt.h"`, declarações de todos os
 /// `sc_fn_<hex>` referenciados e as definições em ordem de endereço.
 pub fn render_unit(fns: &[LiftedFn], what: &str) -> String {

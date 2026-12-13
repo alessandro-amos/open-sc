@@ -21,7 +21,7 @@ pub mod program;
 pub mod stack_safety;
 pub mod stub_map;
 
-pub use emit::{LiftOptions, LiftedFn, lift_function, lift_isolated, render_unit};
+pub use emit::{LiftOptions, LiftedFn, lift_function, lift_isolated, render_table, render_unit};
 pub use program::Program;
 
 use anyhow::{Context, Result, bail};
@@ -59,8 +59,9 @@ pub fn lift_many(prog: &Program, addrs: &[u64], transitive: bool, skip: &BTreeSe
 }
 
 /// Grava a saída: `out` terminado em `.cpp`/`.cc` → uma unidade; senão diretório com um
-/// `sc_fn_<hex>.cpp` por função. Devolve os arquivos escritos.
-pub fn write_output(fns: &[LiftedFn], out: &Path, what: &str) -> Result<Vec<PathBuf>> {
+/// `sc_fn_<hex>.cpp` por função. Com `table` (só em unidade única), acrescenta a tabela auxiliar
+/// [`render_table`]. Devolve os arquivos escritos.
+pub fn write_output(prog: &Program, fns: &[LiftedFn], out: &Path, what: &str, table: Option<&str>) -> Result<Vec<PathBuf>> {
     let single = matches!(out.extension().and_then(|e| e.to_str()), Some("cpp" | "cc" | "cxx"));
     if single {
         if let Some(p) = out.parent()
@@ -68,8 +69,15 @@ pub fn write_output(fns: &[LiftedFn], out: &Path, what: &str) -> Result<Vec<Path
         {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::write(out, render_unit(fns, what))?;
+        let mut tu = render_unit(fns, what);
+        if let Some(t) = table {
+            tu.push_str(&render_table(fns, t, prog.image_base)?);
+        }
+        std::fs::write(out, tu)?;
         return Ok(vec![out.to_path_buf()]);
+    }
+    if table.is_some() {
+        bail!("--table exige --out com um único .cpp");
     }
     std::fs::create_dir_all(out)?;
     let mut v = Vec::new();

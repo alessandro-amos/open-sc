@@ -122,3 +122,67 @@ if(EXISTS "${SC_INSN_LIFTED}")
     COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
     LOPTS -fsanitize=undefined)
 endif()
+
+# ---- Fase 2, Etapa 4/4: prova de conceito com 20 funções puras reais (D9) -------------------------
+#   cargo run -p sc-recomp --release -- lift --transitive --table sc_poc20_lifted_fns \
+#       --addrs <as 20 de tools/sc_poc20_common.h> --out out/phase2/poc20_lifted.cpp
+#   out/build-x86_64/sc_poc20_oracle --out out/phase2/poc20_ref.bin   (__text original sob Rosetta 2)
+#   Alternativa sem a Rosetta do macOS: o mesmo oráculo (Linux, -static) sob qemu-x86_64 10.0 com
+#   tools/qemu-sse-sdm.patch (regra SSE de 2 NaN e FTZ após arredondamento do SDM 4.8.3.5/10.2.3.3,
+#   os dois TODOs do próprio QEMU). Não use a Rosetta do Linux (OrbStack/Docker): ela devolve o
+#   NaN padrão do ARM (0x7FC00000) e dá prioridade ao SNaN, fora do SDM.
+#   out/build-arm64/sc_poc20_verify_{tso1,tso0,ubsan} --ref out/phase2/poc20_ref.bin → 0 divergência
+# Imagem, arena e pilha guest nos mesmos hints (>= 0x8000000000) nos dois processos.
+set(SC_POC20_LIFTED "${SC_INSN_DIR}/poc20_lifted.cpp")
+set(SC_POC20_REF "${SC_INSN_DIR}/poc20_ref.bin")
+if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
+  set(SC_POC20_X86_64 ON)
+else()
+  set(SC_POC20_X86_64 OFF)
+endif()
+
+if(SC_POC20_X86_64)
+  add_executable(sc_poc20_oracle tools/sc_poc20_oracle.cpp)
+  target_include_directories(sc_poc20_oracle PRIVATE tools)
+  target_link_libraries(sc_poc20_oracle PRIVATE sc_runtime)
+  target_compile_options(sc_poc20_oracle PRIVATE -O2 ${SC_CXX_FLAGS})
+  if(EXISTS "${SC_POC20_REF}")
+    # Determinismo do oráculo: regerar poc20_ref.bin dá o mesmo arquivo byte a byte.
+    add_test(NAME sc_poc20_oracle_determinismo
+      COMMAND ${CMAKE_COMMAND}
+        -DORACLE=$<TARGET_FILE:sc_poc20_oracle> -DBIN=${SC_BINARY_PATH} -DFIXUPS=${SC_FIXUPS_PATH}
+        -DEXPECTED=${SC_POC20_REF} -DOUT=${CMAKE_BINARY_DIR}/poc20_ref.bin
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/sc_poc20_ref_check.cmake)
+    set_tests_properties(sc_poc20_oracle_determinismo PROPERTIES LABELS poc20 TIMEOUT 1800)
+  endif()
+endif()
+
+# O verificador é o lado arm64 (alvo primário); o x86_64 é o lado do oráculo.
+if(EXISTS "${SC_POC20_LIFTED}" AND NOT SC_POC20_X86_64)
+  function(sc_add_poc20_verify_variant name)
+    cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
+    add_executable(${name} tools/sc_poc20_verify.cpp ${SC_POC20_LIFTED} ${SC_RT_ALL_SOURCES})
+    target_include_directories(${name} PRIVATE include src tools)
+    target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS};${V_COPTS}>")
+    # O código levantado compila também com -Wpedantic (como em lifted_insns.cpp).
+    set_source_files_properties(${SC_POC20_LIFTED} TARGET_DIRECTORY ${name} PROPERTIES COMPILE_OPTIONS -Wpedantic)
+    target_link_options(${name} PRIVATE ${V_LOPTS})
+    if(EXISTS "${SC_POC20_REF}")
+      add_test(NAME ${name} COMMAND ${name} --bin ${SC_BINARY_PATH} --fixups ${SC_FIXUPS_PATH}
+               --ref ${SC_POC20_REF} --label ${name})
+      set_tests_properties(${name} PROPERTIES LABELS poc20 TIMEOUT 1800)
+    endif()
+  endfunction()
+  sc_add_poc20_verify_variant(sc_poc20_verify_tso1 COPTS -O3 -DSC_TSO=1)
+  sc_add_poc20_verify_variant(sc_poc20_verify_tso0 COPTS -O3 -DSC_TSO=0)
+  sc_add_poc20_verify_variant(sc_poc20_verify_ubsan
+    COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
+    LOPTS -fsanitize=undefined)
+  if(EXISTS "${SC_POC20_REF}")
+    # Autoteste do comparador: com um resultado adulterado de propósito o verificador tem de falhar.
+    add_test(NAME sc_poc20_verify_mutacao
+      COMMAND sc_poc20_verify_tso1 --bin ${SC_BINARY_PATH} --fixups ${SC_FIXUPS_PATH}
+              --ref ${SC_POC20_REF} --label mutacao --mutate 5:1234 --only 5 --max-diag 1)
+    set_tests_properties(sc_poc20_verify_mutacao PROPERTIES LABELS poc20 WILL_FAIL TRUE TIMEOUT 600)
+  endif()
+endif()

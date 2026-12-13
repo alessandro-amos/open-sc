@@ -10,7 +10,7 @@ fn usage() -> ! {
         "uso:\n  sc-recomp skeleton [--db out/phase1/symbols.sqlite] [--overrides overrides.toml] [--out src/recomp]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
-         \x20                [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
+         \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
          \x20 sc-recomp lift-coverage [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--forms out/phase0/isa_forms.tsv] [--out-dir out/phase2/lift-coverage]\n\
          \x20                [--clang clang++] [--include runtime/include] [--no-compile] [--all-forms]\n\
@@ -130,6 +130,7 @@ fn lift_cmd(args: &[String]) -> Result<()> {
     let mut addrs: Vec<u64> = Vec::new();
     let mut out: Option<PathBuf> = None;
     let mut transitive = false;
+    let mut table: Option<String> = None;
     let mut opts = LiftOptions::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -145,6 +146,7 @@ fn lift_cmd(args: &[String]) -> Result<()> {
             }
             "--out" => out = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--transitive" => transitive = true,
+            "--table" => table = Some(it.next().unwrap_or_else(|| usage()).clone()),
             "--all-flags" => opts.emit_all_defined_flags = true,
             "--no-stack-relax" => opts.stack_relax = false,
             "--allow-unsupported" => opts.allow_unsupported = true,
@@ -163,11 +165,12 @@ fn lift_cmd(args: &[String]) -> Result<()> {
     let skip: BTreeSet<u64> = ovs.keys().copied().collect();
     let fns = lift::lift_many(&prog, &addrs, transitive, &skip, &opts)?;
     let what = format!(
-        "lift --addrs {}{}",
+        "lift --addrs {}{}{}",
         addrs.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(","),
-        if transitive { " --transitive" } else { "" }
+        if transitive { " --transitive" } else { "" },
+        table.as_deref().map(|t| format!(" --table {t}")).unwrap_or_default()
     );
-    let files = lift::write_output(&fns, &out, &what)?;
+    let files = lift::write_output(&prog, &fns, &out, &what, table.as_deref())?;
     let insns: usize = fns.iter().map(|f| f.insns).sum();
     let relaxed = fns.iter().filter(|f| f.safety.relax_rsp()).count();
     let unsup: usize = fns.iter().map(|f| f.unsupported.len()).sum();

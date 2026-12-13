@@ -1,0 +1,22 @@
+# Patch do QEMU 10.0 (target/i386) para o oráculo poc20 sem Rosetta: SSE segue o SDM 4.8.3.5
+# (2 NaN → 1º operando) e 10.2.3.3 (FTZ detectado após o arredondamento). Ver runtime/CMakeLists.txt.
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -172,7 +172,7 @@
+      * for these "unsupported" NaN and Inf values, like "NaN * 0 == 0".)
+      */
+     set_float_2nan_prop_rule(float_2nan_prop_x87, &env->mmx_status);
+-    set_float_2nan_prop_rule(float_2nan_prop_x87, &env->sse_status);
++    set_float_2nan_prop_rule(float_2nan_prop_ab, &env->sse_status); /* sc: SDM 4.8.3.5 */
+     /*
+      * Only SSE has multiply-add instructions. In the SDM Section 14.5.2
+      * "Fused-Multiply-ADD (FMA) Numeric Behavior" the NaN handling is
+@@ -195,7 +195,7 @@
+      */
+     set_float_ftz_detection(float_ftz_before_rounding, &env->fp_status);
+     set_float_ftz_detection(float_ftz_before_rounding, &env->mmx_status);
+-    set_float_ftz_detection(float_ftz_before_rounding, &env->sse_status);
++    set_float_ftz_detection(float_ftz_after_rounding, &env->sse_status); /* sc: SDM 10.2.3.3 */
+ }
+ 
+ static inline int save_exception_flags(CPUX86State *env)

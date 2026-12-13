@@ -484,6 +484,56 @@ fn calls_tail_calls_e_stubs() {
     }
 }
 
+#[test]
+fn tabela_auxiliar_table() {
+    // f: call g; ret   g: lea eax, [rdi+1]; ret
+    let g = BASE + 0x10;
+    let mut c = vec![0xE8];
+    c.extend(((g as i64 - (BASE + 5) as i64) as i32).to_le_bytes());
+    c.push(0xC3);
+    c.resize(0x10, 0xCC);
+    c.extend([0x8D, 0x47, 0x01, 0xC3]);
+    let p = prog(&c, &[(BASE, "_f\"q"), (g, "_g")], vec![]);
+    let fns = lift::lift_many(&p, &[BASE], true, &BTreeSet::new(), &LiftOptions::default()).unwrap();
+    assert_eq!(fns.len(), 2);
+    for bad in ["", "1x", "a-b", "a b"] {
+        assert!(lift::render_table(&fns, bad, p.image_base).is_err(), "{bad:?}");
+    }
+    let t = lift::render_table(&fns, "sc_teste_fns", p.image_base).unwrap();
+    let want = "extern \"C\" const ScLiftedFnEntry sc_teste_fns[] = {\n    {0x1000ull, sc_fn_100001000, \"_f\\\"q\"},\n    {0x1010ull, sc_fn_100001010, \"_g\"},\n};\n";
+    assert!(t.contains(want), "{t}");
+    assert!(t.contains("extern \"C\" const uint32_t sc_teste_fns_count = 2;"), "{t}");
+    // mesma saída em ordem inversa de entrada (D1)
+    let rev: Vec<_> = fns.iter().rev().cloned().collect();
+    assert_eq!(lift::render_table(&rev, "sc_teste_fns", p.image_base).unwrap(), t);
+    // write_output: só em unidade única
+    let d = tmp("table");
+    assert!(lift::write_output(&p, &fns, &d.join("dir"), "x", Some("sc_teste_fns")).is_err());
+    let files = lift::write_output(&p, &fns, &d.join("t.cpp"), "x", Some("sc_teste_fns")).unwrap();
+    let tu = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(tu.ends_with(&t));
+    if have_clang() {
+        let harness = r#"
+#include <cstdio>
+#include "sc_lift_rt.h"
+extern "C" const ScLiftedFnEntry sc_teste_fns[];
+extern "C" const uint32_t sc_teste_fns_count;
+int main() {
+    alignas(16) static uint8_t stk[256];
+    CpuCtx c;
+    c.rsp = reinterpret_cast<uint64_t>(stk + 248);
+    c.rdi = 41;
+    if (sc_teste_fns_count != 2) return 1;
+    sc_teste_fns[1].fn(&c);
+    std::printf("%llu %s %llx\n", (unsigned long long)c.rax, sc_teste_fns[1].name, (unsigned long long)sc_teste_fns[0].image_offset);
+    return 0;
+}
+"#;
+        let out = build_run(&d, &tu, harness, &[], &[]);
+        assert_eq!(out.trim(), "42 _g 1000");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Famílias irmãs (todas as Jcc/Cmovcc/Setcc etc.): levantam e compilam; amostra executada
 // ---------------------------------------------------------------------------------------------

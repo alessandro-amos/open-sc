@@ -116,6 +116,15 @@ inline void sc_call_guest(CpuCtx *ctx, uint64_t addr) {
     sc_dispatch(ctx, addr);
 }
 
+/* Entrada da tabela auxiliar emitida por `sc-recomp lift --table <nome>` (D4): as funções de uma
+ * unidade levantada, em ordem de endereço, para preencher a tabela direta de dispatch (harness da
+ * Fase 2) sem depender do esqueleto da Fase 1. */
+struct ScLiftedFnEntry {
+    uint64_t image_offset; /* relativo a image_base (0x100000000) */
+    ScFn fn;
+    const char *name; /* símbolo original (mangled) */
+};
+
 /* ---- runtime ----------------------------------------------------------------------------------- */
 
 class ScRuntime {
