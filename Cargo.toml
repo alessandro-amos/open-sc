@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sc-analyze"]
+members = ["crates/sc-analyze", "crates/sc-recomp"]
 
 [profile.release]
 debug = 1

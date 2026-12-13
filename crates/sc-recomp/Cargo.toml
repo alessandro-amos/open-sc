@@ -1,0 +1,18 @@
+[package]
+name = "sc-recomp"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sc-recomp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+toml = "1.2.3"

@@ -303,6 +303,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sc-recomp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
