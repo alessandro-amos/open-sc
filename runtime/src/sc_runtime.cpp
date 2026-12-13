@@ -232,3 +232,35 @@ extern "C" ScFn sc_dispatch_slow(CpuCtx *ctx, uint64_t addr) {
     // 4.
     sc_dispatch_fail(ctx, addr, "endereço fora de __text e da faixa de imports");
 }
+
+// ---- armadilhas do código levantado -------------------------------------------------------------
+
+namespace {
+[[noreturn]] void trap(CpuCtx *ctx, const char *what, uint64_t guest, const char *extra) {
+    std::fprintf(stderr, "sc: %s em guest 0x%" PRIx64 "%s%s\n", what, guest, extra ? ": " : "", extra ? extra : "");
+    if (ctx) {
+        std::fprintf(stderr,
+                     "    rax=0x%" PRIx64 " rcx=0x%" PRIx64 " rdx=0x%" PRIx64 " rsp=0x%" PRIx64 " rbp=0x%" PRIx64
+                     " rdi=0x%" PRIx64 " rsi=0x%" PRIx64 "\n",
+                     ctx->rax, ctx->rcx, ctx->rdx, ctx->rsp, ctx->rbp, ctx->rdi, ctx->rsi);
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+} // namespace
+
+extern "C" [[noreturn]] void sc_trap_invalid_switch(CpuCtx *ctx, uint64_t guest_site, uint64_t value) {
+    const std::string v = fmt("valor 0x%" PRIx64 " fora da jump table", value);
+    trap(ctx, "switch inválido (jump table)", guest_site, v.c_str());
+}
+extern "C" [[noreturn]] void sc_trap_ud2(CpuCtx *ctx, uint64_t guest_addr) { trap(ctx, "ud2", guest_addr, nullptr); }
+extern "C" [[noreturn]] void sc_trap_int3(CpuCtx *ctx, uint64_t guest_addr) { trap(ctx, "int3", guest_addr, nullptr); }
+extern "C" [[noreturn]] void sc_trap_noreturn(CpuCtx *ctx, uint64_t guest_call_site) {
+    trap(ctx, "chamada a função noreturn voltou", guest_call_site, nullptr);
+}
+extern "C" [[noreturn]] void sc_trap_divide(CpuCtx *ctx, uint64_t guest_addr) {
+    trap(ctx, "#DE (divisão por zero ou quociente fora da faixa)", guest_addr, nullptr);
+}
+extern "C" [[noreturn]] void sc_trap_unsupported(CpuCtx *ctx, uint64_t guest_addr, const char *insn) {
+    trap(ctx, "instrução não suportada pelo lifter", guest_addr, insn);
+}

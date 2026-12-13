@@ -1,27 +1,59 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use sc_recomp::lift::{self, LiftOptions};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+
+const DEFAULT_BIN: &str = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
 
 fn usage() -> ! {
     eprintln!(
-        "uso: sc-recomp skeleton [--db out/phase1/symbols.sqlite] [--overrides overrides.toml] [--out src/recomp]\n\
-         \n  skeleton  Fase 1: esqueleto C++20 (uma função por função original), dispatch_table.cpp,\n            oracle_overrides.cpp, sources.cmake e tree_sha256.txt; confere Gates 1(d) e 1(e)"
+        "uso:\n  sc-recomp skeleton [--db out/phase1/symbols.sqlite] [--overrides overrides.toml] [--out src/recomp]\n\
+         \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
+         \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
+         \x20                [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
+         \x20 sc-recomp lift-coverage [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
+         \x20                [--forms out/phase0/isa_forms.tsv] [--out-dir out/phase2/lift-coverage]\n\
+         \x20                [--clang clang++] [--include runtime/include] [--no-compile] [--all-forms]\n\
+         \x20 sc-recomp lift-stats [--bin CAMINHO] [--db ...] [--fixups ...] [--overrides overrides.toml]\n\
+         \n  skeleton       Fase 1: esqueleto C++20 (uma função por função original), dispatch_table.cpp,\n\
+         \x20                oracle_overrides.cpp, sources.cmake e tree_sha256.txt; confere Gates 1(d) e 1(e)\n\
+         \x20 lift           Fase 2: levanta as funções pedidas (e, com --transitive, os chamados diretos) para\n\
+         \x20                C++20 que inclui sc_lift_rt.h\n\
+         \x20 lift-coverage  Fase 2: levanta isoladamente uma instância real de cada forma do conjunto de 99%\n\
+         \x20                (emit_all_defined_flags) e compila com -Werror; exit != 0 se faltar alguma\n\
+         \x20 lift-stats     Fase 2: levanta em memória todas as funções (sem compilar) e resume cobertura,\n\
+         \x20                D5 (pilha segura) e switches por índice"
     );
     std::process::exit(2)
+}
+
+fn parse_addr(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let v = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16),
+        None => s.parse(),
+    };
+    v.with_context(|| format!("endereço inválido: {s:?}"))
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { usage() };
-    if cmd != "skeleton" {
-        if cmd == "-h" || cmd == "--help" {
-            usage();
-        }
-        bail!("subcomando desconhecido: {cmd}");
+    match cmd.as_str() {
+        "skeleton" => skeleton(&args[1..]),
+        "lift" => lift_cmd(&args[1..]),
+        "lift-coverage" => coverage_cmd(&args[1..]),
+        "lift-stats" => stats_cmd(&args[1..]),
+        "-h" | "--help" => usage(),
+        _ => bail!("subcomando desconhecido: {cmd}"),
     }
+}
+
+fn skeleton(args: &[String]) -> Result<()> {
     let mut db = PathBuf::from("out/phase1/symbols.sqlite");
     let mut ov = PathBuf::from("overrides.toml");
     let mut out = PathBuf::from("src/recomp");
-    let mut it = args[1..].iter();
+    let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "--db" => &mut db,
@@ -56,5 +88,209 @@ fn main() -> Result<()> {
         r.oracle_overrides, r.stub, r.defined
     );
     println!("Gate 1(d) tree_sha256 = {}", o.tree_sha256);
+    Ok(())
+}
+
+struct Common {
+    bin: PathBuf,
+    db: PathBuf,
+    fixups: Option<PathBuf>,
+}
+
+impl Common {
+    fn new() -> Self {
+        Common { bin: PathBuf::from(DEFAULT_BIN), db: PathBuf::from("out/phase1/symbols.sqlite"), fixups: None }
+    }
+    /// Consome `--bin/--db/--fixups`; devolve false se `a` não é deles.
+    fn take(&mut self, a: &str, it: &mut std::slice::Iter<String>) -> bool {
+        let v = || PathBuf::from(it.clone().next().cloned().unwrap_or_else(|| usage()));
+        match a {
+            "--bin" => self.bin = v(),
+            "--db" => self.db = v(),
+            "--fixups" => self.fixups = Some(v()),
+            _ => return false,
+        }
+        it.next();
+        true
+    }
+    fn load(&self) -> Result<lift::Program> {
+        let fx = self.fixups.clone().unwrap_or_else(|| lift::default_fixups(&self.db));
+        lift::Program::load(&self.bin, &self.db, &fx)
+    }
+}
+
+fn lift_cmd(args: &[String]) -> Result<()> {
+    let mut c = Common::new();
+    let mut ov = PathBuf::from("overrides.toml");
+    let mut addrs: Vec<u64> = Vec::new();
+    let mut out: Option<PathBuf> = None;
+    let mut transitive = false;
+    let mut opts = LiftOptions::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if c.take(a, &mut it) {
+            continue;
+        }
+        match a.as_str() {
+            "--overrides" => ov = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--addrs" => {
+                for s in it.next().unwrap_or_else(|| usage()).split(',').filter(|s| !s.trim().is_empty()) {
+                    addrs.push(parse_addr(s)?);
+                }
+            }
+            "--out" => out = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--transitive" => transitive = true,
+            "--all-flags" => opts.emit_all_defined_flags = true,
+            "--no-stack-relax" => opts.stack_relax = false,
+            "--allow-unsupported" => opts.allow_unsupported = true,
+            "-h" | "--help" => usage(),
+            _ => bail!("argumento desconhecido: {a}"),
+        }
+    }
+    let Some(out) = out else { bail!("lift: --out é obrigatório") };
+    if addrs.is_empty() {
+        bail!("lift: --addrs é obrigatório");
+    }
+    let prog = c.load()?;
+    // overrides.toml: funções manual/stub são definidas fora; nunca levantadas.
+    let inp = sc_recomp::db::load(&c.db)?;
+    let ovs = sc_recomp::overrides::validate(&sc_recomp::overrides::load(&ov)?, &inp.funcs)?;
+    let skip: BTreeSet<u64> = ovs.keys().copied().collect();
+    let fns = lift::lift_many(&prog, &addrs, transitive, &skip, &opts)?;
+    let what = format!(
+        "lift --addrs {}{}",
+        addrs.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(","),
+        if transitive { " --transitive" } else { "" }
+    );
+    let files = lift::write_output(&fns, &out, &what)?;
+    let insns: usize = fns.iter().map(|f| f.insns).sum();
+    let relaxed = fns.iter().filter(|f| f.safety.relax_rsp()).count();
+    let unsup: usize = fns.iter().map(|f| f.unsupported.len()).sum();
+    for f in &fns {
+        println!(
+            "  {} {} ({} instruções, {} blocos, pilha {}{})",
+            f.symbol,
+            f.name,
+            f.insns,
+            f.blocks,
+            if f.safety.relax_rsp() { "segura" } else { "TSO" },
+            if f.unsupported.is_empty() { String::new() } else { format!(", {} não suportadas", f.unsupported.len()) }
+        );
+    }
+    println!(
+        "lift: {} funções, {} instruções, {} com pilha segura (D5), {} instruções não suportadas → {} arquivo(s) em {}",
+        fns.len(),
+        insns,
+        relaxed,
+        unsup,
+        files.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+fn coverage_cmd(args: &[String]) -> Result<()> {
+    let mut c = Common::new();
+    let mut forms = PathBuf::from("out/phase0/isa_forms.tsv");
+    let mut out_dir = PathBuf::from("out/phase2/lift-coverage");
+    let mut clang = std::env::var("CXX").unwrap_or_else(|_| "clang++".into());
+    let mut include = PathBuf::from("runtime/include");
+    let mut compile = true;
+    let mut frac = (99u64, 100u64);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if c.take(a, &mut it) {
+            continue;
+        }
+        match a.as_str() {
+            "--forms" => forms = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--out-dir" => out_dir = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--clang" => clang = it.next().unwrap_or_else(|| usage()).clone(),
+            "--include" => include = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--no-compile" => compile = false,
+            "--all-forms" => frac = (1, 1),
+            "-h" | "--help" => usage(),
+            _ => bail!("argumento desconhecido: {a}"),
+        }
+    }
+    let prog = c.load()?;
+    let cc = lift::coverage::CompileCfg { clang, include };
+    let r = lift::coverage::run(&prog, &forms, &out_dir, compile.then_some(&cc), frac)?;
+    for (i, f) in r.forms.iter().enumerate() {
+        let inst = match &f.instance {
+            Some((func, a, t)) => format!("0x{a:x} {t} (em {} 0x{func:x})", prog.func_name(*func)),
+            None => "-".into(),
+        };
+        let st = match &f.error {
+            None => "ok".to_string(),
+            Some(e) => format!("FALHOU: {e}"),
+        };
+        println!("{:>3} {:<32} {:>8}  {st:<4} {inst}", i + 1, f.form, f.total);
+    }
+    let pct = 100.0 * r.covered_total as f64 / r.grand_total as f64;
+    println!(
+        "lift-coverage: {}/{} formas suportadas (conjunto de {}/{}: {} formas = {} de {} instruções, {:.3}%)",
+        r.supported,
+        r.forms.len(),
+        frac.0,
+        frac.1,
+        r.forms.len(),
+        r.covered_total,
+        r.grand_total,
+        pct
+    );
+    println!("unidade: {}", r.tu_path.display());
+    for (v, res) in &r.compiles {
+        match res {
+            Ok(()) => println!("compila com -Werror [{v}]: ok"),
+            Err(e) => println!("compila com -Werror [{v}]: FALHOU\n{e}"),
+        }
+    }
+    if !r.ok() {
+        eprintln!("lift-coverage: FALHOU");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn stats_cmd(args: &[String]) -> Result<()> {
+    let mut c = Common::new();
+    let mut ov = PathBuf::from("overrides.toml");
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if c.take(a, &mut it) {
+            continue;
+        }
+        match a.as_str() {
+            "--overrides" => ov = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "-h" | "--help" => usage(),
+            _ => bail!("argumento desconhecido: {a}"),
+        }
+    }
+    let prog = c.load()?;
+    let inp = sc_recomp::db::load(&c.db)?;
+    let ovs = sc_recomp::overrides::validate(&sc_recomp::overrides::load(&ov)?, &inp.funcs)?;
+    let skip: BTreeSet<u64> = ovs.keys().copied().collect();
+    let st = lift::scan_all(&prog, &skip);
+    println!(
+        "lift-stats: {} funções ({} overrides fora), {} levantadas sem nenhuma instrução não suportada, {} com alguma, {} erros de CFG",
+        st.functions,
+        skip.len(),
+        st.lifted,
+        st.unsupported_fns,
+        st.cfg_errors.len()
+    );
+    println!(
+        "  {} instruções; D5: {} funções com pilha segura em [rsp], {} com frame pointer provado; switches: {}/{} por índice",
+        st.insns, st.relax_rsp, st.fp_proven, st.switch_by_index, st.switches
+    );
+    let mut v: Vec<_> = st.unsupported_by_form.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    for (f, n) in v {
+        println!("  não suportada: {f} ({n})");
+    }
+    for e in st.cfg_errors.iter().take(20) {
+        println!("  erro: {e}");
+    }
     Ok(())
 }

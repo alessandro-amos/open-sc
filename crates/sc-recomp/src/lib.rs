@@ -1,4 +1,5 @@
-//! `sc-recomp` — gerador determinístico de `src/recomp/**.cpp` (Fase 1: esqueleto C++20).
+//! `sc-recomp` — gerador determinístico de `src/recomp/**.cpp` (Fase 1: esqueleto C++20;
+//! Fase 2: lifter `x86_64` → C++20 em [`lift`]).
 //!
 //! Determinismo (D1): entrada lida com `ORDER BY` para `BTreeMap`, saída ordenada por endereço /
 //! caminho, nenhum `HashMap`, nenhuma data/hora/caminho do host no texto gerado. Duas gerações
@@ -6,6 +7,7 @@
 
 pub mod db;
 pub mod emit;
+pub mod lift;
 pub mod model;
 pub mod overrides;
 pub mod paths;

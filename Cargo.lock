@@ -307,6 +307,7 @@ name = "sc-recomp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "iced-x86",
  "rusqlite",
  "serde",
  "sha2",

@@ -82,6 +82,15 @@ extern ScDispatchState g_sc_dispatch;
 extern "C" ScFn sc_dispatch_slow(CpuCtx *ctx, uint64_t addr);
 extern "C" [[noreturn]] void sc_dispatch_fail(CpuCtx *ctx, uint64_t addr, const char *why);
 
+/* Armadilhas do código levantado (sc-recomp lift). Todas abortam com diagnóstico; os endereços
+ * `guest_*` são os originais do binário (0x1000xxxxx), constantes no código gerado. */
+extern "C" [[noreturn]] void sc_trap_invalid_switch(CpuCtx *ctx, uint64_t guest_site, uint64_t value);
+extern "C" [[noreturn]] void sc_trap_ud2(CpuCtx *ctx, uint64_t guest_addr);
+extern "C" [[noreturn]] void sc_trap_int3(CpuCtx *ctx, uint64_t guest_addr);
+extern "C" [[noreturn]] void sc_trap_noreturn(CpuCtx *ctx, uint64_t guest_call_site); /* noreturn voltou */
+extern "C" [[noreturn]] void sc_trap_divide(CpuCtx *ctx, uint64_t guest_addr);        /* #DE */
+extern "C" [[noreturn]] void sc_trap_unsupported(CpuCtx *ctx, uint64_t guest_addr, const char *insn);
+
 /* Resolve `addr` (host) para a função a chamar. Nunca devolve nullptr (aborta). */
 SC_ALWAYS_INLINE ScFn sc_dispatch_resolve(CpuCtx *ctx, uint64_t addr) {
     const ScDispatchState &d = g_sc_dispatch;
