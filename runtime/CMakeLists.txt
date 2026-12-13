@@ -1,4 +1,5 @@
-# runtime/ — carregador D3 compartilhado (sc-runtime arm64 / sc-oracle x86_64 sob Rosetta 2).
+# runtime/ — carregador D3 compartilhado (sc-runtime arm64 / sc-oracle x86_64 sob Rosetta 2) e base
+# do runtime da Fase 2 (sc_mem.h, sc_fp.h, sc_flags.h, sc_runtime.h/.cpp, sc_lift_rt.h).
 #
 #   cmake -S runtime -B out/build-arm64  -DCMAKE_OSX_ARCHITECTURES=arm64  && cmake --build out/build-arm64  && ctest --test-dir out/build-arm64
 #   cmake -S runtime -B out/build-x86_64 -DCMAKE_OSX_ARCHITECTURES=x86_64 && cmake --build out/build-x86_64 && ctest --test-dir out/build-x86_64
@@ -17,6 +18,10 @@ if(CMAKE_OSX_ARCHITECTURES MATCHES ";")
 endif()
 
 set(SC_WARN -Wall -Wextra -Werror)
+# D2: todo .cpp do runtime e do código gerado compila sem strict aliasing, com overflow com sinal
+# definido e sem contração de FMA (nunca -ffast-math).
+set(SC_RT_FLAGS -fno-strict-aliasing -fwrapv -ffp-contract=off)
+set(SC_CXX_FLAGS ${SC_RT_FLAGS} ${SC_WARN})
 
 get_filename_component(SC_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(SC_BINARY_PATH "/Applications/SimCity.app/Contents/MacOS/SimCitysub" CACHE FILEPATH "SimCitysub original")
@@ -28,14 +33,49 @@ add_library(sc_loader STATIC
   src/sc_recomp_support.cpp
   src/sc_oracle_bridge.S)
 target_include_directories(sc_loader PUBLIC include PRIVATE src)
-target_compile_options(sc_loader PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SC_WARN}>)
+target_compile_options(sc_loader PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS}>)
+
+# libsc_runtime.a — pilha virtual, tabela de shims e dispatch (D4/D6).
+add_library(sc_runtime STATIC src/sc_runtime.cpp)
+target_link_libraries(sc_runtime PUBLIC sc_loader)
+target_compile_options(sc_runtime PRIVATE ${SC_CXX_FLAGS})
 
 add_executable(test_loader tests/test_loader.cpp)
 target_link_libraries(test_loader PRIVATE sc_loader)
-target_compile_options(test_loader PRIVATE ${SC_WARN})
+target_compile_options(test_loader PRIVATE ${SC_CXX_FLAGS})
 target_compile_definitions(test_loader PRIVATE
   SC_TEST_BINARY_PATH="${SC_BINARY_PATH}"
   SC_TEST_FIXUPS_PATH="${SC_FIXUPS_PATH}")
 
 enable_testing()
 add_test(NAME test_loader COMMAND test_loader)
+
+# test_runtime_primitives em variantes. Cada variante recompila o runtime inteiro com as próprias
+# flags (assim o UBSan cobre também sc_runtime.cpp e o loader). test_lift_rt_pedantic.cpp confere
+# que sc_lift_rt.h compila com -Wpedantic, como o código gerado.
+set(SC_RT_ALL_SOURCES src/sc_runtime.cpp src/sc_loader.cpp src/sc_recomp_support.cpp src/sc_oracle_bridge.S)
+set_source_files_properties(tests/test_lift_rt_pedantic.cpp PROPERTIES COMPILE_OPTIONS -Wpedantic)
+function(sc_add_primitives_variant name)
+  cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
+  add_executable(${name} tests/test_runtime_primitives.cpp tests/test_lift_rt_pedantic.cpp ${SC_RT_ALL_SOURCES})
+  target_include_directories(${name} PRIVATE include src)
+  target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS};${V_COPTS}>")
+  target_link_options(${name} PRIVATE ${V_LOPTS})
+  target_compile_definitions(${name} PRIVATE
+    SC_TEST_BINARY_PATH="${SC_BINARY_PATH}"
+    SC_TEST_FIXUPS_PATH="${SC_FIXUPS_PATH}")
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES LABELS runtime_primitives TIMEOUT 600)
+endfunction()
+
+sc_add_primitives_variant(test_runtime_primitives_tso1 COPTS -O3 -DSC_TSO=1)
+sc_add_primitives_variant(test_runtime_primitives_tso0 COPTS -O3 -DSC_TSO=0)
+sc_add_primitives_variant(test_runtime_primitives_plain COPTS -O3 -DSC_MEM_PLAIN=1)
+sc_add_primitives_variant(test_runtime_primitives_ubsan
+  COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
+  LOPTS -fsanitize=undefined)
+add_custom_target(check_runtime_primitives
+  COMMAND ${CMAKE_CTEST_COMMAND} -L runtime_primitives --output-on-failure
+  DEPENDS test_runtime_primitives_tso1 test_runtime_primitives_tso0 test_runtime_primitives_plain
+          test_runtime_primitives_ubsan
+  WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
