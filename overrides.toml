@@ -1,0 +1,15 @@
+# overrides.toml — substituições função a função (sc-recomp) e correções manuais do analisador.
+#
+# Regra do plano (Fase 0): todo `jmp` indireto que o reconhecedor não classifica sozinho vira
+# entrada aqui, com o motivo e a verificação feita no disassembly.
+
+# ---------------------------------------------------------------------------------------------
+# Jump tables com limite fixado à mão
+# ---------------------------------------------------------------------------------------------
+
+[[jump_table]]
+# CAkBankMgr::LoadBank — índice recarregado de [rbp-0x88], que recebe [rbp-0x74] (mov ecx,[rbp-0x74];
+# mov [rbp-0x88],rcx em 0x100515eae) dentro do laço de chunks; a guarda está no caminho
+# 0x100515f2a: `cmp dword [rbp-0x74], 3; ja` → índice ≤ 3 → 4 entradas. Tabela em 0x1005160e8.
+site = 0x100515faf
+entries = 4
