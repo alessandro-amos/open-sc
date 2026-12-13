@@ -6,6 +6,7 @@
 //! Tudo em `BTreeMap` (ordem por endereço, D1). [`Program::synthetic`] monta um programa a partir
 //! de bytes arbitrários, para os testes unitários.
 
+use super::eh::{self, FuncEh};
 use super::stub_map;
 use anyhow::{Context, Result, ensure};
 use iced_x86::{Decoder, DecoderOptions, Instruction};
@@ -104,6 +105,8 @@ pub struct Program {
     pub stubs: BTreeMap<u64, Stub>,
     /// Slots com bind de import de função (para `call/jmp [rip+slot]`).
     pub slots: BTreeMap<u64, SlotTarget>,
+    /// LSDA decodificada por início de função (D7).
+    pub eh: BTreeMap<u64, FuncEh>,
 }
 
 impl Program {
@@ -172,6 +175,15 @@ impl Program {
             stubs_hi: 0,
             stubs: BTreeMap::new(),
             slots: BTreeMap::new(),
+            eh: BTreeMap::new(),
+        }
+    }
+
+    /// Símbolo do import chamado/saltado através do stub `t` (None se não for stub de import).
+    pub fn stub_import_symbol(&self, t: u64) -> Option<&str> {
+        match self.stubs.get(&t)?.target {
+            Some(SlotTarget::Import(id)) => self.import(id).map(|i| i.symbol.as_str()),
+            _ => None,
         }
     }
 
@@ -344,7 +356,26 @@ impl Program {
             })
         })?;
 
+        // D7: LSDA de cada função (índice de __unwind_info + __gcc_except_tab). Slot de type
+        // table indireta com bind (type_info importado) → erro: o lifter compara type_info por
+        // offset de imagem.
+        let bound: std::collections::BTreeSet<u64> = binds.iter().map(|&(off, _)| image_base + off).collect();
+        let (ui_lo, ui_size, _) = sect("__TEXT", "__unwind_info")?;
+        let ui = read_vm(ui_lo, ui_size as usize).context("__unwind_info fora do arquivo")?;
+        let lsda_of = eh::unwind_info_lsdas(ui, image_base)?;
+        let deref = |slot: u64| -> Result<u64> {
+            ensure!(!bound.contains(&slot), "type table aponta para slot {slot:#x} com bind (type_info importado)");
+            let b = read_vm(slot, 8).with_context(|| format!("slot de type_info {slot:#x} fora do arquivo"))?;
+            Ok(u64::from_le_bytes(b.try_into()?))
+        };
+        let mut eh_map = BTreeMap::new();
+        for (&f, &l) in &lsda_of {
+            let fe = eh::parse_lsda(&read_vm, f, l, &deref).with_context(|| format!("LSDA de {f:#x} em {l:#x}"))?;
+            eh_map.insert(f, fe);
+        }
+
         Ok(Program {
+            eh: eh_map,
             image_base,
             text_lo,
             text_hi: text_lo + text_size,

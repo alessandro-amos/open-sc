@@ -3,7 +3,10 @@
 //! função/import que não retorna e `int3`. `jmp` indireto vira `switch` quando o site está em
 //! `jump_tables` (alvos de `jump_table_targets`) e tail call indireta caso contrário.
 //!
-//! Landing pads de exceção (D7) ainda não entram no CFG nesta etapa.
+//! Exceções (D7): todos os landing pads da LSDA da função são raízes da descida (rótulos
+//! `L_<hex>`), e cada `call` coberto por um call site com landing pad ganha a aresta
+//! `call → landing pad` em [`FuncCfg::local_succs`] (liveness de flags e fluxo de `rbp` do D5 a
+//! enxergam). O emissor envolve esses `call` em `try`/`catch` ([`FuncCfg::eh_calls`]).
 
 use super::program::Program;
 use anyhow::{Result, bail};
@@ -57,6 +60,18 @@ pub struct FuncCfg {
     /// Destino de cada entrada de cada jump table (site → alvos na ordem do índice).
     pub switches: BTreeMap<u64, Vec<Dest>>,
     pub blocks: Vec<Block>,
+    /// D7: `call` (direto ou indireto) coberto por call site com landing pad.
+    pub eh_calls: BTreeMap<u64, EhCall>,
+    /// D7: todos os landing pads da LSDA da função (raízes da descida).
+    pub landing_pads: BTreeSet<u64>,
+}
+
+/// Call site de exceção de uma instrução `call` (D7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EhCall {
+    pub landing_pad: u64,
+    /// 0 = cleanup puro; senão chave da cadeia em `FuncEh::chains`.
+    pub action: u64,
 }
 
 impl FuncCfg {
@@ -78,6 +93,9 @@ impl FuncCfg {
         }
         if let Some(f) = self.fall.get(&a) {
             push(f);
+        }
+        if let Some(e) = self.eh_calls.get(&a) {
+            push(&Dest::Local(e.landing_pad));
         }
         v
     }
@@ -124,7 +142,21 @@ pub fn build(prog: &Program, entry: u64) -> Result<FuncCfg> {
     let mut fall: BTreeMap<u64, Dest> = BTreeMap::new();
     let mut targets: BTreeSet<u64> = BTreeSet::from([entry]);
     let mut switches: BTreeMap<u64, Vec<Dest>> = BTreeMap::new();
-    let mut work = vec![entry];
+    // D7: landing pads como raízes (a entrada é visitada primeiro).
+    let mut landing_pads = BTreeSet::new();
+    if let Some(fe) = prog.eh.get(&entry) {
+        for lp in fe.landing_pads() {
+            match classify_jump(prog, entry, lp)? {
+                Dest::Local(t) => {
+                    landing_pads.insert(t);
+                    targets.insert(t);
+                }
+                d => bail!("função {entry:#x}: landing pad {lp:#x} não é local ({d:?})"),
+            }
+        }
+    }
+    let mut work: Vec<u64> = landing_pads.iter().rev().copied().collect();
+    work.push(entry);
     while let Some(start) = work.pop() {
         let mut a = start;
         loop {
@@ -242,5 +274,20 @@ pub fn build(prog: &Program, entry: u64) -> Result<FuncCfg> {
         };
     }
 
-    Ok(FuncCfg { entry, insns, flow, fall, targets, switches, blocks })
+    // D7: call sites com landing pad das instruções `call`.
+    let mut eh_calls = BTreeMap::new();
+    if let Some(fe) = prog.eh.get(&entry) {
+        for (&a, f) in &flow {
+            if !matches!(f, Flow::Call { .. } | Flow::CallIndirect) {
+                continue;
+            }
+            if let Some(cs) = fe.call_site_for(insns[&a].next_ip())
+                && cs.landing_pad != 0
+            {
+                eh_calls.insert(a, EhCall { landing_pad: cs.landing_pad, action: cs.action });
+            }
+        }
+    }
+
+    Ok(FuncCfg { entry, insns, flow, fall, targets, switches, blocks, eh_calls, landing_pads })
 }

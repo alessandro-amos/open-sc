@@ -10,6 +10,12 @@
 //! e executadas em arm64 (x86_64: só compila); `_UnpackBlock_MMX`/`_ReconBlock_MMX` (VP6) reais
 //! ponta a ponta; `VscanfCore` (as 24 instruções x87); cobertura 673/673 e 128.474/128.474
 //! funções sem instrução não suportada.
+//!
+//! Fase 3, Etapa 2 (D6/D7): try/catch + cleanup + restauração de callee-saved + `_Unwind_Resume`
+//! + `___cxa_rethrow` (sintético, executado em arm64, normal e UBSan); setjmp/longjmp multi-frame
+//! (direto, por ponteiro do `__got` e tail call); auditoria das 7.958 LSDAs e dos 12 + 4 sites
+//! reais; funções reais compiladas e `cParser::ParseFileWithResult` / `_my_error_exit` /
+//! `_ft_validator_error` reais executados.
 
 use iced_x86::Instruction;
 use sc_recomp::lift::cfg;
@@ -1146,4 +1152,885 @@ fn cobertura_673_formas_100_por_cento() {
     let st = lift::scan_all(&p, &BTreeSet::new());
     assert_eq!((st.functions, st.lifted, st.unsupported_fns, st.cfg_errors.len()), (128_474, 128_474, 0, 0));
     eprintln!("673/673 formas; {}/{} funções sem instrução não suportada", st.lifted, st.functions);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fase 3, Etapa 2: exceções C++ (D7) e setjmp/longjmp intrínsecos (D6)
+// ---------------------------------------------------------------------------------------------
+
+use sc_recomp::lift::eh::{CallSite, EhFilter, FuncEh};
+use std::collections::BTreeMap;
+
+/// Montador x86_64 mínimo (só o que os programas sintéticos de D6/D7 usam), com rótulos.
+struct Asm {
+    base: u64,
+    code: Vec<u8>,
+    labels: BTreeMap<String, u64>,
+    /// (posição do rel32, rótulo): rel32 relativo ao fim do campo (instruções terminam no campo).
+    fix: Vec<(usize, String)>,
+}
+
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RBX: u8 = 3;
+const RSP: u8 = 4;
+const RBP: u8 = 5;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
+const R12: u8 = 12;
+const R13: u8 = 13;
+const R14: u8 = 14;
+const R15: u8 = 15;
+
+impl Asm {
+    fn new(base: u64) -> Asm {
+        Asm { base, code: Vec::new(), labels: BTreeMap::new(), fix: Vec::new() }
+    }
+    fn here(&self) -> u64 {
+        self.base + self.code.len() as u64
+    }
+    fn label(&mut self, n: &str) -> u64 {
+        let a = self.here();
+        assert!(self.labels.insert(n.to_string(), a).is_none(), "rótulo {n} duplicado");
+        a
+    }
+    fn extern_label(&mut self, n: &str, a: u64) {
+        self.labels.insert(n.to_string(), a);
+    }
+    fn align16(&mut self) {
+        while self.code.len() % 16 != 0 {
+            self.code.push(0xCC);
+        }
+    }
+    fn b(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+    fn rex(&mut self, w: bool, r: u8, b: u8) {
+        let v = 0x40 | (u8::from(w) << 3) | (((r >> 3) & 1) << 2) | ((b >> 3) & 1);
+        if v != 0x40 {
+            self.code.push(v);
+        }
+    }
+    fn rel32(&mut self, n: &str) {
+        self.fix.push((self.code.len(), n.to_string()));
+        self.code.extend([0; 4]);
+    }
+    fn push(&mut self, r: u8) {
+        self.rex(false, 0, r);
+        self.code.push(0x50 + (r & 7));
+    }
+    fn pop(&mut self, r: u8) {
+        self.rex(false, 0, r);
+        self.code.push(0x58 + (r & 7));
+    }
+    fn mov(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, dst);
+        self.b(&[0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+    }
+    fn movi(&mut self, dst: u8, imm: i32) {
+        self.rex(true, 0, dst);
+        self.b(&[0xC7, 0xC0 | (dst & 7)]);
+        self.b(&imm.to_le_bytes());
+    }
+    /// `[base + disp]` com disp8 (−128..127) ou disp32.
+    fn mem(&mut self, reg: u8, base: u8, disp: i32) {
+        let small = (-128..=127).contains(&disp);
+        self.code.push(if small { 0x40 } else { 0x80 } | ((reg & 7) << 3) | (base & 7));
+        if base & 7 == 4 {
+            self.code.push(0x24);
+        }
+        if small {
+            self.code.push(disp as i8 as u8);
+        } else {
+            self.code.extend(disp.to_le_bytes());
+        }
+    }
+    fn store(&mut self, base: u8, disp: i32, src: u8) {
+        self.rex(true, src, base);
+        self.code.push(0x89);
+        self.mem(src, base, disp);
+    }
+    fn load(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(true, dst, base);
+        self.code.push(0x8B);
+        self.mem(dst, base, disp);
+    }
+    /// `inc qword [base+disp]` via rcx-livre: load/inc/store usando `tmp`.
+    fn bump(&mut self, base: u8, disp: i32, tmp: u8) {
+        self.load(tmp, base, disp);
+        self.rex(true, 0, tmp);
+        self.b(&[0xFF, 0xC0 | (tmp & 7)]);
+        self.store(base, disp, tmp);
+    }
+    fn dec(&mut self, r: u8) {
+        self.rex(true, 0, r);
+        self.b(&[0xFF, 0xC8 | (r & 7)]);
+    }
+    fn test(&mut self, a: u8, b: u8) {
+        self.rex(true, b, a);
+        self.b(&[0x85, 0xC0 | ((b & 7) << 3) | (a & 7)]);
+    }
+    fn add_rsp(&mut self, i: i8) {
+        self.b(&[0x48, 0x83, 0xC4, i as u8]);
+    }
+    fn call(&mut self, n: &str) {
+        self.code.push(0xE8);
+        self.rel32(n);
+    }
+    fn call_r(&mut self, r: u8) {
+        self.rex(false, 0, r);
+        self.b(&[0xFF, 0xD0 | (r & 7)]);
+    }
+    fn jmp(&mut self, n: &str) {
+        self.code.push(0xE9);
+        self.rel32(n);
+    }
+    fn jne(&mut self, n: &str) {
+        self.b(&[0x0F, 0x85]);
+        self.rel32(n);
+    }
+    fn lea_rip(&mut self, dst: u8, n: &str) {
+        self.rex(true, dst, 0);
+        self.b(&[0x8D, ((dst & 7) << 3) | 5]);
+        self.rel32(n);
+    }
+    fn load_rip(&mut self, dst: u8, n: &str) {
+        self.rex(true, dst, 0);
+        self.b(&[0x8B, ((dst & 7) << 3) | 5]);
+        self.rel32(n);
+    }
+    fn ret(&mut self) {
+        self.code.push(0xC3);
+    }
+    fn int3(&mut self) {
+        self.code.push(0xCC);
+    }
+    fn finish(mut self) -> (Vec<u8>, BTreeMap<String, u64>) {
+        for (pos, n) in std::mem::take(&mut self.fix) {
+            let t = *self.labels.get(&n).unwrap_or_else(|| panic!("rótulo {n} indefinido"));
+            let end = self.base + pos as u64 + 4;
+            let rel = i32::try_from(t as i64 - end as i64).unwrap();
+            self.code[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        (self.code, self.labels)
+    }
+}
+
+/// Imports dos programas sintéticos: (símbolo, slot sintético). Stubs em STUB_LO + 8*i.
+const EH_IMPORTS: &[&str] = &[
+    "___cxa_allocate_exception",
+    "___cxa_throw",
+    "___cxa_begin_catch",
+    "___cxa_end_catch",
+    "__Unwind_Resume",
+    "___cxa_rethrow",
+    "_setjmp",
+    "_longjmp",
+];
+const STUB_LO: u64 = 0x1_0000_3000;
+const SYNTH_LO: u64 = 0x8000; // offset de imagem do slot sintético do import i: SYNTH_LO + 16*i
+const GOT_LONGJMP: u64 = 0x1_0000_9000; // slot de __got com bind em _longjmp (uso como valor)
+const T_CERROR: u64 = 0x1_00f7_40f0; // type_info guest (mesmo do SimCitysub)
+const T_EXC: u64 = 0x1_00f3_d508;
+
+fn stub_label(sym: &str) -> String {
+    format!("stub{sym}")
+}
+
+fn eh_program(code: Vec<u8>, funcs: &[(u64, &str)]) -> Program {
+    let mut p = prog(&code, funcs, vec![]);
+    p.stubs_lo = STUB_LO;
+    p.stubs_hi = STUB_LO + 8 * EH_IMPORTS.len() as u64;
+    for (i, s) in EH_IMPORTS.iter().enumerate() {
+        let id = i as u32;
+        let addr = STUB_LO + 8 * i as u64;
+        p.stubs.insert(addr, Stub { addr, slot: 0x1_0000_4000 + 8 * i as u64, target: Some(SlotTarget::Import(id)) });
+        p.imports.push(Import { id, symbol: s.to_string(), synth_offset: Some(SYNTH_LO + 16 * i as u64) });
+    }
+    p.slots.insert(GOT_LONGJMP, SlotTarget::Import(EH_IMPORTS.iter().position(|s| *s == "_longjmp").unwrap() as u32));
+    p
+}
+
+fn asm_with_stubs() -> Asm {
+    let mut a = Asm::new(BASE);
+    for (i, s) in EH_IMPORTS.iter().enumerate() {
+        a.extern_label(&stub_label(s), STUB_LO + 8 * i as u64);
+    }
+    a.extern_label("got_longjmp", GOT_LONGJMP);
+    a
+}
+
+fn call_site(l: &BTreeMap<String, u64>, start: &str, end: &str, lp: &str, action: u64) -> CallSite {
+    CallSite { start: l[start], end: l[end], landing_pad: l[lp], action }
+}
+
+fn func_eh(func: u64, call_sites: Vec<CallSite>, chains: Vec<(u64, Vec<EhFilter>)>) -> FuncEh {
+    FuncEh {
+        func,
+        lsda: 0,
+        lpstart_enc: 0xff,
+        cs_enc: 0x01,
+        ttype_enc: 0x9b,
+        ttype_base: None,
+        call_sites,
+        chains: chains.into_iter().collect(),
+    }
+}
+
+/// Prelúdio dos harnesses de D6/D7: dispatch próprio (sem sc_runtime.cpp) sobre uma imagem
+/// fictícia de 64 KB: offsets de imagem → shims de sc_eh.cpp/sc_setjmp.cpp e funções levantadas.
+const EH_HARNESS_PRELUDE: &str = r#"
+#define CHECK(c) do { ++g_checks; if (!(c)) { std::printf("FALHOU linha %d: %s\n", __LINE__, #c); g_fail = 1; } } while (0)
+ScDispatchState g_sc_dispatch;
+alignas(16) static uint8_t g_image[0x10000];
+struct MapEnt { uint64_t off; ScFn fn; };
+static MapEnt g_map[32];
+static int g_nmap = 0;
+static void map_fn(uint64_t off, ScFn fn) { g_map[g_nmap++] = MapEnt{off, fn}; }
+extern "C" ScFn sc_dispatch_slow(CpuCtx *, uint64_t addr) {
+    const uint64_t off = addr - (uint64_t)(uintptr_t)g_image;
+    for (int i = 0; i < g_nmap; ++i) if (g_map[i].off == off) return g_map[i].fn;
+    std::printf("dispatch: endereço desconhecido off=0x%llx\n", (unsigned long long)off); std::exit(5);
+}
+alignas(16) static uint8_t g_stack[1 << 16];
+static void init_ctx(CpuCtx &c) { c = CpuCtx{}; c.image_base_host = g_image; c.rsp = (uint64_t)(uintptr_t)(g_stack + sizeof g_stack - 256); }
+static uint64_t img(uint64_t off) { return (uint64_t)(uintptr_t)g_image + off; }
+static void map_imports() {
+    map_fn(0x8000, sc_shim_cxa_allocate_exception); map_fn(0x8010, sc_shim_cxa_throw);
+    map_fn(0x8020, sc_shim_cxa_begin_catch); map_fn(0x8030, sc_shim_cxa_end_catch);
+    map_fn(0x8040, sc_shim_unwind_resume); map_fn(0x8050, sc_shim_cxa_rethrow);
+    map_fn(0x8060, sc_shim_setjmp); map_fn(0x8070, sc_shim_longjmp);
+}
+"#;
+
+fn eh_runtime_srcs() -> Vec<PathBuf> {
+    let rt = root().join("runtime/src");
+    vec![rt.join("sc_eh.cpp"), rt.join("sc_setjmp.cpp")]
+}
+
+#[test]
+fn excecoes_try_catch_cleanup_rethrow_ponta_a_ponta() {
+    // thrower(rdi=payload, rsi=type_info, rdx=log) — empurra 7 callee-saved, aloca, grava
+    // payload/log no objeto, suja os callee-saved e lança com o destrutor `dtor`.
+    let mut a = asm_with_stubs();
+    let thrower = a.label("thrower");
+    for r in [RBX, RBP, R12, R13, R14, R15, RAX] {
+        a.push(r);
+    }
+    a.mov(RBX, RDI);
+    a.mov(R12, RSI);
+    a.mov(R13, RDX);
+    a.movi(RDI, 24);
+    a.call(&stub_label("___cxa_allocate_exception"));
+    a.store(RAX, 0, RBX);
+    a.store(RAX, 8, R13);
+    a.mov(RDI, RAX);
+    a.mov(RSI, R12);
+    a.lea_rip(RDX, "dtor");
+    for (r, v) in [(RBX, 0x0BAD_0003), (RBP, 0x0BAD_0005), (R12, 0x0BAD_000C), (R13, 0x0BAD_000D), (R14, 0x0BAD_000E), (R15, 0x0BAD_000F)] {
+        a.movi(r, v);
+    }
+    a.call(&stub_label("___cxa_throw"));
+    a.int3();
+    // dtor(rdi=obj): log[0x80] = payload, log[0x88] = ordem, log[0x98]++
+    a.align16();
+    let dtor = a.label("dtor");
+    a.load(RCX, RDI, 8);
+    a.load(RAX, RDI, 0);
+    a.store(RCX, 0x80, RAX);
+    a.bump(RCX, 0x90, RAX);
+    a.store(RCX, 0x88, RAX);
+    a.bump(RCX, 0x98, RAX);
+    a.ret();
+    // mid: cleanup (action 0) + _Unwind_Resume
+    a.align16();
+    let mid = a.label("mid");
+    a.push(RBX);
+    a.push(R12);
+    a.push(RAX);
+    a.movi(RBX, 0x4444);
+    a.mov(R12, RDX);
+    a.label("mid_cs0");
+    a.call("thrower");
+    a.label("mid_cs1");
+    a.jmp("mid_out");
+    a.label("mid_lp");
+    a.bump(R12, 0x90, RCX);
+    a.store(R12, 0x18, RCX);
+    a.store(R12, 0x20, RBX);
+    a.mov(RDI, RAX);
+    a.call(&stub_label("__Unwind_Resume"));
+    a.int3();
+    a.label("mid_out");
+    a.pop(RAX);
+    a.pop(R12);
+    a.pop(RBX);
+    a.ret();
+    // top: catch(cError) = 1, catch(std::exception) = 2
+    a.align16();
+    let top = a.label("top");
+    a.push(RBP);
+    a.mov(RBP, RSP);
+    for r in [RBX, R12, R13, R14, R15, RAX] {
+        a.push(r);
+    }
+    a.mov(R15, RDX);
+    a.movi(RBX, 0x1111);
+    a.movi(R12, 0x1212);
+    a.movi(R13, 0x1313);
+    a.movi(R14, 0x1414);
+    a.label("top_cs0");
+    a.call("mid");
+    a.label("top_cs1");
+    a.b(&[0x31, 0xC0]); // xor eax, eax
+    a.jmp("top_out");
+    a.label("top_lp");
+    a.store(R15, 0x00, RDX);
+    a.store(R15, 0x08, RBX);
+    a.store(R15, 0x28, R12);
+    a.store(R15, 0x30, R13);
+    a.store(R15, 0x38, R14);
+    a.store(R15, 0x40, RBP);
+    a.store(R15, 0x48, RSP);
+    a.bump(R15, 0x90, RCX);
+    a.store(R15, 0x10, RCX);
+    a.mov(RDI, RAX);
+    a.call(&stub_label("___cxa_begin_catch"));
+    a.load(RCX, RAX, 0);
+    a.store(R15, 0x50, RCX);
+    a.call(&stub_label("___cxa_end_catch"));
+    a.b(&[0xB8, 1, 0, 0, 0]); // mov eax, 1
+    a.label("top_out");
+    a.add_rsp(8);
+    for r in [R15, R14, R13, R12, RBX, RBP] {
+        a.pop(r);
+    }
+    a.ret();
+    // outer(rdi, rsi, rdx=log, rcx=alvo): call rcx (indireto) com catch(...)
+    a.align16();
+    let outer = a.label("outer");
+    a.push(RBX);
+    a.push(R12);
+    a.push(RAX);
+    a.mov(R12, RDX);
+    a.movi(RBX, 0x5151);
+    a.label("outer_cs0");
+    a.call_r(RCX);
+    a.label("outer_cs1");
+    a.b(&[0x31, 0xC0]);
+    a.jmp("outer_out");
+    a.label("outer_lp");
+    a.store(R12, 0x58, RDX);
+    a.store(R12, 0x60, RBX);
+    a.bump(R12, 0x90, RCX);
+    a.store(R12, 0x68, RCX);
+    a.mov(RDI, RAX);
+    a.call(&stub_label("___cxa_begin_catch"));
+    a.load(RCX, RAX, 0);
+    a.store(R12, 0x70, RCX);
+    a.call(&stub_label("___cxa_end_catch"));
+    a.b(&[0xB8, 2, 0, 0, 0]);
+    a.label("outer_out");
+    a.add_rsp(8);
+    a.pop(R12);
+    a.pop(RBX);
+    a.ret();
+    // rethrower: catch(...) → begin_catch → `throw;` num call site de cleanup que faz
+    // end_catch + _Unwind_Resume
+    a.align16();
+    let rethrower = a.label("rethrower");
+    a.push(RBX);
+    a.push(R12);
+    a.push(RAX);
+    a.mov(R12, RDX);
+    a.label("re_cs0");
+    a.call("thrower");
+    a.label("re_cs1");
+    a.jmp("re_out");
+    a.label("re_lp0");
+    a.mov(RDI, RAX);
+    a.call(&stub_label("___cxa_begin_catch"));
+    a.bump(R12, 0x90, RCX);
+    a.store(R12, 0x78, RCX);
+    a.label("re_cs2");
+    a.call(&stub_label("___cxa_rethrow"));
+    a.label("re_cs3");
+    a.int3();
+    a.label("re_lp1");
+    a.mov(RBX, RAX);
+    a.call(&stub_label("___cxa_end_catch"));
+    a.load(RCX, R12, 0x98);
+    a.store(R12, 0xA0, RCX); // dtor_count depois do end_catch do frame que relançou
+    a.mov(RDI, RBX);
+    a.call(&stub_label("__Unwind_Resume"));
+    a.int3();
+    a.label("re_out");
+    a.pop(RAX);
+    a.pop(R12);
+    a.pop(RBX);
+    a.ret();
+    let (code, l) = a.finish();
+    let names = [(thrower, "thrower"), (dtor, "dtor"), (mid, "mid"), (top, "top"), (outer, "outer"), (rethrower, "rethrower")];
+    let mut p = eh_program(code, &names);
+    p.eh.insert(mid, func_eh(mid, vec![call_site(&l, "mid_cs0", "mid_cs1", "mid_lp", 0)], vec![]));
+    let typed = vec![EhFilter::Catch { filter: 1, type_info: T_CERROR }, EhFilter::Catch { filter: 2, type_info: T_EXC }];
+    p.eh.insert(top, func_eh(top, vec![call_site(&l, "top_cs0", "top_cs1", "top_lp", 1)], vec![(1, typed)]));
+    let all = vec![EhFilter::Catch { filter: 1, type_info: 0 }];
+    p.eh.insert(outer, func_eh(outer, vec![call_site(&l, "outer_cs0", "outer_cs1", "outer_lp", 1)], vec![(1, all.clone())]));
+    p.eh.insert(
+        rethrower,
+        func_eh(
+            rethrower,
+            vec![call_site(&l, "re_cs0", "re_cs1", "re_lp0", 1), call_site(&l, "re_cs2", "re_cs3", "re_lp1", 0)],
+            vec![(1, all)],
+        ),
+    );
+    let fns: Vec<_> = names.iter().map(|&(f, _)| lift::lift_function(&p, f, &LiftOptions::default()).unwrap()).collect();
+    let tu = lift::render_unit(&fns, "teste: exceções D7");
+    // CFG: landing pads são raízes e o call coberto ganha a aresta para o landing pad
+    let ct = cfg::build(&p, top).unwrap();
+    assert!(ct.landing_pads.contains(&l["top_lp"]) && ct.insns.contains_key(&l["top_lp"]));
+    let call_top = l["top_cs0"];
+    assert!(ct.local_succs(call_top).contains(&l["top_lp"]), "aresta call → landing pad");
+    assert_eq!(ct.eh_calls[&call_top].action, 1);
+    let ftop = &fns[3].code;
+    assert!(ftop.contains("static const ScEhFilter sc_eh_100001"), "{ftop}");
+    assert!(ftop.contains(&format!("{{1, 0u, 0x{:x}ull, nullptr}}, {{2, 0u, 0x{:x}ull, nullptr}}", T_CERROR - 0x1_0000_0000, T_EXC - 0x1_0000_0000)), "{ftop}");
+    assert!(ftop.contains("sc_eh_rsp = ctx->rsp; sc_eh_rbp = ctx->rbp; sc_eh_rbx = ctx->rbx; sc_eh_r12 = ctx->r12;"), "{ftop}");
+    assert!(ftop.contains("} catch (const ScGuestExceptionHandle &sc_ex) {"), "{ftop}");
+    assert!(ftop.contains(&format!("goto L_{:x};", l["top_lp"])), "{ftop}");
+    // o snapshot vem antes do push do endereço de retorno
+    let snap = ftop.find("sc_eh_rsp = ctx->rsp;").unwrap();
+    let push = ftop[snap..].find("sc_push64").unwrap();
+    assert!(ftop[snap..snap + push].contains("try {"), "{ftop}");
+    assert!(fns[2].code.contains("ctx->rdx = 0;"), "cleanup puro: {}", fns[2].code);
+    assert!(fns[4].code.contains("sc_dispatch(ctx, target);\n        } catch"), "call indireto em try: {}", fns[4].code);
+    assert!(!fns[0].code.contains("try {"), "sem LSDA, sem try:\n{}", fns[0].code);
+    if !have_clang() || !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("teste nativo arm64: pulando a execução neste host");
+        return;
+    }
+    let off = |x: u64| x - 0x1_0000_0000;
+    let harness = format!(
+        r#"{HARNESS_PRELUDE}{EH_HARNESS_PRELUDE}
+extern "C" void sc_fn_{top:x}(CpuCtx *ctx);
+extern "C" void sc_fn_{outer:x}(CpuCtx *ctx);
+extern "C" void sc_fn_{rethrower:x}(CpuCtx *ctx);
+extern "C" void sc_fn_{dtor:x}(CpuCtx *ctx);
+static uint64_t g_log[32];
+static uint64_t L(int off) {{ return g_log[off / 8]; }}
+// Chama `fn` como o runtime chamaria código guest: callee-saved do chamador preservados, rsp volta.
+static uint64_t run(void (*fn)(CpuCtx *), uint64_t payload, uint64_t ti, uint64_t rcx, uint64_t *entry_rsp) {{
+    CpuCtx c; init_ctx(c);
+    c.rbx = 0xC0FFEE03; c.rbp = 0xC0FFEE05; c.r12 = 0xC0FFEE0C; c.r13 = 0xC0FFEE0D; c.r14 = 0xC0FFEE0E; c.r15 = 0xC0FFEE0F;
+    std::memset(g_log, 0, sizeof g_log);
+    c.rdi = payload; c.rsi = ti; c.rdx = (uint64_t)(uintptr_t)g_log; c.rcx = rcx;
+    const uint64_t rsp0 = c.rsp;
+    sc_push64(&c, kScGuestReturnSentinel);
+    *entry_rsp = c.rsp;
+    fn(&c);
+    CHECK_EQ(c.rsp, rsp0);
+    CHECK_EQ(c.rbx, 0xC0FFEE03); CHECK_EQ(c.rbp, 0xC0FFEE05); CHECK_EQ(c.r12, 0xC0FFEE0C);
+    CHECK_EQ(c.r13, 0xC0FFEE0D); CHECK_EQ(c.r14, 0xC0FFEE0E); CHECK_EQ(c.r15, 0xC0FFEE0F);
+    CHECK_EQ(sc_eh_caught_depth(), 0);
+    return c.rax;
+}}
+int main() {{
+    map_imports();
+    map_fn(0x{dtor_off:x}, sc_fn_{dtor:x});
+    map_fn(0x{top_off:x}, sc_fn_{top:x});
+    map_fn(0x{re_off:x}, sc_fn_{rethrower:x});
+    uint64_t e = 0;
+    // 1. cError: catch exato em top (seletor 1) depois do cleanup de mid
+    CHECK_EQ(run(sc_fn_{top:x}, 0x77, img(0x{tc:x}), 0, &e), 1);
+    CHECK_EQ(L(0x00), 1); CHECK_EQ(L(0x50), 0x77);
+    CHECK_EQ(L(0x08), 0x1111); CHECK_EQ(L(0x28), 0x1212); CHECK_EQ(L(0x30), 0x1313); CHECK_EQ(L(0x38), 0x1414);
+    CHECK_EQ(L(0x40), e - 8); CHECK_EQ(L(0x48), e - 56);       // rbp do frame e rsp no call coberto
+    CHECK_EQ(L(0x20), 0x4444);                                  // rbx de mid restaurado no cleanup
+    CHECK_EQ(L(0x18), 1); CHECK_EQ(L(0x10), 2); CHECK_EQ(L(0x88), 3); // ordem cleanup → catch → dtor
+    CHECK_EQ(L(0x80), 0x77); CHECK_EQ(L(0x98), 1);
+    // 2. std::exception → seletor 2
+    CHECK_EQ(run(sc_fn_{top:x}, 0x78, img(0x{te:x}), 0, &e), 1);
+    CHECK_EQ(L(0x00), 2); CHECK_EQ(L(0x50), 0x78); CHECK_EQ(L(0x98), 1);
+    // 3. tipo desconhecido: top não casa e continua desenrolando até catch(...) em outer (call indireto)
+    CHECK_EQ(run(sc_fn_{outer:x}, 0x79, img(0x100), img(0x{top_off:x}), &e), 2);
+    CHECK_EQ(L(0x10), 0); CHECK_EQ(L(0x00), 0);                  // catch de top não rodou
+    CHECK_EQ(L(0x18), 1); CHECK_EQ(L(0x68), 2); CHECK_EQ(L(0x88), 3);
+    CHECK_EQ(L(0x58), 1); CHECK_EQ(L(0x60), 0x5151); CHECK_EQ(L(0x70), 0x79); CHECK_EQ(L(0x98), 1);
+    // 4. ___cxa_rethrow: rethrower captura, relança; o end_catch dele não destrói; outer destrói
+    CHECK_EQ(run(sc_fn_{outer:x}, 0x7a, img(0x{tc:x}), img(0x{re_off:x}), &e), 2);
+    CHECK_EQ(L(0x78), 1); CHECK_EQ(L(0x68), 2); CHECK_EQ(L(0x88), 3);
+    CHECK_EQ(L(0xA0), 0);                                        // dtor ainda não rodou após o end_catch do rethrow
+    CHECK_EQ(L(0x70), 0x7a); CHECK_EQ(L(0x80), 0x7a); CHECK_EQ(L(0x98), 1);
+    std::printf("%d verificações, %s\n", g_checks, g_fail ? "FALHOU" : "OK");
+    return g_fail;
+}}
+"#,
+        dtor_off = off(dtor),
+        top_off = off(top),
+        re_off = off(rethrower),
+        tc = off(T_CERROR),
+        te = off(T_EXC),
+    );
+    let out = build_run(&tmp("eh_e2e"), &tu, &harness, &eh_runtime_srcs(), &["-arch", "arm64"]);
+    assert!(out.contains("verificações, OK"), "{out}");
+    eprintln!("{}", out.trim());
+    // UBSan: mesmo programa
+    let out = build_run(&tmp("eh_e2e_ubsan"), &tu, &harness, &eh_runtime_srcs(), &["-arch", "arm64", "-fsanitize=undefined", "-fno-sanitize-recover=all"]);
+    assert!(out.contains("verificações, OK"), "{out}");
+}
+
+#[test]
+fn setjmp_longjmp_multiframe_ponta_a_ponta() {
+    // sj_top(rdi=jmp_buf, rsi=log, rdx=val, rcx=modo): setjmp; 1º retorno → sj_deep(…, 3);
+    // 2º retorno → grava rax/rsp/rbx/r12/rbp no log.
+    let mut a = asm_with_stubs();
+    let top = a.label("sj_top");
+    a.push(RBP);
+    a.mov(RBP, RSP);
+    for r in [RBX, R12, R13, R14, R15, RAX] {
+        a.push(r);
+    }
+    a.mov(R12, RDI);
+    a.mov(R13, RSI);
+    a.mov(R14, RDX);
+    a.mov(R15, RCX);
+    a.movi(RBX, 0x7777);
+    a.mov(RDI, R12);
+    a.call(&stub_label("_setjmp"));
+    a.b(&[0x85, 0xC0]); // test eax, eax
+    a.jne("second");
+    a.store(R13, 0x00, RSP);
+    a.mov(RDI, R12);
+    a.mov(RSI, R14);
+    a.mov(RDX, R15);
+    a.movi(RCX, 3);
+    a.call("sj_deep");
+    a.int3();
+    a.label("second");
+    a.store(R13, 0x08, RAX);
+    a.store(R13, 0x10, RSP);
+    a.store(R13, 0x18, RBX);
+    a.store(R13, 0x20, R12);
+    a.store(R13, 0x28, RBP);
+    a.b(&[0xB8, 1, 0, 0, 0]);
+    a.add_rsp(8);
+    for r in [R15, R14, R13, R12, RBX, RBP] {
+        a.pop(r);
+    }
+    a.ret();
+    // sj_deep(rdi=buf, rsi=val, rdx=modo, rcx=profundidade): suja callee-saved e recursa;
+    // no fundo: modo 0 = call _longjmp, 1 = ponteiro lido do __got + call rax, 2 = jmp _longjmp
+    a.align16();
+    let deep = a.label("sj_deep");
+    a.push(RBX);
+    a.push(RBP);
+    a.push(R12);
+    for (r, v) in [(RBX, 0xBAD1), (RBP, 0xBAD2), (R12, 0xBAD3), (R13, 0xBAD4), (R14, 0xBAD5), (R15, 0xBAD6)] {
+        a.movi(r, v);
+    }
+    a.dec(RCX);
+    a.jne("recurse");
+    a.test(RDX, RDX);
+    a.jne("not_direct");
+    a.call(&stub_label("_longjmp"));
+    a.int3();
+    a.label("not_direct");
+    a.dec(RDX);
+    a.jne("tail");
+    a.load_rip(RAX, "got_longjmp");
+    a.call_r(RAX);
+    a.int3();
+    a.label("tail");
+    a.jmp(&stub_label("_longjmp"));
+    a.label("recurse");
+    a.call("sj_deep");
+    a.int3();
+    let (code, _l) = a.finish();
+    let p = eh_program(code, &[(top, "sj_top"), (deep, "sj_deep")]);
+    let fns: Vec<_> = [top, deep].iter().map(|&f| lift::lift_function(&p, f, &LiftOptions::default()).unwrap()).collect();
+    let tu = lift::render_unit(&fns, "teste: setjmp/longjmp D6");
+    let ft = &fns[0].code;
+    assert!(ft.contains("ScJmpEntry *const sc_je = sc_setjmp_prepare(ctx, ctx->rdi); // _setjmp"), "{ft}");
+    assert!(ft.contains("if (setjmp(sc_je->host_buf) == 0) {"), "{ft}");
+    assert!(ft.contains("// D6: 1 setjmp"), "{ft}");
+    // o intrínseco não empurra endereço de retorno
+    let sj = ft.find("sc_setjmp_prepare").unwrap();
+    let block = &ft[ft[..sj].rfind("{ //").unwrap()..sj];
+    assert!(!block.contains("sc_push64"), "{block}");
+    let fd = &fns[1].code;
+    assert_eq!(fd.matches("sc_longjmp_exec(ctx, ctx->rdi, static_cast<int32_t>(static_cast<uint32_t>(ctx->rsi)));").count(), 2, "{fd}");
+    assert!(fd.contains("sc_img(ctx, 0x9000ull)") && fd.contains("sc_dispatch(ctx, target);"), "ponteiro de _longjmp: {fd}");
+    if !have_clang() || !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("teste nativo arm64: pulando a execução neste host");
+        return;
+    }
+    let harness = format!(
+        r#"{HARNESS_PRELUDE}{EH_HARNESS_PRELUDE}
+extern "C" void sc_fn_{top:x}(CpuCtx *ctx);
+static uint64_t g_log[8];
+alignas(16) static uint8_t g_jb[2][148];
+static void one(int buf, int32_t val, int mode, uint64_t want) {{
+    CpuCtx c; init_ctx(c);
+    c.rbx = 0xC0FFEE03; c.rbp = 0xC0FFEE05; c.r12 = 0xC0FFEE0C; c.r13 = 0xC0FFEE0D; c.r14 = 0xC0FFEE0E; c.r15 = 0xC0FFEE0F;
+    std::memset(g_log, 0, sizeof g_log);
+    c.rdi = (uint64_t)(uintptr_t)g_jb[buf]; c.rsi = (uint64_t)(uintptr_t)g_log; c.rdx = (uint32_t)val; c.rcx = (uint64_t)mode;
+    const uint64_t rsp0 = c.rsp;
+    sc_push64(&c, kScGuestReturnSentinel);
+    const uint64_t e = c.rsp;
+    sc_fn_{top:x}(&c);
+    CHECK_EQ(c.rax, 1);
+    CHECK_EQ(c.rsp, rsp0);
+    CHECK_EQ(c.rbx, 0xC0FFEE03); CHECK_EQ(c.rbp, 0xC0FFEE05); CHECK_EQ(c.r12, 0xC0FFEE0C);
+    CHECK_EQ(c.r13, 0xC0FFEE0D); CHECK_EQ(c.r14, 0xC0FFEE0E); CHECK_EQ(c.r15, 0xC0FFEE0F);
+    CHECK_EQ(g_log[1], want);              // valor do setjmp no 2º retorno (eax, 32 bits altos zerados)
+    CHECK_EQ(g_log[0], e - 56);            // rsp no 1º retorno
+    CHECK_EQ(g_log[2], e - 56);            // rsp no 2º retorno (restaurado)
+    CHECK_EQ(g_log[3], 0x7777); CHECK_EQ(g_log[4], (uint64_t)(uintptr_t)g_jb[buf]); CHECK_EQ(g_log[5], e - 8);
+}}
+int main() {{
+    map_imports();
+    // __got de _longjmp (uso como valor): o carregador grava o slot sintético do import
+    const uint64_t lj = img(0x8070);
+    std::memcpy(g_image + 0x9000, &lj, 8);
+    std::memset(g_jb, 0x3C, sizeof g_jb);
+    one(0, 42, 0, 42);
+    one(0, 0, 0, 1);                       // longjmp(buf, 0) → 1
+    one(1, -5, 0, 0xFFFFFFFBull);
+    one(1, 7, 1, 7);                       // _longjmp por ponteiro (faixa de imports → sc_shim_longjmp)
+    one(0, 9, 2, 9);                       // jmp _longjmp (tail call)
+    bool untouched = true;
+    for (auto &b : g_jb) for (uint8_t x : b) untouched = untouched && x == 0x3C;
+    CHECK(untouched);
+    CHECK_EQ(sc_jmpbuf_table_size(), 2);
+    std::printf("%d verificações, %s\n", g_checks, g_fail ? "FALHOU" : "OK");
+    return g_fail;
+}}
+"#
+    );
+    let out = build_run(&tmp("sj_e2e"), &tu, &harness, &eh_runtime_srcs(), &["-arch", "arm64"]);
+    assert!(out.contains("verificações, OK"), "{out}");
+    eprintln!("{}", out.trim());
+    let out = build_run(&tmp("sj_e2e_ubsan"), &tu, &harness, &eh_runtime_srcs(), &["-arch", "arm64", "-fsanitize=undefined", "-fno-sanitize-recover=all"]);
+    assert!(out.contains("verificações, OK"), "{out}");
+}
+
+#[test]
+fn eh_setjmp_auditoria_simcitysub() {
+    let Some((bin, db, fx)) = real_inputs() else { return };
+    let p = Program::load(&bin, &db, &fx).unwrap();
+    let a = lift::eh_audit(&p);
+    let s = &a.stats;
+    assert_eq!((s.functions, s.call_sites, s.landing_pads), (7_958, 40_218, 24_755));
+    assert_eq!(s.encodings, BTreeMap::from([((0xff, 0x9b, 0x01), 1_874), ((0xff, 0xff, 0x01), 6_084)]));
+    assert_eq!((s.filters_pos, s.filters_zero, s.filters_neg), (2_311, 25, 12));
+    // só 2 type_info (cError e std::exception, lidos pelos slots do __got) + catch(...)
+    assert_eq!(s.type_infos, BTreeMap::from([(0, 2_280), (0x1_00f3_d508, 1), (0x1_00f7_40f0, 30)]));
+    assert_eq!(s.specs, BTreeMap::from([(vec![], 12)]));
+    assert_eq!(p.func_name(0x1_00f7_40f0), "");
+    assert!(a.errors.is_empty(), "{:#?}", &a.errors[..a.errors.len().min(10)]);
+    assert_eq!(a.lsda_lifted, 7_958);
+    assert_eq!((a.landing_pads_in_cfg, a.landing_pads_missing), (24_755, 0));
+    assert!(a.tail_calls_in_lp_ranges.is_empty(), "{:x?}", a.tail_calls_in_lp_ranges);
+    let sj: usize = a.setjmp_funcs.iter().map(|x| x.2).sum();
+    let lj: usize = a.longjmp_funcs.iter().map(|x| x.2).sum();
+    assert_eq!((sj, a.setjmp_funcs.len(), lj, a.longjmp_funcs.len()), (12, 12, 4, 4));
+    assert_eq!(a.longjmp_value_uses.len(), 2, "png_create_*_struct_2 guardam &longjmp");
+    assert!(a.lsda_and_setjmp.is_empty());
+    let names: Vec<&str> = a.longjmp_funcs.iter().map(|x| x.1.as_str()).collect();
+    assert_eq!(names, ["_JPG_error_exit", "_my_error_exit", "_ft_validator_error", "_gray_find_cell"]);
+    // todo try emitido tem landing pad local e todo call coberto foi envolvido
+    let wrapped: usize = a.lifted.iter().map(|f| f.code.matches("} catch (const ScGuestExceptionHandle &sc_ex) {").count()).sum();
+    assert_eq!(wrapped, a.calls_in_try);
+    assert!(!a.lifted.iter().any(|f| f.code.contains("[[clang::musttail]]") && f.code.contains("volatile uint64_t sc_eh_")));
+    eprintln!(
+        "D7: {} LSDAs, {} call sites, {} landing pads, {} calls em try; D6: {sj} setjmp, {lj} longjmp",
+        s.functions, s.call_sites, s.landing_pads, a.calls_in_try
+    );
+}
+
+/// Funções reais com catch tipado, `throw()`, `___cxa_throw`/`___cxa_call_unexpected`, setjmp e
+/// longjmp: levantam e compilam limpas (-Wpedantic -Werror) com e sem UBSan.
+#[test]
+fn eh_setjmp_funcoes_reais_levantam_e_compilam() {
+    let Some((bin, db, fx)) = real_inputs() else { return };
+    let p = Program::load(&bin, &db, &fx).unwrap();
+    let mut want: BTreeSet<u64> = BTreeSet::new();
+    for (&f, fe) in &p.eh {
+        let typed = fe.chains.values().flatten().any(|x| matches!(x, EhFilter::Catch { type_info, .. } if *type_info != 0) || matches!(x, EhFilter::Spec { .. }));
+        if typed {
+            want.insert(f);
+        }
+    }
+    let n_typed = want.len();
+    for n in ["__ZN2EA9ArgScript7cParser9ParseFileEPKc", "__ZN2EA9ArgScript7cParser11ParseStreamEPNS_2IO7IStreamEPKc"] {
+        want.insert(*p.funcs.iter().find(|(_, f)| f.name == n).unwrap().0);
+    }
+    for a in [0x10011b1f0u64, 0x10011e030, 0x10011e350, 0x1001f75e0, 0x1001f7a90, 0x1001f7f80, 0x1001f8410, 0x1001f85a0, 0x1002132d0, 0x100215430, 0x100253bf0, 0x10026a030, 0x10011b530, 0x10011e330, 0x10024c120, 0x100254af0] {
+        want.insert(a);
+    }
+    let addrs: Vec<u64> = want.into_iter().collect();
+    let fns = lift::lift_many(&p, &addrs, false, &BTreeSet::new(), &LiftOptions::default()).unwrap();
+    let tu = lift::render_unit(&fns, "teste: funções reais com LSDA tipada / setjmp / longjmp");
+    assert!(tu.contains("0xf740f0ull") && tu.contains("0xf3d508ull"), "as 2 type_info nas tabelas");
+    assert_eq!(tu.matches("if (setjmp(sc_je->host_buf) == 0) {").count(), 12);
+    assert_eq!(tu.matches("sc_longjmp_exec(ctx").count(), 4);
+    eprintln!("{} funções ({} com catch tipado/especificação)", fns.len(), n_typed);
+    if have_clang() {
+        let d = tmp("eh_reais");
+        let src = d.join("eh_reais.cpp");
+        std::fs::write(&src, &tu).unwrap();
+        lift::compile::compile_object("clang++", &include_dir(), &src, &d.join("o2.o"), &["-O2"]).unwrap_or_else(|e| panic!("{e}"));
+        lift::compile::compile_object("clang++", &include_dir(), &src, &d.join("ubsan.o"), &["-O1", "-fsanitize=undefined", "-fno-sanitize-recover=all"])
+            .unwrap_or_else(|e| panic!("{e}"));
+        lift::compile::compile_object("clang++", &include_dir(), &src, &d.join("x86_64.o"), &["-arch", "x86_64"]).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// Execução real em arm64: `EA::ArgScript::cParser::ParseFileWithResult` (try { ParseFile() }
+/// catch (cError&) { return false; }) com a LSDA real, e `_my_error_exit` /
+/// `_ft_validator_error` (longjmp real) voltando para um setjmp intrínseco.
+#[test]
+fn eh_setjmp_funcoes_reais_ponta_a_ponta_arm64() {
+    let Some((bin, db, fx)) = real_inputs() else { return };
+    const PFWR: u64 = 0x100133000;
+    const MY_ERROR_EXIT: u64 = 0x10011e330;
+    const FT_VALIDATOR_ERROR: u64 = 0x10024c120;
+    let p = Program::load(&bin, &db, &fx).unwrap();
+    assert_eq!(p.func_name(PFWR), "__ZN2EA9ArgScript7cParser19ParseFileWithResultEPKc");
+    assert_eq!(p.func_name(MY_ERROR_EXIT), "_my_error_exit");
+    assert_eq!(p.func_name(FT_VALIDATOR_ERROR), "_ft_validator_error");
+    let fns = lift::lift_many(&p, &[PFWR, MY_ERROR_EXIT, FT_VALIDATOR_ERROR], false, &BTreeSet::new(), &LiftOptions::default()).unwrap();
+    let tu = lift::render_unit(&fns, "teste: ParseFileWithResult + longjmp reais");
+    assert!(tu.contains("static const ScEhFilter sc_eh_100133000_a1[] = {{1, 0u, 0xf740f0ull, nullptr}};"), "{tu}");
+    if !have_clang() || !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("teste nativo arm64: pulando neste host");
+        return;
+    }
+    let rt = root().join("runtime/src");
+    let srcs = [rt.join("sc_runtime.cpp"), rt.join("sc_loader.cpp"), rt.join("sc_recomp_support.cpp"), rt.join("sc_eh.cpp"), rt.join("sc_setjmp.cpp"), rt.join("sc_eh_register.cpp")];
+    let harness = format!(
+        r#"
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "sc_lift_rt.h"
+#include "sc_loader.h"
+extern "C" void sc_fn_100133000(CpuCtx *ctx);
+extern "C" void sc_fn_10011e330(CpuCtx *ctx);
+extern "C" void sc_fn_10024c120(CpuCtx *ctx);
+static int g_fail = 0, g_checks = 0;
+#define CHECK_EQ(a, b) do {{ const unsigned long long x_ = (unsigned long long)(a), y_ = (unsigned long long)(b); ++g_checks; \
+    if (x_ != y_) {{ std::printf("FALHOU linha %d: %s = 0x%llx, esperado 0x%llx\n", __LINE__, #a, x_, y_); g_fail = 1; }} }} while (0)
+static void unaligned_dummy(CpuCtx *) {{ std::abort(); }}
+static uint64_t g_base = 0;
+static int g_mode = 0; // 0: ParseFile volta true; 1: lança cError; 2: lança std::exception
+static int g_virt_calls = 0;
+// cParser::ParseFile (virtual, slot 0xa8): "função guest" num slot de dlsym.
+static void virt_parse_file(CpuCtx *c) {{
+    ++g_virt_calls;
+    if (g_mode == 0) {{ c->rax = 1; c->rsp += 8; return; }} // retorno normal (callee-saved intactos)
+    c->rbx = 0xBAD3; c->rbp = 0xBAD5; c->r12 = 0xBADC; // suja callee-saved: o catch tem de restaurar
+    for (int i = 0; i < 3; ++i) sc_push64(c, 0xF00D);
+    const uint64_t obj = sc_cxa_allocate_exception(c, 32);
+    sc_store32(obj, 0xE0 + g_mode);
+    sc_cxa_throw(c, obj, g_base + (g_mode == 1 ? 0xf740f0 : 0xf3d508), 0);
+}}
+int main() {{
+    ScLoadOptions o; o.binary_path = "{bin}"; o.fixups_path = "{fx}";
+    std::string err;
+    auto l = ScLoader::load(o, &err);
+    if (!l) {{ std::printf("load: %s\n", err.c_str()); return 1; }}
+    g_base = l->base_host();
+    std::vector<ScFn> text((l->header().text_size + 15) / 16, nullptr);
+    std::vector<ScUnalignedEntry> un;
+    for (uint32_t i = 0; i < l->stats().unaligned_funcs; ++i) un.push_back({{l->unaligned_offsets()[i], &unaligned_dummy}});
+    ScDispatchTables dt; dt.text_table = text.data(); dt.text_table_len = text.size(); dt.unaligned = un.data(); dt.unaligned_count = (uint32_t)un.size();
+    auto rt = ScRuntime::create(l.get(), dt, &err);
+    if (!rt || !sc_register_eh_setjmp_shims(*rt, &err)) {{ std::printf("runtime: %s\n", err.c_str()); return 1; }}
+    rt->install();
+    const uint64_t vslot = l->alloc_dlsym_slot("test_ParseFile");
+    rt->register_dlsym_slot((uint32_t)l->resolve_dlsym_slot(vslot), &virt_parse_file, &err);
+    auto st = ScVirtualStack::create(ScVirtualStack::kDefaultSize, 0, &err);
+    // objeto cParser fictício: vtable com ParseFile no slot 0xa8
+    static uint64_t vtable[64];
+    vtable[0xa8 / 8] = vslot;
+    static uint64_t parser[4] = {{(uint64_t)(uintptr_t)vtable, 0, 0, 0}};
+    for (int mode = 0; mode < 3; ++mode) {{
+        g_mode = mode;
+        CpuCtx c; c.image_base_host = reinterpret_cast<uint8_t *>(g_base); c.rsp = st->top() - 64;
+        c.rbx = 0xC0FFEE03; c.rbp = 0xC0FFEE05; c.r12 = 0xC0FFEE0C; c.r13 = 0xC0FFEE0D;
+        c.rdi = (uint64_t)(uintptr_t)parser; c.rsi = 0x1234;
+        const uint64_t rsp0 = c.rsp;
+        sc_push64(&c, kScGuestReturnSentinel);
+        bool escaped = false;
+        try {{
+            sc_fn_100133000(&c);
+        }} catch (const ScGuestExceptionHandle &h) {{
+            escaped = true;
+            CHECK_EQ(h.ex->type_info, g_base + 0xf3d508); // std::exception não casa com catch(cError)
+            CHECK_EQ(sc_load32(sc_cxa_begin_catch(&c, h.control_ptr())), 0xE2);
+            sc_cxa_end_catch(&c);
+        }}
+        CHECK_EQ(escaped, mode == 2);
+        if (!escaped) {{
+            CHECK_EQ(c.rax & 0xFF, mode == 0 ? 1 : 0); // bool: true sem exceção, false com cError capturado
+            CHECK_EQ(c.rsp, rsp0);
+            CHECK_EQ(c.rbx, 0xC0FFEE03); CHECK_EQ(c.rbp, 0xC0FFEE05); CHECK_EQ(c.r12, 0xC0FFEE0C); CHECK_EQ(c.r13, 0xC0FFEE0D);
+        }}
+        CHECK_EQ(sc_eh_caught_depth(), 0);
+    }}
+    CHECK_EQ(g_virt_calls, 3);
+    // longjmp reais: _my_error_exit(cinfo) → longjmp(cinfo->err + 0xa8, 1);
+    //                _ft_validator_error(valid, err) → valid->error = err; longjmp(valid + 0x18, 1)
+    alignas(16) static uint8_t err_mgr[0xa8 + 148];
+    alignas(16) static uint8_t valid[0x18 + 148];
+    static uint64_t cinfo[2] = {{(uint64_t)(uintptr_t)err_mgr, 0}};
+    for (int which = 0; which < 2; ++which) {{
+        CpuCtx c; c.image_base_host = reinterpret_cast<uint8_t *>(g_base); c.rsp = st->top() - 64;
+        c.rbx = 0x1103; c.rbp = 0x1105; c.r12 = 0x110C; c.r13 = 0x110D; c.r14 = 0x110E; c.r15 = 0x110F;
+        const uint64_t buf = which == 0 ? (uint64_t)(uintptr_t)(err_mgr + 0xa8) : (uint64_t)(uintptr_t)(valid + 0x18);
+        const uint64_t rsp_sj = c.rsp;
+        static volatile int returns;
+        returns = 0;
+        // intrínseco de setjmp exatamente como o lifter emite (o chamador real: JPG_read / FreeType)
+        c.rdi = buf;
+        {{
+            ScJmpEntry *const sc_je = sc_setjmp_prepare(&c, c.rdi);
+            if (setjmp(sc_je->host_buf) == 0) {{
+                c.rax = 0;
+            }} else {{
+                sc_setjmp_landed(&c, sc_je);
+            }}
+        }}
+        returns = returns + 1;
+        if (c.rax == 0) {{
+            c.rbx = 0xBAD; c.r12 = 0xBAD; c.r15 = 0xBAD;
+            sc_push64(&c, 0x1111); // frame intermediário
+            sc_push64(&c, kScGuestReturnSentinel);
+            if (which == 0) {{ c.rdi = (uint64_t)(uintptr_t)cinfo; sc_fn_10011e330(&c); }}
+            else {{ c.rdi = (uint64_t)(uintptr_t)valid; c.rsi = 0x2A; sc_fn_10024c120(&c); }}
+            std::printf("longjmp voltou\n"); return 1;
+        }}
+        CHECK_EQ(returns, 2);
+        CHECK_EQ(c.rax, 1);
+        CHECK_EQ(c.rsp, rsp_sj);
+        CHECK_EQ(c.rbx, 0x1103); CHECK_EQ(c.rbp, 0x1105); CHECK_EQ(c.r12, 0x110C); CHECK_EQ(c.r15, 0x110F);
+    }}
+    uint32_t verr; std::memcpy(&verr, valid + 0x14, 4);
+    CHECK_EQ(verr, 0x2A);
+    std::printf("%d verificações, %s\n", g_checks, g_fail ? "FALHOU" : "OK");
+    return g_fail;
+}}
+"#,
+        bin = bin.display(),
+        fx = fx.display()
+    );
+    let out = build_run(&tmp("eh_reais_e2e"), &tu, &harness, &srcs, &["-arch", "arm64"]);
+    assert!(out.contains("verificações, OK"), "{out}");
+    eprintln!("{}", out.trim());
+    let out = build_run(&tmp("eh_reais_e2e_ubsan"), &tu, &harness, &srcs, &["-arch", "arm64", "-fsanitize=undefined", "-fno-sanitize-recover=all"]);
+    assert!(out.contains("verificações, OK"), "{out}");
 }

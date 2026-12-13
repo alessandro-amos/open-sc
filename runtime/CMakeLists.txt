@@ -36,7 +36,7 @@ target_include_directories(sc_loader PUBLIC include PRIVATE src)
 target_compile_options(sc_loader PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS}>)
 
 # libsc_runtime.a — pilha virtual, tabela de shims e dispatch (D4/D6).
-add_library(sc_runtime STATIC src/sc_runtime.cpp)
+add_library(sc_runtime STATIC src/sc_runtime.cpp src/sc_eh.cpp src/sc_setjmp.cpp src/sc_eh_register.cpp)
 target_link_libraries(sc_runtime PUBLIC sc_loader)
 target_compile_options(sc_runtime PRIVATE ${SC_CXX_FLAGS})
 
@@ -53,7 +53,7 @@ add_test(NAME test_loader COMMAND test_loader)
 # test_runtime_primitives em variantes. Cada variante recompila o runtime inteiro com as próprias
 # flags (assim o UBSan cobre também sc_runtime.cpp e o loader). test_lift_rt_pedantic.cpp confere
 # que sc_lift_rt.h compila com -Wpedantic, como o código gerado.
-set(SC_RT_ALL_SOURCES src/sc_runtime.cpp src/sc_loader.cpp src/sc_recomp_support.cpp src/sc_oracle_bridge.S)
+set(SC_RT_ALL_SOURCES src/sc_runtime.cpp src/sc_eh.cpp src/sc_setjmp.cpp src/sc_eh_register.cpp src/sc_loader.cpp src/sc_recomp_support.cpp src/sc_oracle_bridge.S)
 set_source_files_properties(tests/test_lift_rt_pedantic.cpp PROPERTIES COMPILE_OPTIONS -Wpedantic)
 function(sc_add_primitives_variant name)
   cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
@@ -79,6 +79,26 @@ add_custom_target(check_runtime_primitives
   DEPENDS test_runtime_primitives_tso1 test_runtime_primitives_tso0 test_runtime_primitives_plain
           test_runtime_primitives_ubsan
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
+# ---- Fase 3, Etapa 2: exceções C++ guest (D7) e setjmp/longjmp intrínsecos (D6) -------------------
+# Mesmo fonte em duas variantes (normal e UBSan), recompilando o runtime inteiro com as flags.
+function(sc_add_eh_setjmp_variant name)
+  cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
+  add_executable(${name} tests/test_eh_setjmp.cpp ${SC_RT_ALL_SOURCES})
+  target_include_directories(${name} PRIVATE include src)
+  target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS};${V_COPTS}>")
+  set_source_files_properties(tests/test_eh_setjmp.cpp TARGET_DIRECTORY ${name} PROPERTIES COMPILE_OPTIONS -Wpedantic)
+  target_link_options(${name} PRIVATE ${V_LOPTS})
+  target_compile_definitions(${name} PRIVATE
+    SC_TEST_BINARY_PATH="${SC_BINARY_PATH}"
+    SC_TEST_FIXUPS_PATH="${SC_FIXUPS_PATH}")
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES LABELS eh_setjmp TIMEOUT 300)
+endfunction()
+sc_add_eh_setjmp_variant(test_eh_setjmp COPTS -O2 -DSC_TSO=1)
+sc_add_eh_setjmp_variant(test_eh_setjmp_ubsan
+  COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
+  LOPTS -fsanitize=undefined)
 
 # ---- Fase 2, Etapa 3/4: teste diferencial por instrução (D2) --------------------------------------
 #   cargo run -p sc-recomp --release -- emit-insn-tests --out out/phase2   → insn_cases.bin + lifted_insns.cpp

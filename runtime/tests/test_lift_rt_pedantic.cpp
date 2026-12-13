@@ -27,3 +27,36 @@ extern "C" void sc_lift_rt_pedantic_probe(CpuCtx *ctx) {
     ctx->xmm[4] = sc_rcpps(sc_rsqrtps(ctx->xmm[5], ctx->mxcsr), ctx->mxcsr);
     ctx->xmm[6] = sc_xset_f32(ctx->xmm[6], 0, sc_rcpss_f32(sc_rsqrtss_f32(sc_xf32(ctx->xmm[7], 0), ctx->mxcsr), ctx->mxcsr));
 }
+
+/* Fase 3, Etapa 2: os padrões emitidos para call site com landing pad (D7) e para `call _setjmp`
+ * (D6) compilam com -Wpedantic. Só compilado e linkado; não é chamado. */
+static const ScEhFilter sc_eh_probe_chain[] = {{1, 0u, 0xf740f0ull, nullptr}, {0, 0u, 0x0ull, nullptr}};
+extern "C" void sc_lift_rt_pedantic_probe_eh(CpuCtx *ctx) {
+    volatile uint64_t sc_eh_rsp = 0, sc_eh_rbx = 0;
+    {
+        ScJmpEntry *const sc_je = sc_setjmp_prepare(ctx, ctx->rdi);
+        if (setjmp(sc_je->host_buf) == 0) {
+            ctx->rax = 0;
+        } else {
+            sc_setjmp_landed(ctx, sc_je);
+        }
+    }
+    {
+        sc_eh_rsp = ctx->rsp; sc_eh_rbx = ctx->rbx;
+        try {
+            sc_push64(ctx, 0);
+            sc_dispatch(ctx, ctx->rax);
+        } catch (const ScGuestExceptionHandle &sc_ex) {
+            int32_t sc_sel = 0;
+            if (!sc_eh_select(sc_ex, sc_eh_probe_chain, 2u, ctx->image_base_host, &sc_sel)) throw;
+            ctx->rsp = sc_eh_rsp; ctx->rbx = sc_eh_rbx;
+            ctx->rax = sc_ex.control_ptr();
+            ctx->rdx = static_cast<uint64_t>(static_cast<int64_t>(sc_sel));
+            goto L_lp;
+        }
+    }
+    ctx->rsp += 8;
+    return;
+L_lp:
+    sc_longjmp_exec(ctx, ctx->rdi, static_cast<int32_t>(static_cast<uint32_t>(ctx->rsi)));
+}

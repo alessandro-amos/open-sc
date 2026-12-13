@@ -19,8 +19,17 @@
 //!   `[[clang::musttail]] return sc_dispatch_resolve(ctx, alvo)(ctx);` (mesma assinatura
 //!   `void(CpuCtx*)` dos dois lados).
 //! - jump table: `switch (idx) { case 0: goto L_...; ... default: sc_trap_invalid_switch(...); }`.
+//! - exceções (D7): `call` coberto por call site com landing pad → snapshot de
+//!   `rsp`/`rbp`/`rbx`/`r12`–`r15` em locais `sc_eh_*` (antes do push do endereço de retorno) e
+//!   `try { push; call } catch (const ScGuestExceptionHandle &sc_ex) { seleção pela cadeia de
+//!   action (tabela `sc_eh_<fn>_<action>`); restaura; rax = &e; rdx = seletor; goto L_<lp>; }`.
+//!   Sem landing pad, a exceção C++ simplesmente atravessa o frame.
+//! - `setjmp`/`longjmp` (D6): `call _setjmp` → `setjmp` host inline no frame da função (tabela
+//!   lateral `sc_setjmp_prepare`); `call/jmp _longjmp` → `sc_longjmp_exec` (noreturn). Funções com
+//!   `setjmp` declaram `sc_eh_*` como `volatile` e não capturam índice de jump table em local.
 
 use super::cfg::{self, Dest, Flow, FuncCfg};
+use super::eh::{EhFilter, FuncEh};
 use super::liveness::{self, ALL, Flags};
 use super::operands::{InsnCx, UNSUPPORTED, format_insn};
 use super::program::{Program, SlotTarget};
@@ -69,6 +78,14 @@ pub struct LiftedFn {
 pub fn fn_symbol(addr: u64) -> String {
     crate::emit::fn_symbol(addr)
 }
+
+/// Imports `setjmp` (intrínseco inline, D6).
+pub const SETJMP_IMPORTS: &[&str] = &["_setjmp", "__setjmp", "_sigsetjmp"];
+/// Imports `longjmp` (intrínseco `sc_longjmp_exec`, D6).
+pub const LONGJMP_IMPORTS: &[&str] = &["_longjmp", "__longjmp", "_siglongjmp"];
+
+/// Registradores do snapshot de exceção (D7), na ordem de `sc_eh_*`.
+const EH_REGS: [&str; 7] = ["rsp", "rbp", "rbx", "r12", "r13", "r14", "r15"];
 
 fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
@@ -189,6 +206,41 @@ struct FnEmitter<'a> {
     /// site → seletor do switch; carga da tabela → (site, índice) para capturar o índice.
     jt_sel: BTreeMap<u64, Option<JtSelector>>,
     jt_capture: BTreeMap<u64, (u64, Register)>,
+    /// LSDA da função (D7) e cadeias de action efetivamente usadas por algum `call` em `try`.
+    eh: Option<&'a FuncEh>,
+    eh_actions: BTreeSet<u64>,
+    eh_wrapped: usize,
+    /// Sites de `call _setjmp` (D6) e de `longjmp` intrínseco.
+    setjmp_sites: usize,
+    longjmp_sites: usize,
+}
+
+/// Símbolo do import de um slot de `call/jmp [rip+slot]`.
+fn slot_import<'p>(prog: &'p Program, ins: &Instruction) -> Option<&'p str> {
+    if ins.op_kind(0) == OpKind::Memory
+        && ins.is_ip_rel_memory_operand()
+        && let Some(SlotTarget::Import(id)) = prog.slots.get(&ins.ip_rel_memory_address())
+    {
+        return prog.import(*id).map(|i| i.symbol.as_str());
+    }
+    None
+}
+
+/// A função chama `setjmp` (call direto via stub)?
+pub fn calls_setjmp(prog: &Program, cfg: &FuncCfg) -> bool {
+    cfg.flow.values().any(|f| match f {
+        Flow::Call { target: Dest::Stub(s), .. } => prog.stub_import_symbol(*s).is_some_and(|n| SETJMP_IMPORTS.contains(&n)),
+        _ => false,
+    })
+}
+
+fn longjmp_line() -> String {
+    "sc_longjmp_exec(ctx, ctx->rdi, static_cast<int32_t>(static_cast<uint32_t>(ctx->rsi)));".into()
+}
+
+/// Nome C++ da tabela da cadeia de action `action` da função `func`.
+fn eh_chain_name(func: u64, action: u64) -> String {
+    format!("sc_eh_{func:x}_a{action:x}")
 }
 
 impl<'a> FnEmitter<'a> {
@@ -197,6 +249,12 @@ impl<'a> FnEmitter<'a> {
             liveness::insn_flags(&self.cfg.insns[&a]).modified
         } else {
             self.live.emit(self.cfg, a)
+        }
+    }
+
+    fn sync_before_exit_call(&self, cx: &mut InsnCx) {
+        if self.opts.emit_all_defined_flags {
+            cx.line(flags_store());
         }
     }
 
@@ -233,6 +291,16 @@ impl<'a> FnEmitter<'a> {
             }
             Dest::Stub(s) => {
                 self.sync_before_exit(out);
+                if let Some(sym) = self.prog.stub_import_symbol(s) {
+                    if LONGJMP_IMPORTS.contains(&sym) {
+                        self.longjmp_sites += 1;
+                        out.push(longjmp_line());
+                        return Ok(());
+                    }
+                    if SETJMP_IMPORTS.contains(&sym) {
+                        bail!("tail call para {sym} (setjmp precisa do frame do chamador, D6)");
+                    }
+                }
                 match self.stub_target(s)? {
                     StubCall::Func(f) => {
                         self.callees.insert(f);
@@ -257,6 +325,42 @@ impl<'a> FnEmitter<'a> {
             return Ok(format!("sc_img(ctx, 0x{:x}ull) /* {} */", imp.synth_offset.unwrap(), sanitize(&imp.symbol)));
         }
         cx.rd(0, 8)
+    }
+
+    /// Envolve `body` (push do endereço de retorno + chamada) no `try`/`catch` do call site de
+    /// `a`, se houver landing pad (D7).
+    fn wrap_eh(&mut self, a: u64, body: Vec<String>) -> Vec<String> {
+        let Some(e) = self.cfg.eh_calls.get(&a).copied() else { return body };
+        self.eh_wrapped += 1;
+        self.labels.insert(e.landing_pad);
+        let mut v = Vec::new();
+        v.push(EH_REGS.iter().map(|r| format!("sc_eh_{r} = ctx->{r};")).collect::<Vec<_>>().join(" "));
+        v.push("try {".into());
+        v.extend(body.into_iter().map(|l| format!("    {l}")));
+        v.push("} catch (const ScGuestExceptionHandle &sc_ex) {".into());
+        let chain = if e.action == 0 { None } else { self.eh.and_then(|f| f.chains.get(&e.action)) };
+        match chain {
+            Some(c) => {
+                self.eh_actions.insert(e.action);
+                v.push("    int32_t sc_sel = 0;".into());
+                v.push(format!(
+                    "    if (!sc_eh_select(sc_ex, {}, {}u, ctx->image_base_host, &sc_sel)) throw;",
+                    eh_chain_name(self.cfg.entry, e.action),
+                    c.len()
+                ));
+            }
+            None => v.push("    // cleanup puro (action 0): sempre entra no landing pad com seletor 0".into()),
+        }
+        v.push(format!("    {}", EH_REGS.iter().map(|r| format!("ctx->{r} = sc_eh_{r};")).collect::<Vec<_>>().join(" ")));
+        v.push("    ctx->rax = sc_ex.control_ptr();".into());
+        if chain.is_some() {
+            v.push("    ctx->rdx = static_cast<uint64_t>(static_cast<int64_t>(sc_sel));".into());
+        } else {
+            v.push("    ctx->rdx = 0;".into());
+        }
+        v.push(format!("    goto L_{:x};", e.landing_pad));
+        v.push("}".into());
+        v
     }
 
     fn push_ret(&self, cx: &InsnCx, out: &mut Vec<String>) {
@@ -298,25 +402,56 @@ impl<'a> FnEmitter<'a> {
                     t.into_iter().for_each(|l| cx.line(l));
                 }
                 Flow::Call { target, returns } => {
+                    let sym = match target {
+                        Dest::Stub(s) => self.prog.stub_import_symbol(*s),
+                        _ => None,
+                    };
+                    if sym.is_some_and(|n| SETJMP_IMPORTS.contains(&n)) {
+                        // D6: setjmp host no próprio frame; ctx->rsp não muda (nada é empurrado).
+                        self.setjmp_sites += 1;
+                        let mut v = Vec::new();
+                        if self.opts.emit_all_defined_flags {
+                            v.push(flags_store().to_string());
+                        }
+                        v.push(format!("ScJmpEntry *const sc_je = sc_setjmp_prepare(ctx, ctx->rdi); // {}", sym.unwrap()));
+                        v.push("if (setjmp(sc_je->host_buf) == 0) {".into());
+                        v.push("    ctx->rax = 0;".into());
+                        v.push("} else {".into());
+                        v.push("    sc_setjmp_landed(ctx, sc_je);".into());
+                        v.push("}".into());
+                        if self.opts.emit_all_defined_flags {
+                            v.extend(flags_load_lines());
+                        }
+                        v.into_iter().for_each(|l| cx.line(l));
+                        return Ok(());
+                    }
+                    if sym.is_some_and(|n| LONGJMP_IMPORTS.contains(&n)) {
+                        self.longjmp_sites += 1;
+                        self.sync_before_exit_call(&mut cx);
+                        cx.line(longjmp_line());
+                        return Ok(());
+                    }
                     let mut v = Vec::new();
                     if self.opts.emit_all_defined_flags {
                         v.push(flags_store().to_string());
                     }
-                    self.push_ret(&cx, &mut v);
+                    let mut call = Vec::new();
+                    self.push_ret(&cx, &mut call);
                     match target {
                         Dest::Func(f) => {
                             self.callees.insert(*f);
-                            v.push(format!("{}(ctx);", fn_symbol(*f)));
+                            call.push(format!("{}(ctx);", fn_symbol(*f)));
                         }
                         Dest::Stub(s) => match self.stub_target(*s)? {
                             StubCall::Func(f) => {
                                 self.callees.insert(f);
-                                v.push(format!("{}(ctx);", fn_symbol(f)));
+                                call.push(format!("{}(ctx);", fn_symbol(f)));
                             }
-                            StubCall::Addr(e) => v.push(format!("sc_dispatch(ctx, {e});")),
+                            StubCall::Addr(e) => call.push(format!("sc_dispatch(ctx, {e});")),
                         },
                         Dest::Local(_) => bail!("call local"),
                     }
+                    v.extend(self.wrap_eh(a, call));
                     if self.opts.emit_all_defined_flags {
                         v.extend(flags_load_lines());
                     }
@@ -326,20 +461,37 @@ impl<'a> FnEmitter<'a> {
                     v.into_iter().for_each(|l| cx.line(l));
                 }
                 Flow::CallIndirect => {
+                    if slot_import(self.prog, &ins).is_some_and(|n| LONGJMP_IMPORTS.contains(&n)) {
+                        self.longjmp_sites += 1;
+                        self.sync_before_exit_call(&mut cx);
+                        cx.line(longjmp_line());
+                        return Ok(());
+                    }
+                    if slot_import(self.prog, &ins).is_some_and(|n| SETJMP_IMPORTS.contains(&n)) {
+                        bail!("call [slot de setjmp] em {a:#x}: só call direto via stub é intrínseco (D6)");
+                    }
                     let t = self.indirect_target(&mut cx)?;
                     cx.line(format!("const uint64_t target = {t};"));
                     let mut v = Vec::new();
                     if self.opts.emit_all_defined_flags {
                         v.push(flags_store().to_string());
                     }
-                    self.push_ret(&cx, &mut v);
-                    v.push("sc_dispatch(ctx, target);".into());
+                    let mut call = Vec::new();
+                    self.push_ret(&cx, &mut call);
+                    call.push("sc_dispatch(ctx, target);".into());
+                    v.extend(self.wrap_eh(a, call));
                     if self.opts.emit_all_defined_flags {
                         v.extend(flags_load_lines());
                     }
                     v.into_iter().for_each(|l| cx.line(l));
                 }
                 Flow::JmpIndirect => {
+                    if slot_import(self.prog, &ins).is_some_and(|n| LONGJMP_IMPORTS.contains(&n)) {
+                        self.longjmp_sites += 1;
+                        self.sync_before_exit_call(&mut cx);
+                        cx.line(longjmp_line());
+                        return Ok(());
+                    }
                     let t = self.indirect_target(&mut cx)?;
                     cx.line(format!("const uint64_t target = {t};"));
                     let mut v = Vec::new();
@@ -474,10 +626,31 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
         unsupported: Vec::new(),
         jt_sel: BTreeMap::new(),
         jt_capture: BTreeMap::new(),
+        eh: prog.eh.get(&addr),
+        eh_actions: BTreeSet::new(),
+        eh_wrapped: 0,
+        setjmp_sites: 0,
+        longjmp_sites: 0,
     };
+    // D6: em função com setjmp nenhum estado guest atravessa o setjmp em local C++ não-volatile.
+    // Flags: o `call` mata todas (liveness), então nenhuma está viva no setjmp; índice de jump
+    // table: não é capturado em local (switch pelo alvo calculado); `sc_eh_*`: volatile.
+    let has_setjmp = calls_setjmp(prog, cfg);
+    if has_setjmp {
+        for (&a, f) in &cfg.flow {
+            let is_setjmp = matches!(f, Flow::Call { target: Dest::Stub(s), .. }
+                if prog.stub_import_symbol(*s).is_some_and(|n| SETJMP_IMPORTS.contains(&n)));
+            if is_setjmp && !opts.emit_all_defined_flags && em.live.live_out.get(&a).copied().unwrap_or(0) != 0 {
+                bail!("função {addr:#x}: flag lida depois do setjmp em {a:#x} sem ser redefinida (D6)");
+            }
+        }
+    }
     for (&site, f) in &cfg.flow {
         if *f == Flow::Switch {
-            let sel = jump_table_selector(cfg, site, prog.jump_tables[&site].absolute);
+            let mut sel = jump_table_selector(cfg, site, prog.jump_tables[&site].absolute);
+            if has_setjmp && matches!(sel, Some(JtSelector::Captured { .. })) {
+                sel = None;
+            }
             if let Some(JtSelector::Captured { load, idx }) = sel {
                 em.jt_capture.insert(load, (site, idx));
             }
@@ -525,10 +698,54 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
         if opts.emit_all_defined_flags { "todas definidas → ctx->rflags" } else { "por liveness" },
         liveness::names(entry_live)
     );
-    if prog.funcs.get(&addr).is_some_and(|f| f.has_lsda) {
-        code.push_str("// D7: função com LSDA; landing pads ainda não levantados nesta etapa\n");
+    if let Some(fe) = em.eh {
+        let _ = writeln!(
+            code,
+            "// D7: LSDA em 0x{:x} | {} call sites, {} landing pads | {} calls em try",
+            fe.lsda,
+            fe.call_sites.len(),
+            cfg.landing_pads.len(),
+            em.eh_wrapped
+        );
+        for &act in &em.eh_actions {
+            let chain = &fe.chains[&act];
+            let mut items = Vec::new();
+            for (k, f) in chain.iter().enumerate() {
+                items.push(match f {
+                    EhFilter::Catch { filter, type_info } => {
+                        let off = if *type_info == 0 { 0 } else { type_info.wrapping_sub(prog.image_base) };
+                        format!("{{{filter}, 0u, 0x{off:x}ull, nullptr}}")
+                    }
+                    EhFilter::Cleanup => "{0, 0u, 0x0ull, nullptr}".into(),
+                    EhFilter::Spec { filter, types } => {
+                        if types.is_empty() {
+                            format!("{{{filter}, 0u, 0x0ull, nullptr}}")
+                        } else {
+                            let name = format!("{}_s{k}", eh_chain_name(addr, act));
+                            let list: Vec<String> = types
+                                .iter()
+                                .map(|t| format!("0x{:x}ull", if *t == 0 { 0 } else { t.wrapping_sub(prog.image_base) }))
+                                .collect();
+                            let _ = writeln!(code, "static const uint64_t {name}[] = {{{}}};", list.join(", "));
+                            format!("{{{filter}, {}u, 0x0ull, {name}}}", types.len())
+                        }
+                    }
+                });
+            }
+            let _ = writeln!(code, "static const ScEhFilter {}[] = {{{}}};", eh_chain_name(addr, act), items.join(", "));
+        }
+    } else if prog.funcs.get(&addr).is_some_and(|f| f.has_lsda) {
+        bail!("função {addr:#x}: has_lsda em symbols.sqlite, mas sem LSDA decodificada");
+    }
+    if has_setjmp || em.longjmp_sites > 0 {
+        let _ = writeln!(code, "// D6: {} setjmp intrínseco(s), {} longjmp intrínseco(s)", em.setjmp_sites, em.longjmp_sites);
     }
     let _ = writeln!(code, "extern \"C\" void {symbol}(CpuCtx *ctx) {{");
+    if em.eh_wrapped > 0 {
+        let vol = if has_setjmp { "volatile " } else { "" };
+        let decl: Vec<String> = EH_REGS.iter().map(|r| format!("sc_eh_{r} = 0")).collect();
+        let _ = writeln!(code, "    {vol}uint64_t {}; // D7: snapshot do call site", decl.join(", "));
+    }
     for &(site, _) in em.jt_capture.values() {
         let _ = writeln!(code, "    uint64_t jt_idx_{site:x} = 0; // índice da jump table em 0x{site:x}");
     }

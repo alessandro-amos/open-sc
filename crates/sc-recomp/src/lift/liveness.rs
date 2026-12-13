@@ -9,6 +9,11 @@
 //! - shift/rotate por `cl`: com contagem mascarada 0 as flags ficam como estavam, então a
 //!   instrução *lê* as flags que modifica e não mata nenhuma (o gerado calcula sob `if (c)`).
 //! - shift/rotate por imediato com contagem mascarada 0: não lê nem escreve nada.
+//! - exceções (D7): o `call` coberto por call site tem o landing pad como sucessor
+//!   ([`FuncCfg::local_succs`]); como o `call` mata todas as flags, nada vivo no landing pad
+//!   "sobe" para antes do `call`. Registradores (inclusive `rax`/`rdx` que o `catch` grava na
+//!   entrada do landing pad) moram sempre no `CpuCtx`, fora desta análise: nunca há local C++ a
+//!   preservar para eles.
 
 use super::cfg::FuncCfg;
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, RflagsBits};

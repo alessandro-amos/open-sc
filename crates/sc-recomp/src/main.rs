@@ -49,6 +49,7 @@ fn main() -> Result<()> {
         "lift-coverage" => coverage_cmd(&args[1..]),
         "lift-stats" => stats_cmd(&args[1..]),
         "emit-insn-tests" => insn_tests_cmd(&args[1..]),
+        "eh-audit" => eh_audit_cmd(&args[1..]),
         "-h" | "--help" => usage(),
         _ => bail!("subcomando desconhecido: {cmd}"),
     }
@@ -398,5 +399,91 @@ fn insn_tests_cmd(args: &[String]) -> Result<()> {
     }
     println!("  {} (FNV-1a 0x{:016x})", r.cases_path.display(), r.cases_hash);
     println!("  {}", r.cpp_path.display());
+    Ok(())
+}
+
+fn eh_audit_cmd(args: &[String]) -> Result<()> {
+    let mut c = Common::new();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut split = 64usize;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if c.take(a, &mut it) {
+            continue;
+        }
+        match a.as_str() {
+            "--out-dir" => out_dir = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--split" => split = it.next().unwrap_or_else(|| usage()).parse()?,
+            "-h" | "--help" => usage(),
+            _ => bail!("argumento desconhecido: {a}"),
+        }
+    }
+    let prog = c.load()?;
+    let a = lift::eh_audit(&prog);
+    let s = &a.stats;
+    println!(
+        "D7: {} funções com LSDA, {} call sites, {} landing pads distintos ({} call sites de cleanup puro)",
+        s.functions, s.call_sites, s.landing_pads, s.cleanup_only_sites
+    );
+    for ((lp, tt, cs), n) in &s.encodings {
+        println!("  codificação lpstart=0x{lp:02x} ttype=0x{tt:02x} call-site=0x{cs:02x}: {n} LSDAs");
+    }
+    println!(
+        "  registros de action (por call site): {} catch (tfilter > 0), {} cleanup (tfilter = 0), {} especificação (tfilter < 0)",
+        s.filters_pos, s.filters_zero, s.filters_neg
+    );
+    for (t, n) in &s.type_infos {
+        let name = if *t == 0 { "catch (...)".to_string() } else { format!("type_info guest 0x{t:x}") };
+        println!("  {name}: {n}");
+    }
+    for (l, n) in &s.specs {
+        println!("  especificação throw({}): {n}", l.iter().map(|t| format!("0x{t:x}")).collect::<Vec<_>>().join(", "));
+    }
+    println!(
+        "  levantadas: {}/{} | landing pads no CFG: {} ({} fora das instruções) | calls em try: {} ({} cleanup puro) | calls em call site sem landing pad: {}",
+        a.lsda_lifted,
+        s.functions,
+        a.landing_pads_in_cfg,
+        a.landing_pads_missing,
+        a.calls_in_try,
+        a.calls_in_try_cleanup_only,
+        a.calls_in_sites_without_lp
+    );
+    println!("  tail calls dentro de call site com landing pad: {}", a.tail_calls_in_lp_ranges.len());
+    for (f, x) in a.tail_calls_in_lp_ranges.iter().take(20) {
+        println!("    função 0x{f:x}: jmp em 0x{x:x}");
+    }
+    let sj: usize = a.setjmp_funcs.iter().map(|x| x.2).sum();
+    let lj: usize = a.longjmp_funcs.iter().map(|x| x.2).sum();
+    println!("D6: {sj} sites de setjmp em {} funções, {lj} de longjmp em {} funções, {} leituras do slot de _longjmp (valor)",
+        a.setjmp_funcs.len(), a.longjmp_funcs.len(), a.longjmp_value_uses.len());
+    for (f, n, k) in &a.setjmp_funcs {
+        println!("  setjmp  0x{f:x} {n} ({k})");
+    }
+    for (f, n, k) in &a.longjmp_funcs {
+        println!("  longjmp 0x{f:x} {n} ({k})");
+    }
+    for (f, x) in &a.longjmp_value_uses {
+        println!("  _longjmp como valor: 0x{x:x} em 0x{f:x} {}", prog.func_name(*f));
+    }
+    println!("  funções com LSDA e setjmp: {}", a.lsda_and_setjmp.len());
+    for e in a.errors.iter().take(30) {
+        println!("  ERRO: {e}");
+    }
+    if let Some(d) = out_dir {
+        if d.exists() {
+            for e in std::fs::read_dir(&d)? {
+                let p = e?.path();
+                if p.extension().is_some_and(|x| x == "cpp") {
+                    std::fs::remove_file(p)?;
+                }
+            }
+        }
+        let files = lift::write_units(&a.lifted, &d, split, "eh-audit (LSDA + setjmp/longjmp)")?;
+        println!("  {} funções em {} unidades em {}", a.lifted.len(), files.len(), d.display());
+    }
+    if !a.errors.is_empty() {
+        bail!("eh-audit: {} erros", a.errors.len());
+    }
     Ok(())
 }
