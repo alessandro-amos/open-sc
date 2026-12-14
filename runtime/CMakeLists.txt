@@ -151,7 +151,9 @@ sc_add_shims_variant(test_shims_ubsan
 # O teste linka também src/recomp/oracle_overrides.cpp (gerado por `sc-recomp skeleton`) quando
 # existir, para conferir que o ScLoader aceita g_sc_oracle_overrides; os tamanhos das funções vêm de
 # out/phase1/symbols.sqlite (SQLite3 do sistema).
-set(SC_MANUAL_SOURCES "${SC_REPO_ROOT}/src/manual/sc_manual_d8.cpp")
+# sc_manual_sdl3.cpp: Canvas/EAWebKit/boot (Fase 4). Aqui sem SC_HAVE_SDL3 (Canvas headless); a variante
+# com janela real (sc_manual_window, só arm64) fica em tools/sc_simcity_targets.cmake.
+set(SC_MANUAL_SOURCES "${SC_REPO_ROOT}/src/manual/sc_manual_d8.cpp" "${SC_REPO_ROOT}/src/manual/sc_manual_sdl3.cpp")
 set(SC_ORACLE_OVERRIDES_CPP "${SC_REPO_ROOT}/src/recomp/oracle_overrides.cpp")
 set(SC_SYMBOLS_DB "${SC_REPO_ROOT}/out/phase1/symbols.sqlite" CACHE FILEPATH "symbols.sqlite gerado por sc-analyze index")
 set_source_files_properties(${SC_MANUAL_SOURCES} tests/test_shims_headless.cpp PROPERTIES COMPILE_OPTIONS -Wpedantic)
@@ -328,3 +330,4 @@ include(tools/sc_headless_targets.cmake)
 include(tools/sc_gl_real_targets.cmake)
 include(tools/sc_audio_sdl3_targets.cmake)
 include(tools/sc_ui_overlay_targets.cmake)
+include(tools/sc_simcity_targets.cmake)

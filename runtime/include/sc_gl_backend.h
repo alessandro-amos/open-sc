@@ -129,6 +129,12 @@ void sc_gl_real_destroy_window(ScGlWindow *w);
 void sc_gl_real_set_sdl_window(void *sdl_window, void *sdl_gl_context);
 ScGlProfile sc_gl_real_profile();
 
+/* Hook pré-swap: chamado por CGLFlushDrawable (janela SDL3 vinculada) imediatamente antes de
+ * SDL_GL_SwapWindow, na thread dona do contexto, com o frame do jogo já desenhado no back buffer —
+ * é onde o overlay Dear ImGui (e a captura de tela) entram por cima do frame 3D. nullptr remove. */
+using ScGlPreSwapHook = void (*)(void *user_data);
+void sc_gl_real_set_pre_swap_hook(ScGlPreSwapHook fn, void *user_data);
+
 /* Registra os 337/337 imports de OpenGL (sobrescreve os no-op). Falha se algum dos 337 nomes não
  * existir no loader ou se o runtime tiver import de OpenGL fora da tabela. Também registra
  * "CGLSetParameter" no dlsym (sc_shims_dlsym_register). */

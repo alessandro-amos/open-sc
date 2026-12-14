@@ -555,7 +555,16 @@ void s_mmap(CpuCtx *ctx) {
         ret(ctx);
         return;
     }
-    void *r = ::mmap(ptr<void>(want), len, prot, flags, fd, off);
+#if defined(__aarch64__)
+    /* W^X do macOS arm64: mapeamento RWX sem MAP_JIT falha (EA::Allocator::GeneralAllocator pede o
+     * core de 16 MB com PROT_READ|PROT_WRITE|PROT_EXEC). O código guest nunca executa nativamente
+     * aqui (só levantado), então PROT_EXEC não tem efeito e é descartado. */
+    constexpr int kGProtExec = 0x4;
+    int host_prot = prot & ~kGProtExec;
+#else
+    int host_prot = prot;
+#endif
+    void *r = ::mmap(ptr<void>(want), len, host_prot, flags, fd, off);
     ctx->rax = addr(r);
     ret(ctx);
 }

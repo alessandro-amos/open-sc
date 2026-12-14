@@ -1,0 +1,481 @@
+/*
+ * sc_simcity.cpp — Fase 4 (etapa 4/6): o jogo inteiro, arm64 nativo, com janela.
+ *
+ * ScLoader (SimCitysub + fixups.bin) → ScRuntime (tabelas de libsc_recomp_game.a) → 889 shims headless,
+ * sobrescritos por 337 OpenGL reais (SDL3, sc_shims_gl_real) e 19 de áudio (SDL3 Audio) → operator
+ * new/delete guest → 374 __mod_init_func → _main(argc, argv) da imagem: EAMain → cSimCityApp::Init →
+ * Run (laço de Canvas::Tick, override `manual` de src/manual/sc_manual_sdl3.cpp) → Shutdown.
+ *
+ *   out/build-arm64/sc_simcity --hidden --silent-audio --max-frames 30 --screenshot out/phase4/boot_frame.ppm
+ *   out/build-arm64/sc_simcity --city Cities/city_1_1949944732_134646509_4226517216.egb
+ *
+ * Diretórios (nunca sujar o bundle nem ~/Library): cSimCityApp::Init (sem -devDirs) regrava
+ * 0xa02151 = <dir do executável>/../Resources/SimCityUserData e 0xa02149 = <dir>/../SimCityData. O
+ * diretório do executável vem de _NSGetExecutablePath (ScShimConfig::executable_path), então o runtime
+ * aponta para um bundle-sombra em <user-data-dir>/SimCity.app:
+ *   Contents/MacOS/SimCitysub              → symlink para --bin
+ *   Contents/Resources/SimCityData         → symlink para --data-dir (só leitura)
+ *   Contents/Resources/SimCityUserData/    → clone APFS (cp -c) do SimCityUserData do bundle (19 MB)
+ * AppData = <user-data-dir>/ApplicationSupport/SimCity/, temp = <user-data-dir>/tmp/, HOME = <user-data-dir>/home
+ * (saves offline em $HOME/Documents/SimCityMedia/Games/, via EA::IO::GetSpecialDirectory); AppData/EcoGame/ é
+ * semeado com os scripts GlassBox embarcados (ver seed_ecogame_scripts).
+ */
+#include <copyfile.h>
+#include <dirent.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cinttypes>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "sc_audio_sdl3.h"
+#include "sc_eh.h"
+#include "sc_gl_backend.h"
+#include "sc_loader.h"
+#include "sc_manual_sdl3.h"
+#include "sc_recomp.h"
+#include "sc_runtime.h"
+#include "sc_shims.h"
+
+#if defined(__x86_64__)
+#error "sc_simcity executa código levantado (arm64)"
+#endif
+
+#ifndef SC_SIMCITY_REPO_ROOT
+#define SC_SIMCITY_REPO_ROOT "."
+#endif
+
+namespace {
+
+constexpr uint64_t kMain = 0x100005680;           /* _main(int, char**) */
+constexpr uint64_t kOperatorNew = 0x100005bc0;    /* __Znwm */
+constexpr uint64_t kOperatorDelete = 0x100001c70; /* __ZdlPv */
+
+struct Options {
+    std::string bin = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
+    std::string fixups = SC_SIMCITY_REPO_ROOT "/out/phase1/fixups.bin";
+    std::string data_dir = "/Applications/SimCity.app/Contents/Resources/SimCityData";
+    std::string user_data_dir = SC_SIMCITY_REPO_ROOT "/out/phase4/userdata";
+    int width = 1280, height = 720;
+    bool hidden = false, silent_audio = false, no_audio = false, vsync = false, high_dpi = false;
+    bool no_overlay = false, overlay_hidden = false, verbose = false, quiet = false, gl_check = false;
+    std::string city;
+    uint64_t max_frames = 0;
+    double benchmark_seconds = 0;
+    std::string screenshot;
+    uint64_t screenshot_frame = 0;
+    uint32_t cpus = 1;
+    uint32_t stack_mb = 64;
+    std::vector<std::string> game_args;
+};
+
+void usage() {
+    std::fprintf(stderr,
+                 "uso: sc_simcity [--bin SimCitysub] [--fixups fixups.bin] [--data-dir SimCityData]\n"
+                 "                [--user-data-dir DIR] [--width W] [--height H] [--hidden] [--vsync] [--high-dpi]\n"
+                 "                [--silent-audio | --no-audio] [--no-overlay] [--overlay-hidden]\n"
+                 "                [--city <egb|save>] [--max-frames N] [--benchmark-seconds S]\n"
+                 "                [--screenshot out.ppm] [--screenshot-frame N] [--cpus N] [--stack-mb N]\n"
+                 "                [--gl-check] [--verbose] [--quiet] [-- <argumentos do jogo>]\n");
+}
+
+bool parse(int argc, char **argv, Options *o) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto val = [&](std::string *out) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "sc_simcity: %s precisa de valor\n", a.c_str());
+                return false;
+            }
+            *out = argv[++i];
+            return true;
+        };
+        std::string v;
+        if (a == "--") {
+            for (++i; i < argc; ++i) o->game_args.push_back(argv[i]);
+        } else if (a == "--bin") { if (!val(&o->bin)) return false; }
+        else if (a == "--fixups") { if (!val(&o->fixups)) return false; }
+        else if (a == "--data-dir") { if (!val(&o->data_dir)) return false; }
+        else if (a == "--user-data-dir") { if (!val(&o->user_data_dir)) return false; }
+        else if (a == "--city") { if (!val(&o->city)) return false; }
+        else if (a == "--screenshot") { if (!val(&o->screenshot)) return false; }
+        else if (a == "--width" || a == "--height" || a == "--max-frames" || a == "--screenshot-frame" || a == "--cpus" ||
+                 a == "--stack-mb" || a == "--benchmark-seconds") {
+            if (!val(&v)) return false;
+            char *end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (!end || *end || d < 0) {
+                std::fprintf(stderr, "sc_simcity: valor inválido para %s: %s\n", a.c_str(), v.c_str());
+                return false;
+            }
+            if (a == "--width") o->width = int(d);
+            else if (a == "--height") o->height = int(d);
+            else if (a == "--max-frames") o->max_frames = uint64_t(d);
+            else if (a == "--screenshot-frame") o->screenshot_frame = uint64_t(d);
+            else if (a == "--cpus") o->cpus = uint32_t(d);
+            else if (a == "--stack-mb") o->stack_mb = uint32_t(d);
+            else o->benchmark_seconds = d;
+        } else if (a == "--hidden") o->hidden = true;
+        else if (a == "--silent-audio") o->silent_audio = true;
+        else if (a == "--no-audio") o->no_audio = true;
+        else if (a == "--vsync") o->vsync = true;
+        else if (a == "--high-dpi") o->high_dpi = true;
+        else if (a == "--no-overlay") o->no_overlay = true;
+        else if (a == "--overlay-hidden") o->overlay_hidden = true;
+        else if (a == "--gl-check") o->gl_check = true;
+        else if (a == "--verbose" || a == "-v") o->verbose = true;
+        else if (a == "--quiet") o->quiet = true;
+        else if (a == "--help" || a == "-h") {
+            usage();
+            std::exit(0);
+        } else {
+            std::fprintf(stderr, "sc_simcity: opção desconhecida: %s\n", a.c_str());
+            usage();
+            return false;
+        }
+    }
+    if (o->width < 320 || o->height < 200 || o->cpus < 1 || o->cpus > 64 || o->stack_mb < 8) {
+        std::fprintf(stderr, "sc_simcity: --width/--height/--cpus/--stack-mb fora da faixa\n");
+        return false;
+    }
+    return true;
+}
+
+/* ---- progresso para os tratadores de sinal ----------------------------------------------------- */
+char g_progress[512] = "início";
+void set_progress(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void set_progress(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(g_progress, sizeof g_progress, fmt, ap);
+    va_end(ap);
+}
+extern "C" void simcity_fatal_signal(int sig) {
+    char buf[700];
+    const int n = std::snprintf(buf, sizeof buf, "\nsc_simcity: sinal %d (%s) durante: %s\n", sig, strsignal(sig), g_progress);
+    if (n > 0) (void)!::write(2, buf, size_t(n) < sizeof buf ? size_t(n) : sizeof buf - 1);
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+void install_signal_handlers() {
+    static std::vector<char> alt(1 << 16);
+    stack_t ss{};
+    ss.ss_sp = alt.data();
+    ss.ss_size = alt.size();
+    sigaltstack(&ss, nullptr);
+    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP}) {
+        struct sigaction sa{};
+        sa.sa_handler = simcity_fatal_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESETHAND | SA_ONSTACK;
+        sigaction(s, &sa, nullptr);
+    }
+}
+
+[[noreturn]] void die(const std::string &m) {
+    std::fprintf(stderr, "sc_simcity: erro: %s\n", m.c_str());
+    std::fflush(stderr);
+    std::_Exit(2);
+}
+
+/* ---- arquivos ------------------------------------------------------------------------------------ */
+bool is_dir(const std::string &p) {
+    struct stat sb{};
+    return ::stat(p.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode);
+}
+bool exists(const std::string &p) {
+    struct stat sb{};
+    return ::lstat(p.c_str(), &sb) == 0;
+}
+void mkdirs(const std::string &d) {
+    std::string cur;
+    for (size_t i = 0; i <= d.size(); ++i) {
+        if ((i == d.size() || d[i] == '/') && !cur.empty() && !is_dir(cur)) ::mkdir(cur.c_str(), 0755);
+        if (i < d.size()) cur.push_back(d[i]);
+    }
+}
+std::string absolute(const std::string &p) {
+    char buf[PATH_MAX];
+    if (::realpath(p.c_str(), buf)) return buf;
+    if (!p.empty() && p[0] == '/') return p;
+    char cwd[PATH_MAX];
+    return std::string(::getcwd(cwd, sizeof cwd) ? cwd : ".") + "/" + p;
+}
+std::string dirname_of(const std::string &p) {
+    const size_t s = p.find_last_of('/');
+    return s == std::string::npos ? "." : p.substr(0, s);
+}
+void ensure_symlink(const std::string &target, const std::string &link) {
+    char buf[PATH_MAX];
+    const ssize_t n = ::readlink(link.c_str(), buf, sizeof buf - 1);
+    if (n >= 0) {
+        buf[n] = 0;
+        if (target == buf) return;
+        ::unlink(link.c_str());
+    } else if (exists(link)) {
+        die("bundle-sombra: " + link + " existe e não é symlink");
+    }
+    if (::symlink(target.c_str(), link.c_str()) != 0) die("symlink " + link + " → " + target + ": " + std::strerror(errno));
+}
+
+std::string shell_quote(const std::string &s) {
+    std::string r = "'";
+    for (char c : s) {
+        if (c == '\'') r += "'\\''";
+        else r += c;
+    }
+    return r + "'";
+}
+
+/* Scripts GlassBox: GB::InitGameVersions (0x10042c490, chamado por cSimCityApp::Init) monta
+ * (anon)::sGameToVersionInfoMap a partir de GetDirFromID(0x8f03c82) = <AppData>/EcoGame/ (*.package). No jogo
+ * real esse diretório é povoado pelo updater online (GB::cUpdateManager::StartGameDownloads), que não roda
+ * offline (cUpdateAppMode é pulado, ver sc_manual_sdl3.cpp). Sem scripts, cEcoGame::Read falha em
+ * SwitchToScriptsVersion e nenhuma cidade carrega. Semeia-se com os pacotes embarcados no bundle
+ * (SimCityUserData/EcoGame/, X-Scripts_<versão>.package — a mesma fonte do estágio B7 do sc_headless), por
+ * clone APFS; os já presentes não são tocados. */
+void seed_ecogame_scripts(const std::string &src, const std::string &dst) {
+    DIR *d = ::opendir(src.c_str());
+    if (!d) return;
+    mkdirs(dst);
+    int cloned = 0;
+    while (const dirent *e = ::readdir(d)) {
+        const std::string name = e->d_name;
+        if (name.size() < 9 || name.compare(name.size() - 8, 8, ".package") != 0) continue;
+        const std::string to = dst + "/" + name;
+        if (exists(to)) continue;
+        if (::copyfile((src + "/" + name).c_str(), to.c_str(), nullptr, COPYFILE_ALL | COPYFILE_CLONE) != 0)
+            die("não consegui copiar " + src + "/" + name + " para " + dst);
+        ++cloned;
+    }
+    ::closedir(d);
+    if (cloned) std::fprintf(stderr, "sc_simcity: %d pacotes de scripts GlassBox semeados em %s\n", cloned, dst.c_str());
+}
+
+/* Bundle-sombra (ver cabeçalho). Devolve o caminho do executável-sombra. */
+std::string make_shadow_bundle(const Options &o) {
+    const std::string udd = absolute(o.user_data_dir);
+    const std::string bin = absolute(o.bin), data = absolute(o.data_dir);
+    const std::string app = udd + "/SimCity.app/Contents";
+    mkdirs(app + "/MacOS");
+    mkdirs(app + "/Resources");
+    ensure_symlink(bin, app + "/MacOS/SimCitysub");
+    ensure_symlink(data, app + "/Resources/SimCityData");
+    const std::string ud = app + "/Resources/SimCityUserData";
+    if (!is_dir(ud)) {
+        /* SimCityUserData do bundle real: irmão do SimCityData. Clone APFS (copy-on-write). */
+        const std::string src = dirname_of(data) + "/SimCityUserData";
+        if (is_dir(src)) {
+            const std::string cmd = "/bin/cp -cR " + shell_quote(src) + " " + shell_quote(ud) + " 2>/dev/null || /bin/cp -R " +
+                                    shell_quote(src) + " " + shell_quote(ud);
+            if (std::system(cmd.c_str()) != 0 || !is_dir(ud)) die("não consegui copiar " + src + " para " + ud);
+        } else {
+            mkdirs(ud);
+        }
+    }
+    mkdirs(udd + "/ApplicationSupport/SimCity");
+    mkdirs(udd + "/tmp");
+    mkdirs(udd + "/home/Documents");
+    seed_ecogame_scripts(ud + "/EcoGame", udd + "/ApplicationSupport/SimCity/EcoGame");
+    return app + "/MacOS/SimCitysub";
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    Options o;
+    if (!parse(argc, argv, &o)) return 2;
+    install_signal_handlers();
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    const auto t_start = std::chrono::steady_clock::now();
+    auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+
+    if (!exists(o.bin)) die("--bin não existe: " + o.bin);
+    if (!exists(o.fixups)) die("--fixups não existe: " + o.fixups);
+    if (!is_dir(o.data_dir)) die("--data-dir não existe: " + o.data_dir);
+    set_progress("bundle-sombra");
+    const std::string shadow_exe = make_shadow_bundle(o);
+    const std::string udd = absolute(o.user_data_dir);
+    std::fprintf(stderr, "sc_simcity: bundle-sombra %s\n", shadow_exe.c_str());
+    /* HOME/TMPDIR do processo → dentro de --user-data-dir. O getenv do guest é repassado ao host e
+     * EA::IO::GetSpecialDirectory (0x1001de6e0) monta "$HOME/Documents/" — é ali que o
+     * cLocalSaveManager grava os jogos offline (SimCityMedia/Games/<usuário>/<jogo>/<box>/state_file_*.egb).
+     * Sem isto, --city escreveria em ~/Documents/SimCityMedia do usuário real. */
+    ::setenv("HOME", (udd + "/home").c_str(), 1);
+    ::setenv("TMPDIR", (udd + "/tmp/").c_str(), 1);
+
+    std::string city = o.city;
+    if (!city.empty() && city[0] != '/') {
+        const std::string in_data = o.data_dir + "/" + city;
+        city = exists(in_data) ? absolute(in_data) : absolute(city);
+    }
+    if (!city.empty() && !exists(city)) die("--city não existe: " + city);
+
+    /* ---- overrides `manual` da janela ---- */
+    ScManualSdl3Config mc;
+    mc.app_data_dir = udd + "/ApplicationSupport/SimCity/";
+    mc.temp_dir = udd + "/tmp/";
+    mc.width = o.width;
+    mc.height = o.height;
+    mc.hidden = o.hidden;
+    mc.vsync = o.vsync;
+    mc.high_dpi = o.high_dpi;
+    mc.overlay = !o.no_overlay;
+    mc.overlay_visible = !o.overlay_hidden;
+    mc.data_dir = absolute(o.data_dir);
+    mc.ref_city_save = std::string(SC_SIMCITY_REPO_ROOT) + "/tests/ref-city.save";
+    mc.max_frames = o.max_frames;
+    mc.benchmark_seconds = o.benchmark_seconds;
+    mc.screenshot_path = o.screenshot;
+    mc.screenshot_frame = o.screenshot_frame;
+    mc.auto_load_city = city;
+    mc.verbose = o.verbose;
+    sc_manual_sdl3_configure(mc);
+
+    /* ---- shims + imagem ---- */
+    ScShimConfig cfg;
+    cfg.deterministic = false;
+    cfg.cpu_count = o.cpus;
+    cfg.executable_path = shadow_exe.c_str();
+    cfg.quiet = !o.verbose;
+    std::string err;
+    set_progress("sc_shims_init");
+    if (!sc_shims_init(cfg, &err)) die("sc_shims_init: " + err);
+
+    ScLoadOptions lo;
+    lo.binary_path = o.bin.c_str();
+    lo.fixups_path = o.fixups.c_str();
+    lo.oracle_mode = false;
+    lo.data_resolver = sc_make_data_resolver(cfg);
+    set_progress("ScLoader::load");
+    std::unique_ptr<ScLoader> loader = ScLoader::load(lo, &err);
+    if (!loader) die("ScLoader::load: " + err);
+
+    const ScDispatchTables tables = sc_generated_dispatch_tables();
+    const std::string terr = loader->check_dispatch_tables(tables);
+    if (!terr.empty()) die("libsc_recomp_game.a não corresponde a fixups.bin: " + terr);
+    set_progress("ScRuntime::create");
+    std::unique_ptr<ScRuntime> rt = ScRuntime::create(loader.get(), tables, &err);
+    if (!rt) die("ScRuntime::create: " + err);
+    set_progress("shims");
+    if (!sc_register_all_headless_shims(*rt, cfg, &err)) die("sc_register_all_headless_shims: " + err);
+    if (!sc_register_gl_real_shims(*rt, &err)) die("sc_register_gl_real_shims: " + err);
+    ScGlRealOptions glo;
+    glo.check_errors = o.gl_check;
+    glo.quiet = !o.verbose;
+    sc_gl_real_set_options(glo);
+    if (!o.no_audio) {
+        ScAudioSdl3Config ac;
+        ac.silent_device = o.silent_audio;
+        if (!sc_register_audio_sdl3_shims(*rt, ac, &err)) die("sc_register_audio_sdl3_shims: " + err);
+    }
+    const std::vector<std::string> missing = sc_shims_unregistered_imports(*rt);
+    if (!missing.empty()) die(std::to_string(missing.size()) + " imports de função sem shim (primeiro: " + missing[0] + ")");
+    rt->install();
+    std::fprintf(stderr, "sc_simcity: imagem em 0x%" PRIx64 " (slide 0x%" PRIx64 "), %u imports, %u __mod_init_func\n",
+                 loader->base_host(), loader->slide(), loader->stats().imports, loader->stats().init_funcs);
+
+    set_progress("pilha guest");
+    std::unique_ptr<ScVirtualStack> stack = ScVirtualStack::create(size_t(o.stack_mb) << 20, 0, &err);
+    if (!stack) die("pilha guest: " + err);
+    CpuCtx ctx{};
+    ctx.rsp = stack->top() - 512;
+    ctx.image_base_host = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(loader->base_host()));
+    ctx.mxcsr = SC_MXCSR_DEFAULT;
+    sc_shims_bind_thread(&ctx, stack.get());
+
+    const uint64_t onew = loader->guest_to_host(kOperatorNew), odel = loader->guest_to_host(kOperatorDelete);
+    sc_shims_set_guest_operator_new(onew, odel);
+    sc_eh_set_guest_allocator(onew, odel);
+
+    /* ---- 374 __mod_init_func ---- */
+    const auto t_init = std::chrono::steady_clock::now();
+    const uint32_t total = static_cast<uint32_t>(loader->init_func_addrs().size());
+    uint32_t done = 0;
+    loader->run_init_funcs([&](uint64_t addr, uint32_t idx) {
+        set_progress("__mod_init_func #%u/%u guest=0x%" PRIx64, idx, total, loader->host_to_guest(addr));
+        ctx.rax = ctx.rcx = ctx.rdx = ctx.rsi = ctx.rdi = ctx.r8 = ctx.r9 = ctx.r10 = ctx.r11 = 0;
+        const uint64_t sp = ctx.rsp;
+        sc_call_guest(&ctx, addr);
+        if (ctx.rsp != sp) die("__mod_init_func #" + std::to_string(idx) + ": pilha desequilibrada");
+        ++done;
+    });
+    std::fprintf(stderr, "sc_simcity: %u/%u __mod_init_func em %.0f ms\n", done, total, ms_since(t_init));
+
+    /* ---- argv na memória guest ---- */
+    std::vector<std::string> args = {shadow_exe};
+    for (const std::string &a : o.game_args) args.push_back(a);
+    const uint64_t gargv = sc_guest_calloc(args.size() + 1, 8);
+    for (size_t i = 0; i < args.size(); ++i) {
+        const uint64_t s = sc_guest_malloc(args[i].size() + 1);
+        std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(s)), args[i].c_str(), args[i].size() + 1);
+        std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(gargv + 8 * i)), &s, 8);
+    }
+
+    /* ---- _main(argc, argv): EAMain → cSimCityApp::Init/Run/Shutdown ---- */
+    set_progress("_main (EAMain → cSimCityApp::Init/Run/Shutdown)");
+    const auto t_main = std::chrono::steady_clock::now();
+    ctx.rdi = args.size();
+    ctx.rsi = gargv;
+    ctx.rax = 0;
+    ctx.rsp = (ctx.rsp & ~uint64_t(15));
+    const uint64_t sp = ctx.rsp;
+    sc_call_guest(&ctx, loader->guest_to_host(kMain));
+    if (ctx.rsp != sp) die("_main: pilha desequilibrada");
+    const int rc = int(int32_t(ctx.rax));
+    const double main_ms = ms_since(t_main);
+    set_progress("relatório");
+
+    /* ---- relatório ---- */
+    const ScManualSdl3Stats s = sc_manual_sdl3_stats();
+    const ScGlStats gs = sc_gl_real_stats();
+    std::printf("simcity.main_rc=%d\n", rc);
+    std::printf("simcity.main_ms=%.0f\n", main_ms);
+    std::printf("simcity.total_ms=%.0f\n", ms_since(t_start));
+    std::printf("canvas.initialized=%d window=%d overlay=%d\n", s.canvas_initialized, s.window_created, s.overlay_initialized);
+    std::printf("gl.version=%s\ngl.renderer=%s\ngl.glsl=%s\n", s.gl_version.c_str(), s.gl_renderer.c_str(), s.glsl_version.c_str());
+    std::printf("frames.ticks=%" PRIu64 " render_events=%" PRIu64 " game_swaps=%" PRIu64 " own_swaps=%" PRIu64
+                " overlay_frames=%" PRIu64 "\n",
+                s.ticks, s.render_events, s.game_swaps, s.own_swaps, s.overlay_frames);
+    std::printf("frames.fps_avg=%.1f frame_ms_max=%.1f elapsed_s=%.2f\n", s.fps_avg, s.frame_ms_max, s.elapsed_s);
+    std::printf("gl.draw_calls_total=%" PRIu64 " last_frame=%" PRIu64 " max_frame=%" PRIu64 " frames_with_draws=%" PRIu64 "\n",
+                gs.draw_calls, s.draw_calls_last_frame, s.draw_calls_max_frame, s.frames_with_draws);
+    std::printf("gl.calls=%" PRIu64 " swaps=%" PRIu64 " errors=%" PRIu64 " last_error=0x%x fallback_noop=%" PRIu64
+                " unsupported=%" PRIu64 "\n",
+                gs.calls, gs.swap_count, gs.gl_errors, gs.last_gl_error, gs.fallback_noop_calls, gs.unsupported_calls);
+    std::printf("input.events=%" PRIu64 " sdl_events=%" PRIu64 " ui_captured=%" PRIu64 " canvas_events=%" PRIu64 "\n", s.input_events,
+                s.sdl_events, s.ui_captured_events, s.canvas_events);
+    std::printf("quit=%d reason=%s\n", s.quit_requested, s.quit_reason.c_str());
+    if (s.screenshot_written)
+        std::printf("screenshot=%s nonblack=%" PRIu64 "/%" PRIu64 " (%.1f%%) unique_colors=%" PRIu64 " mean_luma=%.1f overlay=%s\n",
+                    s.screenshot_file.c_str(), s.screenshot_nonblack, s.screenshot_pixels,
+                    s.screenshot_pixels ? 100.0 * double(s.screenshot_nonblack) / double(s.screenshot_pixels) : 0.0,
+                    s.screenshot_unique_colors, s.screenshot_mean_luma, s.screenshot_overlay_file.c_str());
+    else if (!o.screenshot.empty())
+        std::printf("screenshot=não gravado\n");
+    std::printf("city.requests=%d status=%s\n", s.city_load_requests, s.city_load_status.c_str());
+    std::printf("webview.calls=%" PRIu64 " dlsym_neutral=%" PRIu64 "\n", s.webview_calls, sc_shims_dlsym_neutral_calls_total());
+    if (!o.no_audio) {
+        const ScAudioSdl3Stats as = sc_audio_sdl3_stats();
+        std::printf("audio.driver=%s graphs_running=%u guest_calls=%" PRIu64 " frames=%" PRIu64 " errors=%" PRIu64 "\n",
+                    sc_audio_sdl3_driver().c_str(), as.graphs_running, as.guest_calls, as.frames_rendered, as.guest_errors);
+    }
+    std::fflush(stdout);
+
+    /* Sem destrutores estáticos/atexit guest (threads guest podem continuar vivas): fecha janela e
+     * áudio e sai. */
+    if (!o.no_audio) sc_audio_sdl3_shutdown();
+    sc_manual_sdl3_shutdown();
+    std::fflush(stderr);
+    std::_Exit(s.ticks > 0 || rc == 0 ? 0 : 1);
+}

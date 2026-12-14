@@ -25,6 +25,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -39,6 +40,7 @@
 #include "sc_recomp.h"
 #include "sc_loader.h"
 #include "sc_manual.h"
+#include "sc_manual_sdl3.h"
 #include "sc_shims.h"
 
 extern char **environ;
@@ -964,16 +966,28 @@ std::vector<TomlOverride> read_overrides_toml(const char *path) {
     return out;
 }
 
+// d8 (Fase 1/3: ExceptionHandlerApple, OriginSDK, ARCLite) + sdl3 (Fase 4: Canvas, EAWebKit, boot),
+// mesclados em ordem de endereço (a ordem de oracle_overrides.cpp/overrides.toml).
+std::vector<ScManualOverride> all_manual_overrides() {
+    std::vector<ScManualOverride> v;
+    for (const ScManualOverride &o : sc_manual_d8_overrides()) v.push_back(o);
+    for (const ScManualOverride &o : sc_manual_sdl3_overrides()) v.push_back(o);
+    std::sort(v.begin(), v.end(), [](const ScManualOverride &a, const ScManualOverride &b) { return a.addr < b.addr; });
+    return v;
+}
+
 void test_manual_overrides() {
-    std::printf("[6] overrides D8 (src/manual/sc_manual_d8.cpp, overrides.toml, Gate 1(e))\n");
-    const auto ovs = sc_manual_d8_overrides();
+    std::printf("[6] overrides D8 (src/manual/sc_manual_{d8,sdl3}.cpp, overrides.toml, Gate 1(e))\n");
+    const std::vector<ScManualOverride> ovs = all_manual_overrides();
+    CHECK_EQ(sc_manual_d8_overrides().size(), size_t(59));
+    CHECK_EQ(sc_manual_sdl3_overrides().size(), size_t(88));
     const auto toml = read_overrides_toml(SC_TEST_OVERRIDES_TOML);
     std::map<uint64_t, const TomlOverride *> by_addr;
     for (const auto &t : toml)
         if (t.mode == "manual") by_addr[t.addr] = &t;
-    CHECK_EQ(ovs.size(), size_t(59));
+    CHECK_EQ(ovs.size(), size_t(147));
     CHECK_EQ(by_addr.size(), ovs.size());
-    uint32_t eha = 0, origin = 0, arclite = 0;
+    uint32_t eha = 0, origin = 0, arclite = 0, canvas = 0, webkit = 0, boot = 0;
     uint64_t prev = 0;
     for (const ScManualOverride &o : ovs) {
         CHECK(o.addr > prev); // ordem de endereço
@@ -988,11 +1002,19 @@ void test_manual_overrides() {
         eha += n.find("ExceptionHandlerApple") != std::string::npos;
         origin += n.find("Origin") != std::string::npos || n.find("ValidateReceipt") != std::string::npos;
         arclite += n.find("ARCLite") != std::string::npos;
+        const std::string r = o.reason;
+        canvas += r.find("EA::App::Canvas") != std::string::npos;
+        webkit += r.find("EAWebKit cortado") != std::string::npos;
+        boot += r.find("helper de plataforma do boot") != std::string::npos;
     }
     CHECK_EQ(eha, 26u);
     CHECK_EQ(origin, 32u);
     CHECK_EQ(arclite, 1u);
-    std::printf("    %zu overrides manual: ExceptionHandlerApple %u, OriginSDK %u, ARCLite %u\n", ovs.size(), eha, origin, arclite);
+    CHECK_EQ(canvas, 44u);
+    CHECK_EQ(webkit, 25u); // 3 (InitWebKit/ShutdownWebKit/Init) + 21 de cEAWebKitWebView + cUIManager::Activate
+    CHECK_EQ(boot, 17u);
+    std::printf("    %zu overrides manual: ExceptionHandlerApple %u, OriginSDK %u, ARCLite %u, Canvas %u, EAWebKit %u, boot %u\n",
+                ovs.size(), eha, origin, arclite, canvas, webkit, boot);
 
     // tamanhos (>= 12) e nomes conferidos em symbols.sqlite
     std::map<uint64_t, uint64_t> sizes;
@@ -1328,7 +1350,7 @@ bool setup_runtime() {
         }
         g.text[(guest - h.text_vmaddr) >> 4] = fn;
     };
-    for (const ScManualOverride &m : sc_manual_d8_overrides()) put(m.addr, m.fn);
+    for (const ScManualOverride &m : all_manual_overrides()) put(m.addr, m.fn);
     put(0x1000074d0, fake_atomic_ctor);
     put(0x1000ff910, fake_fstr_ctor);
     put(0x1000ff960, fake_fstr_dtor);

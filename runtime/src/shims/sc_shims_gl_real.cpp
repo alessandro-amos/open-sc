@@ -425,6 +425,9 @@ struct State {
     std::atomic<bool> check_errors{false};
     std::atomic<bool> fallback{true};
     AtomicStats st;
+    /* sc_gl_real_set_pre_swap_hook: chamado antes de SDL_GL_SwapWindow (thread do contexto). */
+    std::atomic<ScGlPreSwapHook> pre_swap{nullptr};
+    std::atomic<void *> pre_swap_ud{nullptr};
 };
 State &S() {
     static State s;
@@ -719,6 +722,7 @@ void s_CGLSetCurrentContext(CpuCtx *ctx) {
 void s_CGLFlushDrawable(CpuCtx *ctx) {
     State &s = S();
     if (SDL_Window *w = s.win.load()) {
+        if (ScGlPreSwapHook hook = s.pre_swap.load(std::memory_order_acquire)) hook(s.pre_swap_ud.load(std::memory_order_acquire));
         if (!SDL_GL_SwapWindow(w)) {
             log_once("sc-gl-swap", "sc-gl: SDL_GL_SwapWindow falhou: %s", SDL_GetError());
             ret_cgl(ctx, kCGLBadDrawable);
@@ -907,6 +911,13 @@ void sc_gl_real_set_sdl_window(void *sdl_window, void *sdl_gl_context) {
 }
 
 ScGlProfile sc_gl_real_profile() { return S().profile.load(); }
+
+void sc_gl_real_set_pre_swap_hook(ScGlPreSwapHook fn, void *ud) {
+    State &s = S();
+    s.pre_swap.store(nullptr, std::memory_order_release);
+    s.pre_swap_ud.store(ud, std::memory_order_release);
+    s.pre_swap.store(fn, std::memory_order_release);
+}
 
 bool sc_gl_real_create_window(const ScGlWindowConfig &cfg, ScGlWindow *out, std::string *err) {
     auto fail = [&](const char *what) {

@@ -380,3 +380,547 @@ addr = 0x100dbebc0   # size = 1233
 mode = "manual"
 name = "__ZL15__ARCLite__loadv"
 reason = "D8/D3: +load do ARCLite (patch de lazy pointers ObjC) nao roda"
+
+# EA::App::Canvas (CanvasController.mm) - Fase 4 etapa 4/6: SDL3 + OpenGL real + Dear ImGui
+
+[[function]]
+addr = 0x100232630   # size = 432
+mode = "manual"
+name = "__ZN2EA3App6Canvas4InitEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002327e0   # size = 176
+mode = "manual"
+name = "__ZN2EA3App6Canvas8ShutdownEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100232940   # size = 832
+mode = "manual"
+name = "__ZN2EA3App6Canvas13SetClientAreaEiiiii"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100232c80   # size = 288
+mode = "manual"
+name = "__ZN2EA3App6Canvas22ConvertRectFromBackingERKNS_5RectTIiEE"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100232da0   # size = 288
+mode = "manual"
+name = "__ZN2EA3App6Canvas20ConvertRectToBackingERKNS_5RectTIiEE"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100232ec0   # size = 32
+mode = "manual"
+name = "__ZNK2EA3App6Canvas8IsActiveEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100232ee0   # size = 112
+mode = "manual"
+name = "__ZN2EA3App6Canvas9SetActiveEb"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100232f50   # size = 80
+mode = "manual"
+name = "__ZNK2EA3App6Canvas10GetVisibleEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100232fa0   # size = 96
+mode = "manual"
+name = "__ZN2EA3App6Canvas10SetVisibleEb"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233000   # size = 48
+mode = "manual"
+name = "__ZNK2EA3App6Canvas12IsFullscreenEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233030   # size = 48
+mode = "manual"
+name = "__ZN2EA3App6Canvas13SetFullscreenEb"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233060   # size = 96
+mode = "manual"
+name = "__ZN2EA3App6Canvas8SetVsyncEb"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002330c0   # size = 48
+mode = "manual"
+name = "__ZNK2EA3App6Canvas11IsMinimizedEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002330f0   # size = 32
+mode = "manual"
+name = "__ZNK2EA3App6Canvas18IsForegroundWindowEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233110   # size = 64
+mode = "manual"
+name = "__ZN2EA3App6Canvas19SetForegroundWindowEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233190   # size = 64
+mode = "manual"
+name = "__ZN2EA3App6Canvas22SetSystemCursorVisibleEb"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002331e0   # size = 48
+mode = "manual"
+name = "__ZN2EA3App6Canvas4TickEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233210   # size = 128
+mode = "manual"
+name = "__ZN2EA3App6Canvas4QuitEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002333a0   # size = 160
+mode = "manual"
+name = "__ZN2EA3App6Canvas10LoadCursorEPKtm"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233440   # size = 160
+mode = "manual"
+name = "__ZN2EA3App6Canvas18LoadCursorFromDataEPvm"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002334e0   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas15LoadArrowCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233500   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas24LoadContextualMenuCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233520   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas20LoadClosedHandCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233540   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas19LoadCrossHairCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233560   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas26LoadDisappearingItemCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233580   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas18LoadDragCopyCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002335a0   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas18LoadDragLinkCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002335c0   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas15LoadIBeamCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002335e0   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas18LoadOpenHandCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233600   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas29LoadOperationNotAllowedCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233620   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas22LoadPointingHandCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233640   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas20LoadResizeDownCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233660   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas20LoadResizeLeftCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233680   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas25LoadResizeLeftRightCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002336a0   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas21LoadResizeRightCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002336c0   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas18LoadResizeUpCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002336e0   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas22LoadResizeUpDownCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233700   # size = 32
+mode = "manual"
+name = "__ZN2EA3App6Canvas38LoadIBeamCursorForVerticalLayoutCursorEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233720   # size = 48
+mode = "manual"
+name = "__ZN2EA3App6Canvas9SetCursorEPv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233750   # size = 80
+mode = "manual"
+name = "__ZNK2EA3App6Canvas10HasHighDPIEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002337a0   # size = 80
+mode = "manual"
+name = "__ZNK2EA3App6Canvas13CanSetHighDPIEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x1002337f0   # size = 64
+mode = "manual"
+name = "__ZN2EA3App6Canvas10SetHighDPIEb"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233830   # size = 224
+mode = "manual"
+name = "__ZN2EA3App6Canvas19GetNativeResolutionEPiS2_Pf"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+[[function]]
+addr = 0x100233910   # size = 48
+mode = "manual"
+name = "__ZN2EA3App6Canvas17SetInShuttingDownEv"
+reason = "D8: EA::App::Canvas sobre SDL3 + OpenGL real + Dear ImGui (CanvasController.mm sem ObjC)"
+
+# EAWebKit (D8) - corte
+
+[[function]]
+addr = 0x1008a6170   # size = 1360
+mode = "manual"
+name = "__ZN2SP10InitWebKitEv"
+reason = "D8: EAWebKit cortado (UI HTML substituida pelo overlay ImGui)"
+
+[[function]]
+addr = 0x1008a6ad0   # size = 272
+mode = "manual"
+name = "__ZN2SP14ShutdownWebKitEv"
+reason = "D8: EAWebKit cortado (UI HTML substituida pelo overlay ImGui)"
+
+[[function]]
+addr = 0x1008a75f0   # size = 560
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView4InitEbb"
+reason = "D8: EAWebKit cortado (UI HTML substituida pelo overlay ImGui)"
+
+# Boot: EAMain / cAppSystem::PreInit / SPSystemInfo (helpers de plataforma)
+
+[[function]]
+addr = 0x10004f060   # size = 160
+mode = "manual"
+name = "__Z15validateReceiptv"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x10004f680   # size = 976
+mode = "manual"
+name = "__Z15GetSystemLocalev"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x10004fa50   # size = 288
+mode = "manual"
+name = "__Z15SetupDirAppDatav"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x10004fb70   # size = 192
+mode = "manual"
+name = "__Z12SetupDirTempv"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x10017ca20   # size = 1504
+mode = "manual"
+name = "__ZN2SP13PlayAVMovieGLEPKcfjPb"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dc7d0   # size = 208
+mode = "manual"
+name = "__Z15GetComputerNamePci"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dc8a0   # size = 208
+mode = "manual"
+name = "__Z11GetUserNamePwi"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dcdb0   # size = 320
+mode = "manual"
+name = "__Z10GetMemInfoPfS_S_S_"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dd0b0   # size = 368
+mode = "manual"
+name = "__Z25GetGfxCardVendorIDFromSysv"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dd220   # size = 480
+mode = "manual"
+name = "__Z25GetGfxCardDeviceIDFromSysi"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dd400   # size = 432
+mode = "manual"
+name = "__Z33GetGfxCardDriverVersionStrFromSysPci"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dd6f0   # size = 384
+mode = "manual"
+name = "__Z6GetDPIPiS_b"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004dd8c0   # size = 256
+mode = "manual"
+name = "__Z18GetMacSerialStringPci"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004ddb20   # size = 240
+mode = "manual"
+name = "__Z29GetInstallerLanguageSelectionRN5eastl12basic_stringIcNS_9allocatorEEE"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x1004de040   # size = 192
+mode = "manual"
+name = "__Z8AlertMsgPKcS0_"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+# SP::cEAWebKitWebView com Init == false (view nula em this+0xe8): metodos que a desreferenciam sem checar
+
+[[function]]
+addr = 0x1008a7ab0   # size = 592
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView11ImageUpdateEPvibbPN2EA5RectTIiEE"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a7d60   # size = 144
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView11InputUpdateEv"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a7fb0   # size = 80
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView6ResizeEii"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8000   # size = 96
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView13SetZoomFactorEf"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8060   # size = 32
+mode = "manual"
+name = "__ZNK2SP16cEAWebKitWebView13GetZoomFactorEv"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a82e0   # size = 160
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView17ExecuteJavascriptEPNS_26cWebViewJavaScriptValueRefES2_S2_"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8380   # size = 48
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView6OnCharEi"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8430   # size = 48
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView13OnFocusChangeEb"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8470   # size = 32
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView9OnKeyDownEjj"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a84b0   # size = 32
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView7OnKeyUpEjj"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a84f0   # size = 208
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView11OnMouseDownEjffj"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8680   # size = 160
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView9OnMouseUpEjffj"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8730   # size = 160
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView11OnMouseMoveEffj"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a88d0   # size = 96
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView12OnMouseLeaveEv"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8930   # size = 64
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView7LoadURLEPKc"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8970   # size = 384
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView8LoadFileEPKc"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8d60   # size = 64
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView6GetURLEv"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8de0   # size = 32
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView7RefreshEv"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8e20   # size = 96
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView13ShowInspectorEb"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a8e80   # size = 32
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView13HideInspectorEv"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+[[function]]
+addr = 0x1008a9780   # size = 32
+mode = "manual"
+name = "__ZN2SP16cEAWebKitWebView17SetDebugRenderingEb"
+reason = "D8: EAWebKit cortado - cEAWebKitWebView com view nula (this+0xe8) neutro"
+
+# SP::cUIManager sem views HTML
+
+[[function]]
+addr = 0x10089ff70   # size = 416
+mode = "manual"
+name = "__ZN2SP10cUIManager8ActivateEPKc"
+reason = "D8: EAWebKit cortado - cUIManager sem views HTML (overlay ImGui no lugar)"
+
+# SC::cUpdateAppMode (launcher/atualizador online + UI HTML) pulado
+
+[[function]]
+addr = 0x100cef460   # size = 5600
+mode = "manual"
+name = "__ZN2SC14cUpdateAppMode22HandleSimulationUpdateEff"
+reason = "D8: offline sem UI HTML - cUpdateAppMode (launcher/atualizador) pulado para cGameAppMode"
+
+# Preferencia de tela cheia (NSUserDefaults no original)
+
+[[function]]
+addr = 0x10004f5d0   # size = 64
+mode = "manual"
+name = "__Z17GetFullScreenModev"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+[[function]]
+addr = 0x10004f610   # size = 112
+mode = "manual"
+name = "__Z17SetFullScreenModeb"
+reason = "D8: helper de plataforma do boot sem ObjC (valores fixos, D9)"
+
+# rw::core::arena no Shutdown (tipos desregistrados por rwArenaClose antes do flush do cache)
+
+[[function]]
+addr = 0x1005c34e0   # size = 176
+mode = "manual"
+name = "__ZN2rw4core5arena5Arena12DestructNextEPNS1_13ArenaIteratorE"
+reason = "Fase 4: Arena::DestructNext tolerante a tipo rw ja desregistrado (rwArenaClose antes do cache no Shutdown)"
