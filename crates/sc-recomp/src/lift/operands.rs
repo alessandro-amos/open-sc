@@ -42,11 +42,15 @@ pub struct InsnCx<'a> {
     /// Modo `--typed` (Fase 5): expressão que substitui o endereço efetivo do operando de memória
     /// (`self + off::campo`), com o mesmo valor; `None` no emissor clássico.
     pub ea_override: Option<String>,
+    /// Modo `--typed` (Fase 5, Passo 5.3): condição já calculada a partir do `cmp`/`test`
+    /// anterior (dobrado) para `setcc`/`cmovcc`; [`InsnCx::cond`] a devolve sem ler flags.
+    /// `None` no emissor clássico.
+    pub cond_override: Option<String>,
 }
 
 impl<'a> InsnCx<'a> {
     pub fn new(prog: &'a Program, ins: &'a Instruction, emit: Flags, relax_rsp: bool, relax_rbp: bool) -> Self {
-        InsnCx { prog, ins, emit, relax_rsp, relax_rbp, out: Vec::new(), flags_read: 0, flags_written: 0, ea_declared: false, ea_override: None }
+        InsnCx { prog, ins, emit, relax_rsp, relax_rbp, out: Vec::new(), flags_read: 0, flags_written: 0, ea_declared: false, ea_override: None, cond_override: None }
     }
 
     pub fn text(&self) -> String {
@@ -274,6 +278,9 @@ impl<'a> InsnCx<'a> {
     /// só é usada como condição de `if` ou à esquerda de `?:` (precedência menor que `||`/`==`).
     pub fn cond(&mut self, cc: ConditionCode) -> Result<String> {
         use liveness::{CF, OF, PF, SF, ZF};
+        if let Some(c) = &self.cond_override {
+            return Ok(c.clone());
+        }
         let (e, f) = match cc {
             ConditionCode::o => ("of", OF),
             ConditionCode::no => ("!of", OF),

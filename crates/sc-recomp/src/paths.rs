@@ -73,6 +73,11 @@ fn module_components(module: &str) -> Vec<String> {
     }
 }
 
+/// Diretório (`/`) de um módulo (`GlassBox/GBLib`), com as mesmas regras de componente.
+pub fn module_dir(module: &str) -> String {
+    module_components(module).join("/")
+}
+
 fn with_cpp(name: String) -> String {
     if name.ends_with(".cpp") { name } else { format!("{name}.cpp") }
 }

@@ -14,6 +14,7 @@ pub mod model;
 pub mod overrides;
 pub mod par;
 pub mod paths;
+pub mod split;
 pub mod tree;
 pub mod typed;
 pub mod verify;

@@ -17,6 +17,7 @@
 use crate::annotate::{self, AnnStats, Annotations};
 use crate::emit::{self, Tool, c_string, fn_symbol};
 use crate::lift::{LiftOptions, LiftedFn, Program, lift_function};
+use crate::split::{self, SplitStats};
 use crate::typed::{self, Offsets, TypedCtx, TypedStats};
 use crate::model::{Func, Input};
 use crate::overrides::{Mode, Overrides};
@@ -41,11 +42,14 @@ pub struct EmitOptions {
     /// Fase 5 (Passo 5.2): `emit --typed` — C++ estruturado ([`typed`]), com fallback clássico
     /// por função. `None` → emissor clássico (saída byte a byte igual à de antes).
     pub typed: Option<Arc<TypedCtx>>,
+    /// Fase 5 (Passo 5.3): `emit --split-by-class` — métodos de classe nomeada em
+    /// `<Modulo>/<Classe>.cpp` ([`split`]); o resto como sem a opção.
+    pub split_by_class: bool,
 }
 
 impl Default for EmitOptions {
     fn default() -> Self {
-        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default(), annotate: None, typed: None }
+        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default(), annotate: None, typed: None, split_by_class: false }
     }
 }
 
@@ -85,6 +89,8 @@ pub struct EmitStats {
     /// Fase 5 (Passo 5.2): estatísticas do `--typed` e motivos de fallback (motivo → (funções, exemplo)).
     pub typed: TypedStats,
     pub typed_fallback: BTreeMap<String, (usize, u64)>,
+    /// Fase 5 (Passo 5.3): contagens do `--split-by-class`.
+    pub split: Option<SplitStats>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -137,7 +143,7 @@ fn render_source(
     lifted: &BTreeMap<u64, &LiftedFn>,
     jt: &BTreeMap<u64, u32>,
     trace_vcall: bool,
-    typed: Option<&BTreeMap<u64, Offsets>>,
+    typed: Option<(&BTreeMap<u64, Offsets>, &BTreeMap<u64, String>)>,
 ) -> String {
     let mode = |a: u64| ovs.get(&a).map(|o| o.mode);
     let n_manual = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Manual)).count();
@@ -161,7 +167,7 @@ fn render_source(
     let _ = writeln!(o, "// Compilar com: {CXXFLAGS_LINE} (nunca -ffast-math).");
     emit::origin_header(&mut o, funcs, &format!("levantadas: {n_lifted}, stub: {n_stub}, manual em src/manual: {n_manual}"));
     o.push_str("#include \"sc_lift_rt.h\"\n");
-    if let Some(offs) = typed {
+    if let Some((offs, _)) = typed {
         o.push_str("#include \"sc_typed_rt.h\"\n\n");
         let mut all = Offsets::new();
         for f in funcs {
@@ -203,7 +209,16 @@ fn render_source(
                 o.push_str(&verify::emit_stub_line(f.addr));
                 o.push('\n');
             }
-            None => o.push_str(&lifted[&f.addr].code),
+            None => match typed.and_then(|t| t.1.get(&f.addr)) {
+                // `--typed`: função que caiu no emissor clássico, byte a byte; fora do clang-format
+                Some(why) => {
+                    let _ = writeln!(o, "// emissor clássico (fallback do --typed: {}), fora do clang-format:", annotate::clean(why));
+                    o.push_str("// clang-format off\n");
+                    o.push_str(&lifted[&f.addr].code);
+                    o.push_str("// clang-format on\n");
+                }
+                None => o.push_str(&lifted[&f.addr].code),
+            },
         }
     }
     o
@@ -245,6 +260,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let mut typed_st = TypedStats::default();
     let mut typed_fb: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let mut offsets: BTreeMap<u64, Offsets> = BTreeMap::new();
+    let mut fb_fns: BTreeMap<u64, String> = BTreeMap::new();
     for (a, r) in todo.iter().zip(results) {
         match r {
             Ok((f, s, t)) => {
@@ -253,6 +269,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
                     typed_st.add(&ts);
                     if let Some(why) = fb {
                         typed_fb.entry(typed::reason_key(&why)).or_insert((0, *a)).0 += 1;
+                        fb_fns.insert(*a, typed::reason_key(&why));
                     }
                     if !offs.is_empty() {
                         offsets.insert(*a, offs);
@@ -274,8 +291,14 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let t1 = Instant::now();
     let by_addr: BTreeMap<u64, &LiftedFn> = fns.iter().map(|f| (f.addr, f)).collect();
     let jt = inp.jump_tables_per_func();
-    let groups: Vec<(String, Vec<&Func>)> = emit::group_sources(inp).into_iter().collect();
-    let rendered = par::map(&groups, jobs, |(_, funcs)| render_source(funcs, ovs, &by_addr, &jt, opts.lift.trace_vcall, opts.typed.as_ref().map(|_| &offsets)));
+    let (groups, split_st) = if opts.split_by_class {
+        let (g, s) = split::group_sources_by_class(inp, opts.annotate.as_deref());
+        (g, Some(s))
+    } else {
+        (emit::group_sources(inp), None)
+    };
+    let groups: Vec<(String, Vec<&Func>)> = groups.into_iter().collect();
+    let rendered = par::map(&groups, jobs, |(_, funcs)| render_source(funcs, ovs, &by_addr, &jt, opts.lift.trace_vcall, opts.typed.as_ref().map(|_| (&offsets, &fb_fns))));
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     for ((path, _), text) in groups.iter().zip(rendered) {
         files.insert(path.clone(), text);
@@ -298,6 +321,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
         ann: ann_st,
         typed: typed_st,
         typed_fallback: typed_fb,
+        split: split_st,
         ..EmitStats::default()
     };
     for f in &fns {

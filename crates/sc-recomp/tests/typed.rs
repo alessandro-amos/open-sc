@@ -3,7 +3,9 @@
 //! - D1: árvore `--typed` idêntica com 1 e 4 threads;
 //! - sem `--typed` a árvore é a mesma de sempre (o clássico não muda);
 //! - o `.cpp` estruturado compila com as flags do código gerado (`-Wall -Wextra -Wpedantic -Werror`);
-//! - `sc::jcc_*` sobre `sc_ucomiss` executado de verdade: NaN não ordenado (ZF=PF=CF=1).
+//! - `sc::jcc_*` sobre `sc_ucomiss` executado de verdade: NaN não ordenado (ZF=PF=CF=1);
+//! - Passo 5.3 `--split-by-class`: métodos em `<Modulo>/<Classe>.cpp` (ctor → getters → demais),
+//!   templates `eastl::` no arquivo do módulo, D1, `dispatch_table.cpp` idêntico, `-Werror`.
 
 use sc_recomp::annotate::{self, Annotations};
 use sc_recomp::game::{self, EmitOptions};
@@ -153,12 +155,15 @@ fn typed_deterministico_compila_e_nao_muda_o_classico() {
     assert!(t.contains("namespace sc_off::GB_cFoo { // GB::cFoo\n    constexpr uint32_t vptr = 0x0;\n    constexpr uint32_t mnPending = 0x10;\n    constexpr uint32_t mnCount = 0x14;\n}\n"), "{t}");
     assert!(t.contains("// [5.1] assinatura: GB::cFoo::Update()\n"), "{t}");
     // `je` para o epílogo (≤ 8 instruções, sem call) → early return duplicado
-    assert!(t.contains("    if (sc::field_get<uint32_t>(self, off::mnPending) == 0u) {\n        ctx->rsp += 0x8ull;\n"), "{t}");
-    assert!(t.contains("    ctx->rax = sc::field_get<uint64_t>(self, off::vptr);\n"), "vptr implícito: {t}");
-    assert!(t.contains("    ctx->rcx = static_cast<uint32_t>(ctx->rcx) + static_cast<uint32_t>(ctx->rax);\n"), "{t}");
-    assert!(t.contains("sc::vcall(ctx, ctx->rax, 0x18ull, 0x1018ull); // slot +0x18\n"), "{t}");
-    assert!(t.contains("sc::field_set<uint32_t>(self, off::mnCount, static_cast<uint32_t>(ctx->rax));\n"), "{t}");
-    assert!(t.contains("    while (static_cast<uint32_t>(ctx->rax) < static_cast<uint32_t>(ctx->rdi)) {\n"), "{t}");
+    assert!(t.contains("    if (sc::field_get<uint32_t>(self, off::mnPending) == 0u) {\n        rsp += 0x8ull;\n        sc::pop(ctx, rbx, rbp);\n"), "{t}");
+    // Passo 5.3: aliases de registradores e push/pop agrupados
+    assert!(t.contains("    uint64_t &rax = ctx->rax, &rbx = ctx->rbx, &rsp = ctx->rsp, &rbp = ctx->rbp, &rdi = ctx->rdi; // registradores guest"), "{t}");
+    assert!(t.contains("    sc::push(ctx, rbx, rax);\n"), "{t}");
+    assert!(t.contains("    rax = sc::field_get<uint64_t>(self, off::vptr);\n"), "vptr implícito: {t}");
+    assert!(t.contains("    rcx = static_cast<uint32_t>(rcx) + static_cast<uint32_t>(rax);\n"), "{t}");
+    assert!(t.contains("sc::vcall(ctx, rax, 0x18ull, 0x1018ull); // slot +0x18\n"), "{t}");
+    assert!(t.contains("sc::field_set<uint32_t>(self, off::mnCount, static_cast<uint32_t>(rax));\n"), "{t}");
+    assert!(t.contains("    while (static_cast<uint32_t>(rax) < static_cast<uint32_t>(rdi)) {\n"), "{t}");
     // jne + jp: o primeiro dobra (ZF), o segundo lê PF do mesmo ucomiss → flags vivas, nada dobrado
     assert!(t.contains("sc_ucomiss(sc_xf32(ctx->xmm[0], 0), sc_xf32(ctx->xmm[1], 0), ctx->mxcsr)"), "{t}");
     assert!(!t.lines().any(|l| !l.trim_start().starts_with("//") && l.contains("goto ")), "{t}");
@@ -236,4 +241,95 @@ int main() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let r = Command::new(&exe).output().unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stdout));
+}
+
+const F_TPL: u64 = TEXT + 0x78; // eastl::vector<int>::clear() (desalinhada)
+const CLASS_FILE: &str = "GlassBox/GBApp/GB_cFoo.cpp";
+
+fn split_inputs() -> (Input, Program, overrides::Overrides) {
+    let names: [(u64, &str); 4] = [
+        (F_UPD, "__ZN2GB4cFoo6UpdateEv"),
+        (F_LOOP, "__ZN2GB4cFooC2Ev"),
+        (F_FP, "__ZNK2GB4cFoo8GetCountEv"),
+        (F_TPL, "__ZN5eastl6vectorIiNS_9allocatorEE5clearEv"),
+    ];
+    let src = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBApp/source/GBFoo.cpp".to_string();
+    let funcs: BTreeMap<u64, Func> = names
+        .iter()
+        .map(|&(a, n)| (a, Func { addr: a, size: 0x8, name: n.into(), source_path: src.clone(), module: "GlassBox/GBApp".into(), aligned16: a & 0xF == 0 }))
+        .collect();
+    let inp = Input {
+        meta: Meta {
+            image_base: 0x1_0000_0000,
+            text_vmaddr: TEXT,
+            text_size: 0x80,
+            functions: Some(4),
+            unaligned_functions: Some(1),
+            jump_tables: Some(0),
+            imports: Some(0),
+            binary_sha256: "00".repeat(32),
+        },
+        funcs,
+        jump_tables: BTreeMap::new(),
+        imports: 0,
+    };
+    let mut c = code();
+    c[0x78] = 0xC3; // ret
+    let prog = Program::synthetic(TEXT, c, &names, vec![]);
+    let ovs = overrides::validate(&overrides::parse_str("").unwrap(), &inp.funcs).unwrap();
+    (inp, prog, ovs)
+}
+
+#[test]
+fn split_by_class_arquivos_ordem_d1_e_compila() {
+    let (inp, prog, ovs) = split_inputs();
+    let ann = annotations();
+    let o = |jobs, split| EmitOptions { split_by_class: split, ..opts(jobs, Some(ann.clone()), true) };
+    let base = game::generate(&inp, &prog, &ovs, &o(1, false)).unwrap();
+    let s1 = game::generate(&inp, &prog, &ovs, &o(1, true)).unwrap();
+    let s4 = game::generate(&inp, &prog, &ovs, &o(4, true)).unwrap();
+    assert_eq!(s1.files, s4.files, "D1: --split-by-class com 4 threads ≠ com 1");
+    let st = s1.stats.split.clone().unwrap();
+    assert_eq!((st.classes, st.class_files, st.class_funcs, st.module_files, st.module_funcs), (1, 1, 3, 1, 1), "{st:?}");
+    // dispatch_table / oracle_overrides iguais; sources.cmake com os dois .cpp
+    assert_eq!(s1.files["dispatch_table.cpp"], base.files["dispatch_table.cpp"]);
+    assert_eq!(s1.files["oracle_overrides.cpp"], base.files["oracle_overrides.cpp"]);
+    let cm = &s1.files["sources.cmake"];
+    assert!(cm.contains(CLASS_FILE) && cm.contains(FILE), "{cm}");
+    assert_eq!(s1.report.lifted, base.report.lifted);
+    // classe: ctor → getter → demais; template eastl fica no arquivo da fonte original
+    let c = &s1.files[CLASS_FILE];
+    let pos = |a: u64| c.find(&format!("extern \"C\" void sc_fn_{a:x}(CpuCtx *ctx) {{")).unwrap_or_else(|| panic!("{a:#x} fora de {CLASS_FILE}:\n{c}"));
+    assert!(pos(F_LOOP) < pos(F_FP) && pos(F_FP) < pos(F_UPD), "{c}");
+    let m = &s1.files[FILE];
+    assert!(m.contains(&format!("extern \"C\" void sc_fn_{F_TPL:x}(CpuCtx *ctx) {{")), "{m}");
+    assert!(!m.contains(&format!("extern \"C\" void sc_fn_{F_UPD:x}(CpuCtx *ctx) {{")), "{m}");
+    // cada função definida uma vez, com o mesmo corpo do --typed sem split
+    for a in [F_UPD, F_LOOP, F_FP, F_TPL] {
+        let head = format!("extern \"C\" void sc_fn_{a:x}(CpuCtx *ctx) {{");
+        let body = |t: &str| t.find(&head).map(|i| t[i..].split("\n}\n").next().unwrap().to_string());
+        let b0 = base.files.values().find_map(|t| body(t)).unwrap();
+        let n = s1.files.values().filter(|t| t.contains(&head)).count();
+        assert_eq!(n, 1, "{a:#x}");
+        assert_eq!(s1.files.values().find_map(|t| body(t)).unwrap(), b0, "{a:#x}");
+    }
+    if !clang() {
+        eprintln!("clang++ ausente; pulando compilação");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sc-typed-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in [("split_class.cpp", c), ("split_module.cpp", m)] {
+        let src = dir.join(name);
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new("clang++")
+            .args(["-std=c++20", "-O2", "-fsyntax-only", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-DSC_TSO=1"])
+            .args(["-Wall", "-Wextra", "-Wpedantic", "-Werror"])
+            .arg("-I")
+            .arg(inc())
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    }
 }

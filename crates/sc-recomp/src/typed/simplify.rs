@@ -668,7 +668,12 @@ fn try_inline(v: &mut [String], i: usize, d: &Def) -> bool {
             let j = last;
             let between_pure = (i + 1..j).all(|k| parse_def(&v[k]).is_some_and(|x| classify(&x.expr) == Kind::Pure));
             let (loads, stores, ctx_call) = mem_ops(&v[j]);
-            let line_ok = if is_store_stmt(&v[j]) {
+            // `cmovcc r, [m]`: a carga acontece sempre no x86; dentro de `c ? s : d` ela ficaria
+            // condicional (Passo 5.3: corrigido — o temporário `s` fica e a carga continua antes).
+            let ternary = tokenize(&v[j]).iter().any(|t| matches!(t, Tok::Punct(p) if p == "?"));
+            let line_ok = if ternary {
+                false
+            } else if is_store_stmt(&v[j]) {
                 // o próprio store/push consome o valor: nenhuma outra carga na linha
                 loads == 0 && stores == 1
             } else {
@@ -731,7 +736,7 @@ fn cleanup_once(s: &str) -> Option<String> {
             && let Some((ty2, inner2, end2)) = parse_cast_at(inner_t, 0)
             && end2 == inner_t.len()
             && ty2 == format!("u{ty}")
-            && inner2.strip_prefix("ctx->").is_some_and(|f| GPRS.contains(&f))
+            && (inner2.strip_prefix("ctx->").is_some_and(|f| GPRS.contains(&f)) || inner2 == "self")
         {
             return Some(format!("{}static_cast<{ty}>({inner2}){}", &s[..at], &s[end..]));
         }

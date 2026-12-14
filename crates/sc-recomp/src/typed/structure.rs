@@ -945,6 +945,48 @@ fn collect_gotos(v: &[Stmt], s: &mut BTreeSet<usize>) {
     }
 }
 
+fn indent_of(l: &str) -> usize {
+    l.len() - l.trim_start_matches(' ').len()
+}
+
+/// `L_x:` seguido de bloco `{ // insn ... }` → `L_x: { // insn` com o bloco no nível do rótulo
+/// (forma canônica do clang-format; só espaço em branco muda).
+pub fn merge_label_blocks(out: &mut Vec<String>) {
+    let mut i = 0;
+    while i + 1 < out.len() {
+        let t = out[i].trim();
+        let is_label = t.starts_with("L_") && t.ends_with(':') && !t.contains(' ');
+        let nt = out[i + 1].trim_start();
+        if !(is_label && (nt.starts_with("{ //") || nt == "{")) {
+            i += 1;
+            continue;
+        }
+        let li = indent_of(&out[i]);
+        let bi = indent_of(&out[i + 1]);
+        let close = format!("{}}}", " ".repeat(bi));
+        let Some(j) = (i + 2..out.len()).find(|&k| out[k] == close) else {
+            i += 1;
+            continue;
+        };
+        // `L: { ... }` seguido de `break;`/`continue;` o clang-format junta em `} break;`: aí o
+        // rótulo leva o statement nulo (`L:;`) e o bloco fica como está
+        let nx = out.get(j + 1).map(|l| l.trim()).unwrap_or("");
+        if nx == "break;" || nx == "continue;" {
+            out[i].push(';');
+            i += 1;
+            continue;
+        }
+        let dd = bi.saturating_sub(li);
+        out[i] = format!("{}{} {}", " ".repeat(li), t, nt);
+        for k in i + 2..=j {
+            let n = indent_of(&out[k]).min(dd);
+            out[k] = out[k][n..].to_string();
+        }
+        out.remove(i + 1);
+        i += 1;
+    }
+}
+
 fn ends_in_exit(g: &Graph, v: &[Stmt]) -> bool {
     match v.last() {
         Some(Stmt::Exit { .. } | Stmt::Inline(_)) => true,
@@ -977,6 +1019,7 @@ impl<'g> Renderer<'g> {
                 }
             }
         }
+        merge_label_blocks(&mut self.out);
         (self.out, self.stats)
     }
 
@@ -1118,7 +1161,11 @@ impl<'g> Renderer<'g> {
                     self.push(d, &format!("switch ({sel}) {{"));
                     for (idx, body) in arms {
                         let labels: Vec<String> = idx.iter().map(|&i| format!("case 0x{:x}:", keys[i])).collect();
-                        let head = labels.join(" ");
+                        // um rótulo por linha (estilo clang-format); o último leva o corpo
+                        for l in &labels[..labels.len() - 1] {
+                            self.push(d, l);
+                        }
+                        let head = labels.last().cloned().unwrap_or_default();
                         if let Some(one) = self.one_liner(body) {
                             self.count_jump(body);
                             self.push(d, &format!("{head} {one}"));

@@ -47,6 +47,8 @@ pub struct TypedCtx {
     pub fields: Vec<BTreeMap<i64, String>>,
     /// Só funções em `[lo, hi)` saem estruturadas (bissecção); as demais, clássicas.
     pub range: Option<(u64, u64)>,
+    /// Passo 5.3: aliases `uint64_t &rax = ctx->rax;` (corpo sem `ctx->` repetido).
+    pub alias_regs: bool,
 }
 
 const CPP_KEYWORDS: &[&str] = &[
@@ -125,7 +127,7 @@ impl TypedCtx {
                 fields.push(m);
             }
         }
-        TypedCtx { ann, ns, fields, range }
+        TypedCtx { ann, ns, fields, range, alias_regs: true }
     }
 }
 
@@ -137,6 +139,21 @@ pub struct TypedStats {
     /// `cmp`/`test` (inteiros) e `ucomis*`/`comis*` dobrados na condição do salto.
     pub folded_int: usize,
     pub folded_fp: usize,
+    /// Passo 5.3: `cmp`/`test`/`ucomis*` dobrados na condição do `setcc`/`cmovcc` seguinte, e o total
+    /// de `setcc`/`cmovcc` nas funções estruturadas.
+    pub folded_setcc: usize,
+    pub folded_cmov: usize,
+    pub setcc_total: usize,
+    pub cmov_total: usize,
+    /// Passo 5.3: `push`/`pop` consecutivos agrupados em `sc::push/pop(ctx, ...)` (linhas removidas)
+    /// e funções com aliases `uint64_t &rax = ctx->rax` (com o total de registradores).
+    pub pushpop_groups: usize,
+    pub pushpop_lines_saved: usize,
+    pub alias_fns: usize,
+    pub alias_regs: usize,
+    pub self_reads: usize,
+    /// Passo 5.3: `cmp`/`test` não dobrados com flags em forma legível (`zf = a == b;`).
+    pub readable_flags: usize,
     /// Acessos `sc::field_get/field_set` e quantos usam constante nomeada (`--renames`).
     pub field_get: usize,
     pub field_set: usize,
@@ -161,6 +178,16 @@ impl TypedStats {
         self.st.add(&o.st);
         self.folded_int += o.folded_int;
         self.folded_fp += o.folded_fp;
+        self.folded_setcc += o.folded_setcc;
+        self.folded_cmov += o.folded_cmov;
+        self.setcc_total += o.setcc_total;
+        self.cmov_total += o.cmov_total;
+        self.pushpop_groups += o.pushpop_groups;
+        self.pushpop_lines_saved += o.pushpop_lines_saved;
+        self.alias_fns += o.alias_fns;
+        self.alias_regs += o.alias_regs;
+        self.self_reads += o.self_reads;
+        self.readable_flags += o.readable_flags;
         self.field_get += o.field_get;
         self.field_set += o.field_set;
         self.field_off_named += o.field_off_named;
@@ -236,6 +263,10 @@ struct TEm<'a> {
     folded: BTreeSet<u64>,
     /// Condição (verdadeira, negada) pronta para o `jcc` do bloco.
     pending: Option<(String, String)>,
+    /// Passo 5.3: `cmp`/`test`/`ucomis*` em `p` dobrado no `setcc`/`cmovcc` em `q` (p → q).
+    cc_fold: BTreeMap<u64, u64>,
+    /// Condição verdadeira pronta para o `setcc`/`cmovcc` em `q`.
+    cc_pending: BTreeMap<u64, String>,
     jt_tgt: BTreeSet<u64>,
     st: TypedStats,
 }
@@ -259,6 +290,30 @@ fn cc_name(cc: ConditionCode) -> &'static str {
         ConditionCode::le => "le",
         ConditionCode::g => "g",
         ConditionCode::None => "none",
+    }
+}
+
+/// Código de condição com o predicado negado (`jcc` ↔ `jncc`).
+pub fn inverse_cc(cc: ConditionCode) -> ConditionCode {
+    use ConditionCode as C;
+    match cc {
+        C::o => C::no,
+        C::no => C::o,
+        C::b => C::ae,
+        C::ae => C::b,
+        C::e => C::ne,
+        C::ne => C::e,
+        C::be => C::a,
+        C::a => C::be,
+        C::s => C::ns,
+        C::ns => C::s,
+        C::p => C::np,
+        C::np => C::p,
+        C::l => C::ge,
+        C::ge => C::l,
+        C::le => C::g,
+        C::g => C::le,
+        C::None => C::None,
     }
 }
 
@@ -379,7 +434,245 @@ fn is_decl(l: &str) -> bool {
     TYPES.contains(&w) || simplify::parse_def(l).is_some()
 }
 
+/// `Some(false)` para `setcc`, `Some(true)` para `cmovcc` (inteiros).
+fn setcc_cmov(ins: &Instruction) -> Option<bool> {
+    if ins.condition_code() == ConditionCode::None {
+        return None;
+    }
+    let m = format!("{:?}", ins.mnemonic());
+    if m.starts_with("Set") {
+        Some(false)
+    } else if m.starts_with("Cmov") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+const GPR64: [Register; 16] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::RBX,
+    Register::RSP,
+    Register::RBP,
+    Register::RSI,
+    Register::RDI,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+    Register::R12,
+    Register::R13,
+    Register::R14,
+    Register::R15,
+];
+
+/// Ocorrências de `ctx-><f>` (campo inteiro, não prefixo de outro nome) em `l`: (início, fim).
+fn ctx_field_spans(l: &str, f: &str) -> Vec<(usize, usize)> {
+    let pat = format!("ctx->{f}");
+    let b = l.as_bytes();
+    let mut v = Vec::new();
+    let mut from = 0;
+    while let Some(k) = l[from..].find(&pat) {
+        let st = from + k;
+        let en = st + pat.len();
+        from = en;
+        let before_ok = st == 0 || !(b[st - 1].is_ascii_alphanumeric() || b[st - 1] == b'_' || b[st - 1] == b'>' || b[st - 1] == b'.');
+        let after_ok = en == b.len() || !(b[en].is_ascii_alphanumeric() || b[en] == b'_');
+        if before_ok && after_ok {
+            v.push((st, en));
+        }
+    }
+    v
+}
+
+/// O span `(st, en)` de `ctx->f` é escrito (`=`, `op=`, `++`, `--`)?
+fn span_is_write(l: &str, st: usize, en: usize) -> bool {
+    let after = l[en..].trim_start();
+    let before = l[..st].trim_end();
+    let assign = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| after.starts_with(op) && !after.starts_with("=="));
+    assign || after.starts_with("++") || after.starts_with("--") || before.ends_with("++") || before.ends_with("--") || before.ends_with('&')
+}
+
+/// Linha com chamada que recebe `ctx` (pode escrever qualquer registrador), exceto `sc_img(ctx, ..)`.
+fn has_ctx_call(l: &str) -> bool {
+    let t = simplify::tokenize(l);
+    t.iter().enumerate().any(|(i, tok)| {
+        *tok == simplify::Tok::Ident("ctx".into())
+            && !matches!(t.get(i + 1), Some(simplify::Tok::Punct(p)) if p == "->")
+            && !(i >= 2 && t[i - 2] == simplify::Tok::Ident("sc_img".into()))
+    })
+}
+
+/// Substitui leituras de `ctx-><f>` por `self` nas linhas de **uma** instrução, enquanto `f` contém
+/// o `this` provado: para de substituir `f` depois da linha que o escreve e para tudo depois de
+/// uma chamada com `ctx` (a linha da chamada avalia os argumentos antes). Devolve as trocas.
+pub fn self_subst_lines(lines: &mut [String], fields: &[&str]) -> usize {
+    let mut live: Vec<&str> = fields.to_vec();
+    let mut n = 0;
+    for l in lines.iter_mut() {
+        if live.is_empty() {
+            break;
+        }
+        if l.starts_with('#') || l.contains('{') || l.contains('}') {
+            break;
+        }
+        let mut written = Vec::new();
+        for &f in &live {
+            let spans = ctx_field_spans(l, f);
+            if spans.is_empty() {
+                continue;
+            }
+            let mut out = String::with_capacity(l.len());
+            let mut last = 0;
+            for (st, en) in spans {
+                out.push_str(&l[last..st]);
+                if span_is_write(l, st, en) {
+                    out.push_str(&l[st..en]);
+                    written.push(f);
+                } else {
+                    out.push_str("self");
+                    n += 1;
+                }
+                last = en;
+            }
+            out.push_str(&l[last..]);
+            *l = out;
+        }
+        if has_ctx_call(l) {
+            break;
+        }
+        live.retain(|f| !written.contains(f));
+    }
+    n
+}
+
+/// Linhas `push`/`pop` de um registrador inteiro: (tso, push?, operando).
+fn pushpop_line(l: &str) -> Option<(bool, bool, String)> {
+    let gpr_ok = |f: &str| f != "rsp" && GPR64.iter().any(|r| InsnCx::gpr_field(*r) == Some(f));
+    for (pre, tso) in [("sc_push64_stack(ctx, ", false), ("sc_push64(ctx, ", true)] {
+        if let Some(v) = l.strip_prefix(pre).and_then(|r| r.strip_suffix(");")) {
+            let ok = v == "self" || v.strip_prefix("ctx->").is_some_and(gpr_ok);
+            return ok.then(|| (tso, true, v.to_string()));
+        }
+    }
+    let r = l.strip_prefix("ctx->")?;
+    let (f, rhs) = r.split_once(" = ")?;
+    if !gpr_ok(f) {
+        return None;
+    }
+    match rhs {
+        "sc_pop64_stack(ctx);" => Some((false, false, format!("ctx->{f}"))),
+        "sc_pop64(ctx);" => Some((true, false, format!("ctx->{f}"))),
+        _ => None,
+    }
+}
+
+/// `push a; push b; ...` / `pop a; pop b; ...` consecutivos (2+) → `sc::push(ctx, a, b)` /
+/// `sc::pop(ctx, a, b)` (`sc_typed_rt.h`: mesmas chamadas, na mesma ordem; nenhum operando é `rsp`
+/// e os valores empurrados são registradores, que `push` não altera). Devolve (grupos, linhas a menos).
+pub fn group_pushpop(v: &mut Vec<String>) -> (usize, usize) {
+    let mut out: Vec<String> = Vec::with_capacity(v.len());
+    let (mut groups, mut saved) = (0, 0);
+    let mut i = 0;
+    while i < v.len() {
+        let Some((tso, push, op)) = pushpop_line(&v[i]) else {
+            out.push(std::mem::take(&mut v[i]));
+            i += 1;
+            continue;
+        };
+        let mut ops = vec![op];
+        let mut j = i + 1;
+        while j < v.len()
+            && let Some((t2, p2, o2)) = pushpop_line(&v[j])
+            && t2 == tso
+            && p2 == push
+        {
+            ops.push(o2);
+            j += 1;
+        }
+        if ops.len() >= 2 {
+            groups += 1;
+            saved += ops.len() - 1;
+            let name = match (push, tso) {
+                (true, false) => "sc::push",
+                (true, true) => "sc::push_tso",
+                (false, false) => "sc::pop",
+                (false, true) => "sc::pop_tso",
+            };
+            out.push(format!("{name}(ctx, {});", ops.join(", ")));
+        } else {
+            out.push(std::mem::take(&mut v[i]));
+        }
+        i = j;
+    }
+    *v = out;
+    (groups, saved)
+}
+
+/// Aliases de registradores (`uint64_t &rax = ctx->rax;`): troca `ctx-><gpr>` por `<gpr>` em
+/// `lines` (fora de comentários `//`) e devolve os registradores usados, na ordem do `CpuCtx`.
+/// Uma referência ao campo do `CpuCtx` é o mesmo objeto: leitura/escrita idênticas.
+pub fn alias_regs(lines: &mut [String]) -> Vec<&'static str> {
+    let names: Vec<&'static str> = GPR64.iter().map(|r| InsnCx::gpr_field(*r).unwrap()).collect();
+    let mut used = vec![false; names.len()];
+    for l in lines.iter_mut() {
+        if !l.contains("ctx->") {
+            continue;
+        }
+        let (code, cmt) = match l.find("//") {
+            Some(k) => l.split_at(k),
+            None => (l.as_str(), ""),
+        };
+        let mut code = code.to_string();
+        let mut changed = false;
+        for (k, f) in names.iter().enumerate() {
+            let spans = ctx_field_spans(&code, f);
+            if spans.is_empty() {
+                continue;
+            }
+            used[k] = true;
+            changed = true;
+            let mut o = String::with_capacity(code.len());
+            let mut last = 0;
+            for (st, en) in spans {
+                o.push_str(&code[last..st]);
+                o.push_str(f);
+                last = en;
+            }
+            o.push_str(&code[last..]);
+            code = o;
+        }
+        if changed {
+            *l = format!("{code}{cmt}");
+        }
+    }
+    names.iter().zip(used).filter(|x| x.1).map(|x| *x.0).collect()
+}
+
 impl<'a> TEm<'a> {
+    /// Campos (`rbx`...) que contêm o `this` provado antes da instrução em `a`.
+    fn this_fields(&self, a: u64) -> Vec<&'static str> {
+        let bits = self.this_bits(a);
+        if bits == 0 {
+            return vec![];
+        }
+        GPR64.iter().filter(|r| annotate::reg_bit(**r) & bits != 0).filter_map(|r| InsnCx::gpr_field(*r)).collect()
+    }
+
+    /// Expressão (só leitura) de um operando da instrução em `a`, com o `this` provado → `self`.
+    fn self_subst(&mut self, a: u64, e: &str) -> String {
+        let f = self.this_fields(a);
+        if f.is_empty() {
+            return e.to_string();
+        }
+        let mut v = vec![e.to_string()];
+        let n = self_subst_lines(&mut v, &f);
+        self.st.self_reads += n;
+        v.pop().unwrap()
+    }
+
     fn relax(&self) -> (bool, bool) {
         let o = &self.em.opts;
         (o.stack_relax && self.em.safety.relax_rsp(), o.stack_relax && self.em.safety.relax_rbp())
@@ -427,27 +720,94 @@ impl<'a> TEm<'a> {
     }
 
     /// `cmp`/`test`/`ucomis*` em `p` dobrável no `jcc` (cc) seguinte: (verdadeira, negada).
-    fn fold_cond(&mut self, p: u64, cc: ConditionCode) -> Option<(String, String)> {
+    /// Operandos de `cmp`/`test` em `p` como expressões `uintN_t` legíveis (campos/`self`):
+    /// (largura, a, b, imediato truncado, mesmo registrador/mesma expressão).
+    fn cmp_operands(&mut self, p: u64) -> Option<(usize, String, String, Option<u64>, bool)> {
+        let ins = self.cfg.insns.get(&p)?;
+        let mut cx = self.cx(ins, 0);
+        let w = cx.width(0);
+        if !(w == 1 || w == 2 || w == 4 || w == 8) || ins.op_count() != 2 {
+            return None;
+        }
+        let a = cx.rd(0, w).ok()?;
+        let b = cx.rd(1, w).ok()?;
+        let a = simplify::cleanup(&simplify::field_sugar(&subst_ea(&cx.out, &a)?).0);
+        let b = simplify::cleanup(&simplify::field_sugar(&subst_ea(&cx.out, &b)?).0);
+        let imm = match ins.op_kind(1) {
+            OpKind::Register | OpKind::Memory => None,
+            _ => Some(if w == 8 { ins.immediate(1) } else { ins.immediate(1) & ((1u64 << (w * 8)) - 1) }),
+        };
+        let a = self.self_subst(p, &a);
+        let b = self.self_subst(p, &b);
+        let same = (ins.op_kind(0) == OpKind::Register && ins.op_kind(1) == OpKind::Register && ins.op0_register() == ins.op1_register()) || a == b;
+        Some((w, a, b, imm, same))
+    }
+
+    /// Passo 5.3: flags de `cmp`/`test` (não dobrados) em forma legível, quando só ZF/CF/SF (cmp) ou
+    /// ZF/SF/CF/OF (test) estão vivas: `zf = a == b;`, `cf = a < b;`, `zf = (a & b) == 0;`,
+    /// `sf = static_cast<intN_t>(a & b) < 0;`, `cf = false;`. Com operando em memória, só uma flag
+    /// (a carga não é duplicada). `None` → forma exata `sc_flags_*`.
+    fn readable_flags(&mut self, a: u64, flags: liveness::Flags) -> Option<Vec<String>> {
+        use liveness::{CF, OF, SF, ZF};
+        let ins = &self.cfg.insns[&a];
+        let test = match ins.mnemonic() {
+            Mnemonic::Cmp => false,
+            Mnemonic::Test => true,
+            _ => return None,
+        };
+        if ins.has_lock_prefix() || flags == 0 || self.em.jt_capture.contains_key(&a) {
+            return None;
+        }
+        let allowed = if test { ZF | SF | CF | OF } else { ZF | CF | SF };
+        if flags & !allowed != 0 {
+            return None;
+        }
+        let mem = (0..ins.op_count()).any(|k| ins.op_kind(k) == OpKind::Memory);
+        if mem && flags.count_ones() > 1 {
+            return None;
+        }
+        let (w, x, y, imm, same) = self.cmp_operands(a)?;
+        let st = format!("int{}_t", w * 8);
+        let bu = imm.map(|v| ulit(v, w)).unwrap_or_else(|| y.clone());
+        let mut v = Vec::new();
+        for (b, n) in [(CF, "cf"), (ZF, "zf"), (SF, "sf"), (OF, "of")] {
+            if flags & b == 0 {
+                continue;
+            }
+            let e = if test {
+                let r = if same { x.clone() } else { format!("({x} & {bu})") };
+                match n {
+                    "zf" => format!("{r} == 0"),
+                    "sf" => format!("{} < 0", simplify::cleanup(&format!("static_cast<{st}>({r})"))),
+                    _ => "false".into(),
+                }
+            } else {
+                match n {
+                    "zf" if same => "true".into(),
+                    "zf" => format!("{x} == {bu}"),
+                    "cf" if same || imm == Some(0) => "false".into(),
+                    "cf" => format!("{x} < {bu}"),
+                    "sf" if imm == Some(0) => format!("{} < 0", simplify::cleanup(&format!("static_cast<{st}>({x})"))),
+                    _ => return None,
+                }
+            };
+            v.push(format!("{n} = {e};"));
+        }
+        self.st.readable_flags += 1;
+        self.em.flags_used |= flags;
+        Some(v)
+    }
+
+    /// `count`: contabiliza em `folded_int`/`folded_fp` (dobramento no `jcc`).
+    fn fold_cond(&mut self, p: u64, cc: ConditionCode, count: bool) -> Option<(String, String)> {
+        let c = count as usize;
         let ins = self.cfg.insns.get(&p)?;
         let m = ins.mnemonic();
         match m {
             Mnemonic::Cmp | Mnemonic::Test => {
-                let mut cx = self.cx(ins, 0);
-                let w = cx.width(0);
-                if !(w == 1 || w == 2 || w == 4 || w == 8) || ins.op_count() != 2 {
-                    return None;
-                }
-                let a = cx.rd(0, w).ok()?;
-                let b = cx.rd(1, w).ok()?;
-                let a = simplify::cleanup(&simplify::field_sugar(&subst_ea(&cx.out, &a)?).0);
-                let b = simplify::cleanup(&simplify::field_sugar(&subst_ea(&cx.out, &b)?).0);
-                let imm = match ins.op_kind(1) {
-                    OpKind::Register | OpKind::Memory => None,
-                    _ => Some(if w == 8 { ins.immediate(1) } else { ins.immediate(1) & ((1u64 << (w * 8)) - 1) }),
-                };
-                let same = ins.op_kind(0) == OpKind::Register && ins.op_kind(1) == OpKind::Register && ins.op0_register() == ins.op1_register();
+                let (w, a, b, imm, same) = self.cmp_operands(p)?;
                 if let Some(r) = int_cond(m == Mnemonic::Test, cc, w, &a, &b, imm, same) {
-                    self.st.folded_int += 1;
+                    self.st.folded_int += c;
                     return Some(r);
                 }
                 // predicado exato sobre as flags calculadas como no clássico
@@ -458,7 +818,7 @@ impl<'a> TEm<'a> {
                 } else {
                     format!("sc_flags_sub{n}({a}, {b})")
                 };
-                self.st.folded_int += 1;
+                self.st.folded_int += c;
                 let e = format!("sc::jcc_{}({fl})", cc_name(cc));
                 Some((e.clone(), format!("!{e}")))
             }
@@ -475,7 +835,7 @@ impl<'a> TEm<'a> {
                     }
                 }
                 let fl = simplify::cleanup(&simplify::field_sugar(&subst_ea(&pre, &fl?)?).0);
-                self.st.folded_fp += 1;
+                self.st.folded_fp += c;
                 let e = format!("sc::jcc_{}({fl})", cc_name(cc));
                 Some((e.clone(), format!("!{e}")))
             }
@@ -571,14 +931,43 @@ impl<'a> TEm<'a> {
         {
             return Ok(vec![format!("ctx->{f} = self;")]);
         }
+        if let Some(v) = self.readable_flags(a, flags) {
+            return Ok(v);
+        }
         let mut cx = self.cx(ins, flags);
+        let sc = setcc_cmov(ins);
+        match sc {
+            Some(true) => self.st.cmov_total += 1,
+            Some(false) => self.st.setcc_total += 1,
+            None => {}
+        }
+        cx.cond_override = self.cc_pending.remove(&a);
         if let Some(&(site, idx)) = self.em.jt_capture.get(&a) {
             cx.line(format!("jt_idx_{site:x} = ctx->{};", InsnCx::gpr_field(idx).unwrap()));
         }
         lemit::emit_data(&mut cx)?;
         self.em.flags_used |= cx.flags_read | cx.flags_written;
+        if sc == Some(false) {
+            // `static_cast<uint8_t>(c ? 1u : 0u)` → `static_cast<uint8_t>(c)` (bool → 0/1)
+            let c = match &cx.cond_override {
+                Some(c) => c.clone(),
+                None => InsnCx::new(self.prog, ins, 0, false, false).cond(ins.condition_code())?,
+            };
+            let (from, to) = (format!("({c} ? 1u : 0u)"), format!("({c})"));
+            for l in cx.out.iter_mut() {
+                if l.contains(&from) {
+                    *l = l.replace(&from, &to);
+                }
+            }
+        }
+        let this_f = self.this_fields(a);
+        if !this_f.is_empty() {
+            self.st.self_reads += self_subst_lines(&mut cx.out, &this_f);
+        }
         let mut v = Vec::new();
         for l in simplify::simplify(&cx.out) {
+            // `~ x` → `~x` (forma do clang-format; só espaço)
+            let l = if l.contains("~ ") { l.replace("~ ", "~") } else { l };
             let (l, g, s) = simplify::field_sugar(&l);
             self.st.field_get += g;
             self.st.field_set += s;
@@ -745,6 +1134,35 @@ impl<'a> TEm<'a> {
             }
             self.folded.insert(p);
         }
+        // Passo 5.3: `cmp`/`test`/`ucomis*` imediatamente antes de `setcc`/`cmovcc`, com as flags
+        // que ele modifica mortas depois do consumidor (liveness D2).
+        for b in &self.cfg.blocks {
+            for w in b.insns.windows(2) {
+                let (p, q) = (w[0], w[1]);
+                if self.folded.contains(&p) || self.cfg.flow[&p] != Flow::Next || self.cfg.flow[&q] != Flow::Next {
+                    continue;
+                }
+                if self.em.jt_capture.contains_key(&p) || self.em.jt_capture.contains_key(&q) {
+                    continue;
+                }
+                let (pi, qi) = (&self.cfg.insns[&p], &self.cfg.insns[&q]);
+                let Some(cmov) = setcc_cmov(qi) else { continue };
+                if pi.has_lock_prefix() || !matches!(pi.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Ucomisd | Mnemonic::Comisd) {
+                    continue;
+                }
+                // duas cargas (cmp [m1] + cmov r, [m2]) trocariam de ordem (D5): não dobra
+                let mem = |i: &Instruction| (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory);
+                if cmov && mem(pi) && mem(qi) {
+                    continue;
+                }
+                let pf = liveness::insn_flags(pi);
+                let live_after = self.em.live.live_out.get(&q).copied().unwrap_or(liveness::ALL);
+                if live_after & (pf.modified | pf.undefined) != 0 {
+                    continue;
+                }
+                self.cc_fold.insert(p, q);
+            }
+        }
     }
 
     fn build_graph(&mut self) -> Result<Graph> {
@@ -770,12 +1188,25 @@ impl<'a> TEm<'a> {
                         }
                     }
                 }
+                // Passo 5.3: cmp/test dobrado no setcc/cmovcc seguinte (instrução omitida)
+                if let Some(&q) = self.cc_fold.get(&a) {
+                    let qi = &cfg.insns[&q];
+                    if let Some((t, _)) = self.fold_cond(a, qi.condition_code(), false) {
+                        if setcc_cmov(qi) == Some(true) {
+                            self.st.folded_cmov += 1;
+                        } else {
+                            self.st.folded_setcc += 1;
+                        }
+                        self.cc_pending.insert(q, t);
+                        continue;
+                    }
+                }
                 // cmp/test dobrado: condição calculada aqui, instrução omitida
                 if self.folded.contains(&a)
                     && let Some(&next) = b.insns.get(k + 1)
                     && let Flow::Jcc { cc, .. } = cfg.flow[&next]
                 {
-                    self.pending = self.fold_cond(a, cc);
+                    self.pending = self.fold_cond(a, cc, true);
                     if self.pending.is_none() {
                         self.folded.remove(&a);
                     }
@@ -794,8 +1225,10 @@ impl<'a> TEm<'a> {
                             None => {
                                 let mut cx = InsnCx::new(self.prog, ins, 0, false, false);
                                 let c = cx.cond(cc)?;
+                                // Passo 5.3: negação pelo código de condição inverso (De Morgan já
+                                // aplicado: `!(zf || sf != of)` → `!zf && sf == of`), mesmas flags
+                                let nf = cx.cond(inverse_cc(cc))?;
                                 self.em.flags_used |= cx.flags_read;
-                                let nf = negate(&c);
                                 (c, nf)
                             }
                         };
@@ -852,6 +1285,9 @@ impl<'a> TEm<'a> {
                     bail!("bloco {:#x} sem saída explícita", b.start);
                 }
             }
+            let (g, sv) = group_pushpop(&mut stmts);
+            self.st.pushpop_groups += g;
+            self.st.pushpop_lines_saved += sv;
             blocks.push(BlockInfo { start: b.start, stmts, exit, term, ninsns: n, has_call, eh_succs });
         }
         let landing_pads = cfg.landing_pads.iter().filter_map(|lp| idx.get(lp).copied()).collect();
@@ -893,7 +1329,7 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) 
     if has_setjmp {
         bail!("setjmp (D6)");
     }
-    let mut t = TEm { em, prog, cfg, tcx, selfi: None, folded: BTreeSet::new(), pending: None, jt_tgt: BTreeSet::new(), st: TypedStats::default() };
+    let mut t = TEm { em, prog, cfg, tcx, selfi: None, folded: BTreeSet::new(), pending: None, cc_fold: BTreeMap::new(), cc_pending: BTreeMap::new(), jt_tgt: BTreeSet::new(), st: TypedStats::default() };
     if let Some(ann) = &tcx.ann
         && let Some(m) = ann.methods.get(&cfg.entry)
         && (m.kind == "certain" || m.kind == "inferred")
@@ -906,8 +1342,30 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) 
     let graph = t.build_graph()?;
     let ast = structure::structure(&graph)?;
     let label = |b: usize| format!("L_{:x}", graph.blocks[b].start);
-    let (lines, sst) = structure::Renderer::new(&graph, &label).render(&ast);
+    let (mut lines, sst) = structure::Renderer::new(&graph, &label).render(&ast);
     t.st.st = sst;
+    // Passo 5.3: snapshot D7 `sc_eh_rsp = ctx->rsp; ...` (7 statements numa linha) → `sc::EhSnap`
+    let eh_save = lemit::EH_REGS.iter().map(|r| format!("sc_eh_{r} = ctx->{r};")).collect::<Vec<_>>().join(" ");
+    let eh_restore = lemit::EH_REGS.iter().map(|r| format!("ctx->{r} = sc_eh_{r};")).collect::<Vec<_>>().join(" ");
+    let mut eh_struct = false;
+    for l in lines.iter_mut() {
+        let t = l.trim_start();
+        let rep = if t == eh_save {
+            "sc_eh.save(ctx);"
+        } else if t == eh_restore {
+            "sc_eh.restore(ctx);"
+        } else {
+            continue;
+        };
+        let ind = l.len() - t.len();
+        *l = format!("{}{rep}", " ".repeat(ind));
+        eh_struct = true;
+    }
+    if eh_struct && lines.iter().any(|l| lemit::EH_REGS.iter().any(|r| l.contains(&format!("sc_eh_{r}")))) {
+        bail!("snapshot D7 sc_eh_* fora do formato esperado");
+    }
+    // Passo 5.3: `ctx->rax` → `rax` (referência `uint64_t &rax = ctx->rax;` declarada no topo)
+    let mut regs: Vec<&'static str> = if tcx.alias_regs { alias_regs(&mut lines) } else { vec![] };
     let mut body = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
     for l in &lines {
         body.push_str(l);
@@ -953,12 +1411,34 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) 
     } else if uses_self {
         bail!("self sem this provado");
     }
-    let (code, entry_live) = lemit::render_fn(&t.em, false, &extra, &body)?;
+    if tcx.alias_regs {
+        for r in alias_regs(&mut extra) {
+            if !regs.contains(&r) {
+                regs.push(r);
+            }
+        }
+        if !regs.is_empty() {
+            let order: Vec<&str> = GPR64.iter().map(|r| InsnCx::gpr_field(*r).unwrap()).collect();
+            regs.sort_by_key(|r| order.iter().position(|x| x == r));
+            t.st.alias_fns = 1;
+            t.st.alias_regs = regs.len();
+            let d: Vec<String> = regs.iter().map(|r| format!("&{r} = ctx->{r}")).collect();
+            extra.insert(0, format!("uint64_t {}; // registradores guest (aliases de ctx->)", d.join(", ")));
+        }
+    }
+    let (mut code, entry_live) = lemit::render_fn(&t.em, false, &extra, &body)?;
+    if eh_struct {
+        let decl = format!("    uint64_t {}; // D7: snapshot do call site\n", lemit::EH_REGS.iter().map(|r| format!("sc_eh_{r} = 0")).collect::<Vec<_>>().join(", "));
+        if !code.contains(&decl) {
+            bail!("declaração do snapshot D7 fora do formato esperado");
+        }
+        code = code.replacen(&decl, "    sc::EhSnap sc_eh; // D7: snapshot do call site (rsp, rbp, rbx, r12-r15)\n", 1);
+    }
     let s = &t.st;
     let mut head = String::new();
     let _ = writeln!(
         head,
-        "// [5.2] --typed: {} if ({} else, {} early return), {} for, {} while, {} do-while, {} switch, {} goto | {} cmp/test + {} ucomis dobrados | campos: {} get, {} set",
+        "// [5.2] --typed: {} if ({} else, {} early return), {} for, {} while, {} do-while, {} switch, {} goto | {} cmp/test + {} ucomis dobrados{} | campos: {} get, {} set",
         s.st.ifs,
         s.st.elses,
         s.st.early_returns,
@@ -969,6 +1449,7 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) 
         s.st.gotos,
         s.folded_int,
         s.folded_fp,
+        if s.folded_setcc + s.folded_cmov > 0 { format!(" (+{} setcc, {} cmov)", s.folded_setcc, s.folded_cmov) } else { String::new() },
         s.field_get,
         s.field_set
     );

@@ -229,14 +229,14 @@ fn campos_nomeados_e_self() {
     assert_eq!(tcx.ns, vec!["GB_cFoo".to_string()]);
     let t = typed(&p, &tcx);
     let c = &t.lifted.code;
-    assert!(c.contains("    namespace off = sc_off::GB_cFoo;\n    const uint64_t self = ctx->rdi; // this: GB::cFoo*\n"), "{c}");
-    assert!(c.contains("    ctx->rbx = self;\n"), "{c}");
-    assert!(c.contains("    ctx->rax = sc::field_get<uint32_t>(self, off::mnCount);\n"), "{c}");
-    assert!(c.contains("    sc::field_set<uint32_t>(self, off::m_0x14, static_cast<uint32_t>(ctx->rax));\n"), "{c}");
-    assert!(c.contains("    ctx->rcx = sc::field_get<uint64_t>(self, off::vptr);\n"), "vptr nunca renomeado: {c}");
-    assert!(c.contains("    sc::vcall(ctx, ctx->rcx, 0x18ull, 0x100full); // slot +0x18\n"), "{c}");
-    assert!(c.contains("    sc::field_set<uint32_t>(self, off::mnCount, static_cast<uint32_t>(ctx->rax));\n"), "{c}");
-    assert!(c.contains("    sc_store32(ctx->rdi + 0x10ull, static_cast<uint32_t>(ctx->rax));\n"), "rdi depois do call não é self: {c}");
+    assert!(c.contains("    uint64_t &rax = ctx->rax, &rcx = ctx->rcx, &rbx = ctx->rbx, &rdi = ctx->rdi; // registradores guest (aliases de ctx->)\n    namespace off = sc_off::GB_cFoo;\n    const uint64_t self = rdi; // this: GB::cFoo*\n"), "{c}");
+    assert!(c.contains("    rbx = self;\n"), "{c}");
+    assert!(c.contains("    rax = sc::field_get<uint32_t>(self, off::mnCount);\n"), "{c}");
+    assert!(c.contains("    sc::field_set<uint32_t>(self, off::m_0x14, static_cast<uint32_t>(rax));\n"), "{c}");
+    assert!(c.contains("    rcx = sc::field_get<uint64_t>(self, off::vptr);\n"), "vptr nunca renomeado: {c}");
+    assert!(c.contains("    sc::vcall(ctx, rcx, 0x18ull, 0x100full); // slot +0x18\n"), "{c}");
+    assert!(c.contains("    sc::field_set<uint32_t>(self, off::mnCount, static_cast<uint32_t>(rax));\n"), "{c}");
+    assert!(c.contains("    sc_store32(rdi + 0x10ull, static_cast<uint32_t>(rax));\n"), "rdi depois do call não é self: {c}");
     let o = &t.offsets["GB_cFoo"];
     assert_eq!(o.0, "GB::cFoo");
     assert_eq!(o.1.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>(), vec![("m_0x14", 0x14), ("mnCount", 0x10), ("vptr", 0)]);
@@ -269,4 +269,174 @@ fn deterministico() {
     let a = typed(&p, &tcx);
     let v: Vec<String> = crate::par::map(&[0u8; 8], 4, |_| typed(&p, &tcx).lifted.code);
     assert!(v.iter().all(|x| *x == a.lifted.code), "D1");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Passo 5.3: setcc/cmov dobrados, flags legíveis, push/pop agrupados, aliases, this → self
+
+#[test]
+fn setcc_dobrado() {
+    let (c, st) = code_of(&[
+        0x83, 0xFF, 0x05, // cmp edi, 5
+        0x0F, 0x94, 0xC0, // sete al
+        0xC3,
+    ]);
+    assert!(c.contains("static_cast<uint8_t>(static_cast<uint32_t>(ctx->rdi) == 5u)"), "{c}");
+    assert!(!c.contains("bool zf") && !c.contains("? 1u : 0u"), "{c}");
+    assert_eq!((st.folded_setcc, st.setcc_total, st.folded_int), (1, 1, 0));
+}
+
+#[test]
+fn cmov_dobrado_ternario() {
+    let (c, st) = code_of(&[
+        0x39, 0xF7, // cmp edi, esi
+        0x0F, 0x4C, 0xC2, // cmovl eax, edx
+        0xC3,
+    ]);
+    assert!(c.contains("(static_cast<int32_t>(ctx->rdi) < static_cast<int32_t>(ctx->rsi) ? "), "{c}");
+    assert!(!c.contains("bool sf") && !c.contains("bool of"), "{c}");
+    assert_eq!((st.folded_cmov, st.cmov_total), (1, 1));
+}
+
+#[test]
+fn setcc_com_flags_vivas_nao_dobra_mas_fica_legivel() {
+    let (c, st) = code_of(&[
+        0x83, 0xFF, 0x05, // 0x0 cmp edi, 5
+        0x0F, 0x94, 0xC0, // 0x3 sete al
+        0x75, 0x01, // 0x6 jne 0x9 (ZF ainda viva)
+        0xC3, // 0x8
+        0xC3, // 0x9
+    ]);
+    assert_eq!(st.folded_setcc, 0);
+    assert!(c.contains("zf = static_cast<uint32_t>(ctx->rdi) == 5u;"), "{c}");
+    assert!(c.contains("static_cast<uint8_t>(zf)"), "{c}");
+    assert!(!c.contains("sc_flags_sub32"), "{c}");
+    assert_eq!(st.readable_flags, 1);
+}
+
+#[test]
+fn cmov_de_memoria_carrega_sempre() {
+    // cmovcc r, [m]: a carga acontece mesmo com a condição falsa (nunca dentro do `?:`)
+    let (c, st) = code_of(&[
+        0x83, 0xFF, 0x05, // cmp edi, 5
+        0x0F, 0x44, 0x06, // cmove eax, [rsi]
+        0xC3,
+    ]);
+    assert_eq!(st.folded_cmov, 1);
+    assert!(c.contains("const uint32_t s = sc_load32(ctx->rsi);"), "{c}");
+    assert!(!c.contains("? sc_load"), "{c}");
+    // cmp [m1] + cmov [m2]: dobrar trocaria a ordem das cargas (D5) → não dobra; flag legível,
+    // com a carga do cmp antes da do cmov
+    let (c, st) = code_of(&[
+        0x83, 0x3F, 0x05, // cmp dword [rdi], 5
+        0x0F, 0x44, 0x06, // cmove eax, [rsi]
+        0xC3,
+    ]);
+    assert_eq!(st.folded_cmov, 0);
+    let z = c.find("zf = sc_load32(ctx->rdi) == 5u;").unwrap_or_else(|| panic!("{c}"));
+    assert!(z < c.find("sc_load32(ctx->rsi)").unwrap(), "{c}");
+}
+
+#[test]
+fn test_flags_legiveis() {
+    // test eax, eax; mov ecx, 0; cmovs ecx, edx; cmove eax, edx (ZF e SF vivas, não adjacentes)
+    let (c, _) = code_of(&[
+        0x85, 0xC0, // test eax, eax
+        0xB9, 0x00, 0x00, 0x00, 0x00, // mov ecx, 0
+        0x0F, 0x48, 0xCA, // cmovs ecx, edx
+        0x0F, 0x44, 0xC2, // cmove eax, edx
+        0xC3,
+    ]);
+    assert!(c.contains("zf = static_cast<uint32_t>(ctx->rax) == 0;"), "{c}");
+    assert!(c.contains("sf = static_cast<int32_t>(ctx->rax) < 0;"), "{c}");
+    assert!(!c.contains("sc_flags_logic32"), "{c}");
+}
+
+#[test]
+fn push_pop_agrupados_e_aliases() {
+    let code = [
+        0x55, // push rbp
+        0x48, 0x89, 0xE5, // mov rbp, rsp
+        0x53, // push rbx
+        0x41, 0x54, // push r12
+        0x41, 0x5C, // pop r12
+        0x5B, // pop rbx
+        0x5D, // pop rbp
+        0xC3,
+    ];
+    let (c, st) = code_of(&code);
+    assert!(c.contains("    sc::push(ctx, ctx->rbx, ctx->r12);\n"), "{c}");
+    assert!(c.contains("    sc::pop(ctx, ctx->r12, ctx->rbx, ctx->rbp);\n"), "{c}");
+    assert_eq!((st.pushpop_groups, st.pushpop_lines_saved), (2, 3));
+    let p = prog(&code, vec![]);
+    let t = typed(&p, &TypedCtx { alias_regs: true, ..TypedCtx::default() });
+    let c = &t.lifted.code;
+    assert!(c.contains("    uint64_t &rbx = ctx->rbx, &rsp = ctx->rsp, &rbp = ctx->rbp, &r12 = ctx->r12; // registradores guest (aliases de ctx->)\n"), "{c}");
+    assert!(c.contains("    rbp = rsp;\n    sc::push(ctx, rbx, r12);\n    sc::pop(ctx, r12, rbx, rbp);\n"), "{c}");
+    assert!(!c.lines().filter(|l| !l.trim_start().starts_with("uint64_t &")).any(|l| l.contains("ctx->r")), "{c}");
+}
+
+#[test]
+fn push_pop_nao_agrupa_pilha_nem_memoria() {
+    let mut v: Vec<String> = ["sc_push64_stack(ctx, ctx->rsp);", "sc_push64_stack(ctx, ctx->rbx);", "sc_push64_stack(ctx, sc_load64(ctx->rdi));", "sc_push64_stack(ctx, ctx->rcx);", "sc_push64(ctx, ctx->rdx);"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let orig = v.clone();
+    assert_eq!(group_pushpop(&mut v), (0, 0));
+    assert_eq!(v, orig, "rsp, carga e variantes TSO/stack misturadas não agrupam");
+}
+
+#[test]
+fn self_so_enquanto_o_registrador_e_this() {
+    let mut v: Vec<String> = ["ctx->rax = ctx->rbx + 0x8ull;", "ctx->rbx = ctx->rbx + 1;", "ctx->rcx = ctx->rbx;"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(self_subst_lines(&mut v, &["rbx"]), 2);
+    assert_eq!(v, ["ctx->rax = self + 0x8ull;", "ctx->rbx = self + 1;", "ctx->rcx = ctx->rbx;"]);
+    // chamada com ctx: argumentos ainda leem o this, linhas seguintes não
+    let mut v: Vec<String> = ["sc_foo(ctx, ctx->rbx);", "ctx->rax = ctx->rbx;"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(self_subst_lines(&mut v, &["rbx"]), 1);
+    assert_eq!(v[1], "ctx->rax = ctx->rbx;");
+    // alias: comentários intactos, nomes que só começam com o registrador também
+    let mut v: Vec<String> = vec!["ctx->rax = ctx->rax_x + ctx->r8; // ctx->rax".into()];
+    assert_eq!(alias_regs(&mut v), vec!["rax", "r8"]);
+    assert_eq!(v[0], "rax = ctx->rax_x + r8; // ctx->rax");
+}
+
+#[test]
+fn negacao_por_cc_inverso() {
+    use iced_x86::ConditionCode as C;
+    let all = [C::o, C::no, C::b, C::ae, C::e, C::ne, C::be, C::a, C::s, C::ns, C::p, C::np, C::l, C::ge, C::le, C::g];
+    let p = prog(&[0x90], vec![]);
+    let ins = iced_x86::Instruction::default();
+    for cc in all {
+        assert_eq!(inverse_cc(inverse_cc(cc)), cc);
+        // tabela verdade: cond(inverso) == !cond(cc) para todas as 32 combinações de flags
+        let mut cx = InsnCx::new(&p, &ins, 0, false, false);
+        let (t, f) = (cx.cond(cc).unwrap(), cx.cond(inverse_cc(cc)).unwrap());
+        for bits in 0u32..32 {
+            let v = |n: &str| bits >> ["cf", "zf", "sf", "of", "pf"].iter().position(|x| *x == n).unwrap() & 1 == 1;
+            let ev = |e: &str| -> bool {
+                // avaliador mínimo das 16 formas de InsnCx::cond
+                match e {
+                    "of" | "cf" | "zf" | "sf" | "pf" => v(e),
+                    "!of" | "!cf" | "!zf" | "!sf" | "!pf" => !v(&e[1..]),
+                    "cf || zf" => v("cf") || v("zf"),
+                    "!cf && !zf" => !v("cf") && !v("zf"),
+                    "sf != of" => v("sf") != v("of"),
+                    "sf == of" => v("sf") == v("of"),
+                    "zf || sf != of" => v("zf") || v("sf") != v("of"),
+                    "!zf && sf == of" => !v("zf") && v("sf") == v("of"),
+                    _ => panic!("{e}"),
+                }
+            };
+            assert_eq!(ev(&f), !ev(&t), "{cc:?} {bits:05b}");
+        }
+    }
+    // jle não dobrado (flags de `sub`): sem `!(...)` na negação
+    let (c, _) = code_of(&[
+        0x29, 0xF7, // sub edi, esi
+        0x7E, 0x01, // jle +1
+        0xC3, 0xC3,
+    ]);
+    assert!(!c.contains("!(zf || sf != of)"), "{c}");
 }

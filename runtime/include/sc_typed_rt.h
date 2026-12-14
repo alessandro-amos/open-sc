@@ -13,6 +13,10 @@
  *   sc::vcall(ctx, vtbl, slot_off, ret)             → alvo = sc_load64(vtbl + slot_off); depois como icall
  *   (variantes *_tso: sc_push64 em vez de sc_push64_stack, para frames que escapam — D5)
  *   return sc::ret(ctx[, n]);                       → ctx->rsp += n (8 + imm16 do `ret`); return;   (D6)
+ *   sc::push(ctx, a, b, ...) / sc::pop(ctx, a, b, ...) → sc_push64_stack(ctx, a); sc_push64_stack(ctx, b); ... /
+ *                                                    a = sc_pop64_stack(ctx); b = sc_pop64_stack(ctx); ...   (Passo 5.3)
+ *   (variantes *_tso: sc_push64 / sc_pop64)
+ *   sc::EhSnap sc_eh; sc_eh.save(ctx) / sc_eh.restore(ctx) → sc_eh_rsp = ctx->rsp; ... / ctx->rsp = sc_eh_rsp; ... (D7, Passo 5.3)
  *   sc::jcc_<cc>(rflags)                            → predicado x86 do Jcc sobre um valor RFLAGS exato
  *                                                    (ex.: sc::jcc_ne(sc_ucomiss(a, b, mxcsr)) = ZF == 0,
  *                                                     falso em NaN porque ucomiss não ordenado dá ZF=PF=CF=1)
@@ -98,6 +102,54 @@ SC_ALWAYS_INLINE void vcall_tso(CpuCtx *ctx, uint64_t vtbl, uint64_t slot_off, u
     sc_push64(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
 }
+
+/* `push r1; push r2; ...` consecutivos (Passo 5.3): os valores (registradores guest, nunca rsp) são
+ * lidos na chamada — `push` só altera rsp e a pilha — e empurrados na mesma ordem do x86. */
+template <class... V>
+SC_ALWAYS_INLINE void push(CpuCtx *ctx, V... v) {
+    static_assert((std::is_same_v<V, uint64_t> && ...), "sc::push: uint64_t");
+    (sc_push64_stack(ctx, v), ...);
+}
+template <class... V>
+SC_ALWAYS_INLINE void push_tso(CpuCtx *ctx, V... v) {
+    static_assert((std::is_same_v<V, uint64_t> && ...), "sc::push_tso: uint64_t");
+    (sc_push64(ctx, v), ...);
+}
+/* `pop r1; pop r2; ...` consecutivos: um pop por registrador, da esquerda para a direita (fold de vírgula). */
+template <class... R>
+SC_ALWAYS_INLINE void pop(CpuCtx *ctx, R &...r) {
+    static_assert((std::is_same_v<R, uint64_t> && ...), "sc::pop: uint64_t&");
+    ((r = sc_pop64_stack(ctx)), ...);
+}
+template <class... R>
+SC_ALWAYS_INLINE void pop_tso(CpuCtx *ctx, R &...r) {
+    static_assert((std::is_same_v<R, uint64_t> && ...), "sc::pop_tso: uint64_t&");
+    ((r = sc_pop64(ctx)), ...);
+}
+
+/* Snapshot D7 do call site (Passo 5.3): os mesmos 7 registradores, na mesma ordem, dos locais
+ * `sc_eh_*` do emissor clássico; `save` antes do `try`, `restore` no `catch` (antes do landing pad). */
+struct EhSnap {
+    uint64_t rsp = 0, rbp = 0, rbx = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
+    SC_ALWAYS_INLINE void save(const CpuCtx *ctx) {
+        rsp = ctx->rsp;
+        rbp = ctx->rbp;
+        rbx = ctx->rbx;
+        r12 = ctx->r12;
+        r13 = ctx->r13;
+        r14 = ctx->r14;
+        r15 = ctx->r15;
+    }
+    SC_ALWAYS_INLINE void restore(CpuCtx *ctx) const {
+        ctx->rsp = rsp;
+        ctx->rbp = rbp;
+        ctx->rbx = rbx;
+        ctx->r12 = r12;
+        ctx->r13 = r13;
+        ctx->r14 = r14;
+        ctx->r15 = r15;
+    }
+};
 
 /* `ret` / `ret imm16` guest (D6): o endereço de retorno empurrado pelo chamador é descartado. */
 SC_ALWAYS_INLINE void ret(CpuCtx *ctx, uint64_t n = 8) {

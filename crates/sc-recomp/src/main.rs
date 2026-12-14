@@ -11,7 +11,7 @@ fn usage() -> ! {
          \x20 sc-recomp emit [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups out/phase1/fixups.bin]\n\
          \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
          \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
-         \x20                [--renames metadata/renames.toml] [--typed [--typed-range LO:HI]]\n\
+         \x20                [--renames metadata/renames.toml] [--typed [--typed-range LO:HI]] [--split-by-class]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
          \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
@@ -59,9 +59,44 @@ fn main() -> Result<()> {
         "lift-stats" => stats_cmd(&args[1..]),
         "emit-insn-tests" => insn_tests_cmd(&args[1..]),
         "eh-audit" => eh_audit_cmd(&args[1..]),
+        "split-classes" => split_classes_cmd(&args[1..]),
         "-h" | "--help" => usage(),
         _ => bail!("subcomando desconhecido: {cmd}"),
     }
+}
+
+/// Passo 5.3: TSV `addr nome_mangled classe metodo tipo arquivo` do agrupamento `--split-by-class`.
+fn split_classes_cmd(args: &[String]) -> Result<()> {
+    let mut db = PathBuf::from("out/phase1/symbols.sqlite");
+    let mut classes: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--db" => db = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--classes" => classes = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            _ => bail!("argumento desconhecido: {a}"),
+        }
+    }
+    let inp = sc_recomp::db::load(&db)?;
+    let ann = match &classes {
+        Some(p) => Some(sc_recomp::annotate::Annotations::load(None, Some(p))?),
+        None => None,
+    };
+    let (groups, st) = sc_recomp::split::group_sources_by_class(&inp, ann.as_ref());
+    let mut out = String::from("addr\tname\tclass\tmethod\tkind\tfile\tclass_file\n");
+    for (path, fs) in &groups {
+        for f in fs {
+            let m = sc_recomp::split::parse_method(&f.name);
+            let (c, n, k) = match &m {
+                Some(m) => (m.class_name(), m.name.clone(), format!("{:?}", m.kind)),
+                None => (String::new(), String::new(), String::new()),
+            };
+            out.push_str(&format!("{:#x}\t{}\t{c}\t{n}\t{k}\t{path}\t{}\n", f.addr, f.name, st.class_paths.contains(path) as u8));
+        }
+    }
+    print!("{out}");
+    eprintln!("classes {} | arquivos de classe {} ({} funções) | arquivos de módulo {} ({} funções)", st.classes, st.class_files, st.class_funcs, st.module_files, st.module_funcs);
+    Ok(())
 }
 
 fn skeleton(args: &[String]) -> Result<()> {
@@ -164,6 +199,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             "--classes" => ann_classes = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--renames" => ann_renames = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--typed" => typed = true,
+            "--split-by-class" => opts.split_by_class = true,
             "--typed-range" => {
                 let v = it.next().unwrap_or_else(|| usage());
                 let p = |x: &str| u64::from_str_radix(x.trim_start_matches("0x"), 16).with_context(|| format!("--typed-range {v}"));
@@ -249,8 +285,8 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             t.typed, t.fallback, st.ifs, st.elses, st.early_returns, st.fors, st.whiles, st.do_whiles, st.switches, st.gotos, t.classic_gotos, st.breaks, st.continues, st.inlined_exits
         );
         println!(
-            "  dobrados: {} cmp/test + {} ucomis/comis | campos: {} field_get, {} field_set ({} constantes nomeadas, {} m_0x..) em {} funções com self | chamadas: {} diretas, {} vcall, {} indiretas/import | {} instruções em bloco {{}} | linhas {} → {}",
-            t.folded_int, t.folded_fp, t.field_get, t.field_set, t.field_off_named, t.field_off_m0x, t.self_fns, t.calls_direct, t.calls_vcall, t.calls_indirect, t.insn_blocks, t.classic_lines, t.typed_lines
+            "  dobrados: {} cmp/test + {} ucomis/comis no jcc | setcc {}/{} e cmov {}/{} dobrados (5.3) | push/pop agrupados {} (−{} linhas) | aliases de registradores em {} funções ({} regs) | {} leituras this → self | {} cmp/test com flags legíveis (zf = a == b)\n  campos: {} field_get, {} field_set ({} constantes nomeadas, {} m_0x..) em {} funções com self | chamadas: {} diretas, {} vcall, {} indiretas/import | {} instruções em bloco {{}} | linhas {} → {}",
+            t.folded_int, t.folded_fp, t.folded_setcc, t.setcc_total, t.folded_cmov, t.cmov_total, t.pushpop_groups, t.pushpop_lines_saved, t.alias_fns, t.alias_regs, t.self_reads, t.readable_flags, t.field_get, t.field_set, t.field_off_named, t.field_off_m0x, t.self_fns, t.calls_direct, t.calls_vcall, t.calls_indirect, t.insn_blocks, t.classic_lines, t.typed_lines
         );
         let mut fb: Vec<_> = s.typed_fallback.iter().collect();
         fb.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
@@ -280,6 +316,12 @@ fn emit_cmd(args: &[String]) -> Result<()> {
         println!(
             "Fase 5 --trace-vcall: {} call indiretos instrumentados com sc_trace_vcall* (atrás de #ifdef SC_TRACE_VCALL)",
             s.vcall_traces
+        );
+    }
+    if let Some(sp) = &s.split {
+        println!(
+            "Fase 5.3 --split-by-class: {} classes em {} arquivos <Modulo>/<Classe>.cpp ({} funções) | {} arquivos de módulo/fonte ({} funções livres/templates)",
+            sp.classes, sp.class_files, sp.class_funcs, sp.module_files, sp.module_funcs
         );
     }
     println!("Gate 1(d) tree_sha256 = {}", o.tree_sha256);
