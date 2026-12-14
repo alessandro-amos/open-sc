@@ -14,6 +14,7 @@
 //! ([`par::map`]), mas cada resultado depende só da sua entrada e é recolocado na ordem de
 //! endereço / caminho; a árvore (e o `tree_sha256`) é a mesma para qualquer `jobs`.
 
+use crate::annotate::{self, AnnStats, Annotations};
 use crate::emit::{self, Tool, c_string, fn_symbol};
 use crate::lift::{LiftOptions, LiftedFn, Program, lift_function};
 use crate::model::{Func, Input};
@@ -22,21 +23,25 @@ use crate::{par, verify};
 use anyhow::{Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Flags de compilação do código gerado (mesmas do runtime, D2), citadas no cabeçalho.
 pub const CXXFLAGS_LINE: &str =
     "-std=c++20 -O2 -fno-strict-aliasing -fwrapv -ffp-contract=off -DSC_TSO=1 -Wall -Wextra -Wpedantic -Werror -I runtime/include";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub jobs: usize,
     pub lift: LiftOptions,
+    /// Fase 5 (Passo 5.1): comentários de `vcall_annotations.json` + `classes.json`
+    /// ([`annotate`]); só comentários, conferido por função com [`annotate::strip`].
+    pub annotate: Option<Arc<Annotations>>,
 }
 
 impl Default for EmitOptions {
     fn default() -> Self {
-        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default() }
+        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default(), annotate: None }
     }
 }
 
@@ -64,11 +69,15 @@ pub struct EmitStats {
     pub longjmp_sites: usize,
     /// Instruções como `sc_trap_unsupported` (só com `allow_unsupported`).
     pub unsupported: usize,
+    /// Fase 5: `call` indiretos instrumentados com `sc_trace_vcall*` (`--trace-vcall`).
+    pub vcall_traces: usize,
     pub text_table_len: u64,
     pub aligned: usize,
     pub unaligned: usize,
     /// Bytes de todos os arquivos gerados.
     pub bytes: usize,
+    /// Fase 5: anotações inseridas (`--annotate`/`--classes`).
+    pub ann: AnnStats,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -120,6 +129,7 @@ fn render_source(
     ovs: &Overrides,
     lifted: &BTreeMap<u64, &LiftedFn>,
     jt: &BTreeMap<u64, u32>,
+    trace_vcall: bool,
 ) -> String {
     let mode = |a: u64| ovs.get(&a).map(|o| o.mode);
     let n_manual = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Manual)).count();
@@ -143,6 +153,9 @@ fn render_source(
     let _ = writeln!(o, "// Compilar com: {CXXFLAGS_LINE} (nunca -ffast-math).");
     emit::origin_header(&mut o, funcs, &format!("levantadas: {n_lifted}, stub: {n_stub}, manual em src/manual: {n_manual}"));
     o.push_str("#include \"sc_lift_rt.h\"\n\n");
+    if trace_vcall {
+        o.push_str("#ifdef SC_TRACE_VCALL\n#include \"sc_vptr_trace.h\"\n#endif\n\n");
+    }
     let _ = writeln!(
         o,
         "// Declaracoes (ordem de endereco): {} definidas aqui, {} de outras unidades ({manual_decl} manual).",
@@ -188,12 +201,23 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     // 1. Levanta todas as funções que não são override, em paralelo (resultado por endereço).
     let t0 = Instant::now();
     let todo: Vec<u64> = inp.funcs.keys().copied().filter(|a| !ovs.contains_key(a)).collect();
-    let results = par::map(&todo, jobs, |&a| lift_function(prog, a, &opts.lift));
+    let results = par::map(&todo, jobs, |&a| -> Result<(LiftedFn, AnnStats)> {
+        let mut f = lift_function(prog, a, &opts.lift)?;
+        let st = match &opts.annotate {
+            Some(ann) => annotate::annotate_lifted(prog, &mut f, ann, inp.funcs.get(&a).map(|x| x.module.as_str()))?,
+            None => AnnStats::default(),
+        };
+        Ok((f, st))
+    });
     let mut errors = Vec::new();
     let mut fns: Vec<LiftedFn> = Vec::with_capacity(results.len());
+    let mut ann_st = AnnStats::default();
     for (a, r) in todo.iter().zip(results) {
         match r {
-            Ok(f) => fns.push(f),
+            Ok((f, s)) => {
+                ann_st.add(&s);
+                fns.push(f);
+            }
             Err(e) => errors.push(format!("{a:#x} ({}): {e:#}", prog.func_name(*a))),
         }
     }
@@ -209,7 +233,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let by_addr: BTreeMap<u64, &LiftedFn> = fns.iter().map(|f| (f.addr, f)).collect();
     let jt = inp.jump_tables_per_func();
     let groups: Vec<(String, Vec<&Func>)> = emit::group_sources(inp).into_iter().collect();
-    let rendered = par::map(&groups, jobs, |(_, funcs)| render_source(funcs, ovs, &by_addr, &jt));
+    let rendered = par::map(&groups, jobs, |(_, funcs)| render_source(funcs, ovs, &by_addr, &jt, opts.lift.trace_vcall));
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     for ((path, _), text) in groups.iter().zip(rendered) {
         files.insert(path.clone(), text);
@@ -229,6 +253,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
         aligned: t.aligned,
         unaligned: t.unaligned,
         bytes: files.values().map(|c| c.len()).sum(),
+        ann: ann_st,
         ..EmitStats::default()
     };
     for f in &fns {
@@ -242,6 +267,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
         st.longjmp_fns += (f.longjmp_sites > 0) as usize;
         st.longjmp_sites += f.longjmp_sites;
         st.unsupported += f.unsupported.len();
+        st.vcall_traces += f.vcall_traces;
     }
     drop(by_addr);
     drop(fns);

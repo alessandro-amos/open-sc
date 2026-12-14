@@ -50,11 +50,15 @@ pub struct LiftOptions {
     pub stack_relax: bool,
     /// Instrução não suportada vira `sc_trap_unsupported(...)` em vez de erro.
     pub allow_unsupported: bool,
+    /// Fase 5 (Passo 5.1): antes de cada `call` indireto não-import, emite
+    /// `#ifdef SC_TRACE_VCALL` + `sc_trace_vcall[_vptr](ctx, site, ...)` (`sc_vptr_trace.h`).
+    /// Só texto atrás de `#ifdef`: sem `-DSC_TRACE_VCALL` o código compilado é o mesmo.
+    pub trace_vcall: bool,
 }
 
 impl Default for LiftOptions {
     fn default() -> Self {
-        LiftOptions { emit_all_defined_flags: false, stack_relax: true, allow_unsupported: false }
+        LiftOptions { emit_all_defined_flags: false, stack_relax: true, allow_unsupported: false, trace_vcall: false }
     }
 }
 
@@ -78,6 +82,8 @@ pub struct LiftedFn {
     /// D6: sites de `setjmp`/`longjmp` intrínsecos.
     pub setjmp_sites: usize,
     pub longjmp_sites: usize,
+    /// Fase 5: `call` indiretos instrumentados (`trace_vcall`).
+    pub vcall_traces: usize,
 }
 
 pub fn fn_symbol(addr: u64) -> String {
@@ -218,6 +224,8 @@ struct FnEmitter<'a> {
     /// Sites de `call _setjmp` (D6) e de `longjmp` intrínseco.
     setjmp_sites: usize,
     longjmp_sites: usize,
+    /// `call` indiretos com linha de trace de `vptr` (`trace_vcall`).
+    vcall_traces: usize,
 }
 
 /// Símbolo do import de um slot de `call/jmp [rip+slot]`.
@@ -241,6 +249,31 @@ pub fn calls_setjmp(prog: &Program, cfg: &FuncCfg) -> bool {
 
 fn longjmp_line() -> String {
     "sc_longjmp_exec(ctx, ctx->rdi, static_cast<int32_t>(static_cast<uint32_t>(ctx->rsi)));".into()
+}
+
+/// Linha de trace de `vptr` (Fase 5, Passo 5.1) de um `call` indireto, ou `None` se o alvo é um
+/// slot de import (`call [rip+slot]`) — não é chamada virtual.
+/// - `call [reg + disp]` (base GPR ≠ `rsp`, sem índice): o `vptr` é o próprio `reg` (carregado de
+///   `[obj]`), lido sem tocar memória → `sc_trace_vcall_vptr(ctx, site, ctx->reg)`;
+/// - demais (`call reg`, `call [mem]` com índice, RIP-relativo local): receptor `this` em `rdi` →
+///   `sc_trace_vcall(ctx, site)` (lê `[rdi]` com validação no runtime).
+pub fn trace_vcall_line(prog: &Program, ins: &Instruction) -> Option<String> {
+    let site = ins.ip();
+    if ins.op_kind(0) == OpKind::Memory {
+        if ins.is_ip_rel_memory_operand() {
+            if prog.slots.contains_key(&ins.ip_rel_memory_address()) {
+                return None;
+            }
+            return Some(format!("sc_trace_vcall(ctx, 0x{site:x}ull);"));
+        }
+        let b = ins.memory_base();
+        if b != Register::None && b.size() == 8 && b.full_register() != Register::RSP && ins.memory_index() == Register::None
+            && let Some(f) = InsnCx::gpr_field(b)
+        {
+            return Some(format!("sc_trace_vcall_vptr(ctx, 0x{site:x}ull, ctx->{f});"));
+        }
+    }
+    Some(format!("sc_trace_vcall(ctx, 0x{site:x}ull);"))
 }
 
 /// Nome C++ da tabela da cadeia de action `action` da função `func`.
@@ -477,6 +510,14 @@ impl<'a> FnEmitter<'a> {
                     }
                     let t = self.indirect_target(&mut cx)?;
                     cx.line(format!("const uint64_t target = {t};"));
+                    if self.opts.trace_vcall
+                        && let Some(l) = trace_vcall_line(self.prog, &ins)
+                    {
+                        self.vcall_traces += 1;
+                        cx.line("#ifdef SC_TRACE_VCALL");
+                        cx.line(l);
+                        cx.line("#endif");
+                    }
                     let mut v = Vec::new();
                     if self.opts.emit_all_defined_flags {
                         v.push(flags_store().to_string());
@@ -636,6 +677,7 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
         eh_wrapped: 0,
         setjmp_sites: 0,
         longjmp_sites: 0,
+        vcall_traces: 0,
     };
     // D6: em função com setjmp nenhum estado guest atravessa o setjmp em local C++ não-volatile.
     // Flags: o `call` mata todas (liveness), então nenhuma está viva no setjmp; índice de jump
@@ -785,6 +827,7 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
         eh_calls: em.eh_wrapped,
         setjmp_sites: em.setjmp_sites,
         longjmp_sites: em.longjmp_sites,
+        vcall_traces: em.vcall_traces,
     })
 }
 

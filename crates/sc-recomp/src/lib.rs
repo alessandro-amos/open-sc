@@ -5,6 +5,7 @@
 //! caminho, nenhum `HashMap`, nenhuma data/hora/caminho do host no texto gerado. Duas gerações
 //! têm o mesmo `tree_sha256` (Gate 1(d)).
 
+pub mod annotate;
 pub mod db;
 pub mod emit;
 pub mod game;

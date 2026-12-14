@@ -10,9 +10,11 @@ fn usage() -> ! {
         "uso:\n  sc-recomp skeleton [--db out/phase1/symbols.sqlite] [--overrides overrides.toml] [--out src/recomp]\n\
          \x20 sc-recomp emit [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups out/phase1/fixups.bin]\n\
          \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
+         \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
          \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
+         \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
          \x20 sc-recomp lift-coverage [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--forms out/phase0/isa_forms.tsv] [--out-dir out/phase2/lift-coverage]\n\
          \x20                [--clang clang++] [--include runtime/include] [--no-compile] [--all-forms]\n\
@@ -135,6 +137,8 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let mut ov = PathBuf::from("overrides.toml");
     let mut out = PathBuf::from("src/recomp");
     let mut opts = sc_recomp::game::EmitOptions::default();
+    let mut ann_vcalls: Option<PathBuf> = None;
+    let mut ann_classes: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -150,11 +154,27 @@ fn emit_cmd(args: &[String]) -> Result<()> {
                 }
             }
             "--allow-unsupported" => opts.lift.allow_unsupported = true,
+            "--trace-vcall" => opts.lift.trace_vcall = true,
+            "--annotate" => ann_vcalls = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--classes" => ann_classes = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-h" | "--help" => usage(),
             _ => bail!("argumento desconhecido: {a}"),
         }
     }
     let t0 = std::time::Instant::now();
+    if ann_vcalls.is_some() || ann_classes.is_some() {
+        let a = sc_recomp::annotate::Annotations::load(ann_vcalls.as_deref(), ann_classes.as_deref())?;
+        println!(
+            "Fase 5 --annotate: {} vcalls, {} constantes FNV, {} classes, {} métodos, {} assinaturas ({:.2}s)",
+            a.vcalls.len(),
+            a.consts.len(),
+            a.classes.len(),
+            a.methods.len(),
+            a.sigs.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        opts.annotate = Some(std::sync::Arc::new(a));
+    }
     let fx = c.fixups.clone().unwrap_or_else(|| lift::default_fixups(&c.db));
     let o = sc_recomp::emit_tree(&c.bin, &c.db, &fx, &ov, &out, &opts)?;
     let total = t0.elapsed();
@@ -194,6 +214,29 @@ fn emit_cmd(args: &[String]) -> Result<()> {
         o.write.as_secs_f64(),
         opts.jobs
     );
+    if opts.annotate.is_some() {
+        let a = &s.ann;
+        println!(
+            "Fase 5 anotações: {} no total | banners {} ({} de classe) | vcall {} (resolvidas {}, candidatos {}, sem candidato {}) | campos this+0x.. {} (tipo C++ provado {}, forma bruta {}) | FNV {}",
+            a.total(),
+            a.banners,
+            a.class_banners,
+            a.vcalls(),
+            a.vcall_resolved,
+            a.vcall_candidates,
+            a.vcall_none,
+            a.fields(),
+            a.field_typed,
+            a.field_raw,
+            a.fnv
+        );
+    }
+    if opts.lift.trace_vcall {
+        println!(
+            "Fase 5 --trace-vcall: {} call indiretos instrumentados com sc_trace_vcall* (atrás de #ifdef SC_TRACE_VCALL)",
+            s.vcall_traces
+        );
+    }
     println!("Gate 1(d) tree_sha256 = {}", o.tree_sha256);
     Ok(())
 }
@@ -208,6 +251,8 @@ fn lift_cmd(args: &[String]) -> Result<()> {
     let mut all = false;
     let mut split: Option<usize> = None;
     let mut opts = LiftOptions::default();
+    let mut ann_vcalls: Option<PathBuf> = None;
+    let mut ann_classes: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -228,6 +273,9 @@ fn lift_cmd(args: &[String]) -> Result<()> {
             "--all-flags" => opts.emit_all_defined_flags = true,
             "--no-stack-relax" => opts.stack_relax = false,
             "--allow-unsupported" => opts.allow_unsupported = true,
+            "--trace-vcall" => opts.trace_vcall = true,
+            "--annotate" => ann_vcalls = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--classes" => ann_classes = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-h" | "--help" => usage(),
             _ => bail!("argumento desconhecido: {a}"),
         }
@@ -244,7 +292,23 @@ fn lift_cmd(args: &[String]) -> Result<()> {
     if all {
         addrs = prog.funcs.keys().copied().filter(|a| !skip.contains(a)).collect();
     }
-    let fns = lift::lift_many(&prog, &addrs, transitive, &skip, &opts)?;
+    let mut fns = lift::lift_many(&prog, &addrs, transitive, &skip, &opts)?;
+    if ann_vcalls.is_some() || ann_classes.is_some() {
+        let ann = sc_recomp::annotate::Annotations::load(ann_vcalls.as_deref(), ann_classes.as_deref())?;
+        let mut st = sc_recomp::annotate::AnnStats::default();
+        for f in &mut fns {
+            let m = inp.funcs.get(&f.addr).map(|x| x.module.clone());
+            st.add(&sc_recomp::annotate::annotate_lifted(&prog, f, &ann, m.as_deref())?);
+        }
+        println!(
+            "anotações: {} (banners {}, vcall {}, campos {}, FNV {})",
+            st.total(),
+            st.banners,
+            st.vcalls(),
+            st.fields(),
+            st.fnv
+        );
+    }
     let what = if all {
         format!("lift --all ({} funções)", addrs.len())
     } else {
