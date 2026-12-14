@@ -13,7 +13,14 @@
  *     de sc_headless/sc_oracle_headless/testes) o Canvas é headless: sem janela, mesmos eventos de
  *     Canvas para o jogo (0x1ee1004/0x1ee1020/0x1ee100a), GL no-op.
  *
- * Fluxo de um frame (Canvas::Tick, com SDL3):
+ * Canvas::Tick (0x1002331e0) original = [NSApp run]; return false: NÃO volta enquanto o app roda, e todos os
+ * frames vêm do CVDisplayLink → GLViewRender → cSimCityApp::Tick(true). O override faz o mesmo: o laço de
+ * frames roda DENTRO do Tick e ele só devolve false na saída. (Um Tick por frame faria cSimCityApp::Run
+ * chamar também cSimCityApp::Tick(false) a cada frame — o caminho "janela invisível" de Run, já que o jogo
+ * chama SetVisible(false) no boot — e cada um dos dois PreInputTick dormiria até AppProperties[0x2c] =
+ * 33 ms: 66 ms/frame, ~14 fps. Ver out/phase4/flythrough_analysis.md §1.)
+ *
+ * Fluxo de um frame (dentro de Canvas::Tick, com SDL3):
  *   SDL_PollEvent → ScUiOverlay::process_event → (não capturado) EA::Input::Event → SendInputEvent
  *   / CanvasEvent (resize 0x1ee1003 flags 0x22, foco 0x1ee100e/f, minimizar 0x1ee1008, sair 0x1ee1009)
  *   → CanvasEvent 0x1ee1020 (update, dt real com teto) → GLViewRender() (0x1ee100a → cSimCityApp::Tick
@@ -27,6 +34,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "sc_manual.h"
 
@@ -63,6 +71,45 @@ struct ScManualSdl3Config {
     uint64_t auto_load_after_frames = 2;
     double dt_max = 0.25;             /* teto do dt de 0x1ee1020 (s) */
     bool verbose = false;
+
+    /* ---- percurso gravado de câmera (gate da Fase 4; só com SC_HAVE_SDL3) ----
+     * Com flythrough_seconds > 0: depois que a cidade termina de carregar (o jogo cria a cidade ativa —
+     * cGameAppMode::ActiveCity — e cGameUI::IsLoadingFinalized vira 1, logo depois da carga síncrona) e de
+     * mais flythrough_settle_s s sem frame > flythrough_slow_frame_ms (streaming e animação de entrada da
+     * câmera); sem --city, settle a partir do boot), roda um roteiro determinístico em função do progresso p = t/S (teclas de câmera, roda do
+     * mouse e arrasto com botão direito, via SendInputEvent) por S s reais, mede frame a frame e
+     * pede a saída ao terminar. Screenshots do frame do jogo em p = 0, 1/3, 2/3, 1
+     * (<flythrough_dir>/flythrough_tNN.ppm, NN = segundos) e CSV por frame. */
+    double flythrough_seconds = 0.0;
+    double flythrough_settle_s = 4.0;
+    double flythrough_load_timeout_s = 180.0;
+    double flythrough_slow_frame_ms = 250.0;  /* frame "lento" que reinicia o settle (TSan: frames de segundos) */
+    std::string flythrough_dir;        /* "" = sem screenshots/CSV */
+    bool flythrough_segment_shots = false; /* + 1 screenshot no fim de cada segmento do roteiro */
+    bool flythrough_quit = true;       /* pede a saída do jogo ao terminar */
+};
+
+/* Resultado do percurso gravado (ver ScManualSdl3Config::flythrough_*). */
+struct ScFlythroughReport {
+    bool requested = false, started = false, completed = false;
+    bool load_timeout = false;       /* começou por timeout (carga não detectada) */
+    double start_after_boot_s = 0.0; /* do 1º Tick ao início do percurso */
+    double load_wait_s = 0.0;        /* do pedido da cidade ao início (inclui a carga e o settle) */
+    double duration_s = 0.0, elapsed_s = 0.0;
+    uint64_t frames = 0;             /* frames inteiros dentro do percurso */
+    double fps_avg = 0.0;            /* frames / elapsed */
+    double fps_p1_low = 0.0;         /* 1000 / média do 1% de frames mais lentos */
+    double fps_min = 0.0;            /* 1000 / pior frame */
+    double frame_ms_avg = 0.0, frame_ms_p50 = 0.0, frame_ms_p99 = 0.0, frame_ms_max = 0.0;
+    double draw_calls_avg = 0.0;
+    uint64_t draw_calls_min = 0, draw_calls_max = 0;
+    uint64_t gl_errors_game = 0;     /* glGetError != 0 vistos pelo jogo (ou --gl-check) no percurso */
+    uint64_t gl_errors_frame = 0;    /* glGetError drenado 1x por frame pelo hook pré-swap no percurso */
+    uint32_t last_gl_error = 0;
+    uint64_t input_events = 0;       /* EA::Input::Event enviados pelo roteiro */
+    int32_t frame_cap_ms = -1;       /* AppProperties[0x2c] durante o percurso */
+    std::vector<std::string> screenshots;
+    std::string csv;
 };
 
 /* Configura antes do boot (antes de rodar __mod_init_func/main). Pode ser chamada de novo. */
@@ -110,6 +157,12 @@ struct ScManualSdl3Stats {
     int city_load_requests = 0;
     std::string city_load_status;
     uint64_t webview_calls = 0;     /* chamadas aos overrides de cEAWebKitWebView */
+    int32_t frame_cap_ms = -1;      /* AppProperties[0x2c] (teto de frame de cSimCityApp::PreInputTick) no último Tick */
+    uint32_t frame_cap_changes = 0;
+    bool vsync = false;             /* swap interval efetivo (último Canvas::SetVsync, ex.: OptionVsync do jogo) */
+    uint64_t gl_errors_frame_check = 0; /* glGetError drenado 1x por frame (hook pré-swap), boot inteiro */
+    uint64_t canvas_tick_calls = 0; /* chamadas do jogo a Canvas::Tick (= iterações de cSimCityApp::Run) */
+    ScFlythroughReport flythrough;
 };
 ScManualSdl3Stats sc_manual_sdl3_stats();
 

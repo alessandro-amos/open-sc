@@ -1,5 +1,5 @@
 /*
- * sc_simcity.cpp — Fase 4 (etapa 4/6): o jogo inteiro, arm64 nativo, com janela.
+ * sc_simcity.cpp — Fase 4 (etapas 4–6/6): o jogo inteiro, arm64 nativo, com janela.
  *
  * ScLoader (SimCitysub + fixups.bin) → ScRuntime (tabelas de libsc_recomp_game.a) → 889 shims headless,
  * sobrescritos por 337 OpenGL reais (SDL3, sc_shims_gl_real) e 19 de áudio (SDL3 Audio) → operator
@@ -8,6 +8,17 @@
  *
  *   out/build-arm64/sc_simcity --hidden --silent-audio --max-frames 30 --screenshot out/phase4/boot_frame.ppm
  *   out/build-arm64/sc_simcity --city Cities/city_1_1949944732_134646509_4226517216.egb
+ *   out/build-arm64/sc_simcity --city Cities/city_1_1949944732_134646509_4226517216.egb --hidden --silent-audio \
+ *       --flythrough-seconds 60                  (percurso gravado de câmera do gate; relatório flythrough.*)
+ *
+ * --framerate-cap N grava a opção do jogo OptionFramerateCap (menu Gráficos) em
+ * <user-data-dir>/ApplicationSupport/SimCity/Preferences/Preferences.prop antes do boot, como o menu de
+ * opções faria: 0 = sem teto (AppProperties[0x2c] = 0), 1 = 60 fps (17 ms), 2 = 30 fps (33 ms, padrão do jogo).
+ * Sem a opção, grava 2 (o padrão de uma instalação nova, medido: Preferences.prop criado pelo jogo com
+ * OptionFramerateCap 2) a cada execução, para o teto não depender de execuções anteriores (o jogo regrava o
+ * arquivo); --framerate-cap keep não mexe. O relatório sempre mostra o teto efetivo (loop.frame_cap_ms).
+ * --game-vsync 0|1|keep faz o mesmo com OptionVsync (padrão 1, o do jogo): o jogo a aplica chamando
+ * Canvas::SetVsync → SDL_GL_SetSwapInterval, por cima de --vsync. Com 1, o swap espera o vsync (60 Hz).
  *
  * Diretórios (nunca sujar o bundle nem ~/Library): cSimCityApp::Init (sem -devDirs) regrava
  * 0xa02151 = <dir do executável>/../Resources/SimCityUserData e 0xa02149 = <dir>/../SimCityData. O
@@ -53,6 +64,9 @@
 #define SC_SIMCITY_REPO_ROOT "."
 #endif
 
+/* Cobertura de funções do build diagnóstico TSan (runtime/tools/sc_tsan_cov.cpp define a versão forte). */
+extern "C" __attribute__((weak)) void sc_cov_dump(void) {}
+
 namespace {
 
 constexpr uint64_t kMain = 0x100005680;           /* _main(int, char**) */
@@ -74,6 +88,11 @@ struct Options {
     uint64_t screenshot_frame = 0;
     uint32_t cpus = 1;
     uint32_t stack_mb = 64;
+    double flythrough_seconds = 0, flythrough_settle = 4.0, flythrough_slow_ms = 250.0, flythrough_load_timeout = 180.0;
+    std::string flythrough_dir = SC_SIMCITY_REPO_ROOT "/out/phase4";
+    bool flythrough_segment_shots = false, no_png = false;
+    int framerate_cap = 2; /* padrão de instalação nova do jogo; -1 (--framerate-cap keep) = não mexe */
+    int game_vsync = 1;    /* OptionVsync; padrão de instalação nova do jogo; -1 (keep) = não mexe */
     std::vector<std::string> game_args;
 };
 
@@ -84,6 +103,9 @@ void usage() {
                  "                [--silent-audio | --no-audio] [--no-overlay] [--overlay-hidden]\n"
                  "                [--city <egb|save>] [--max-frames N] [--benchmark-seconds S]\n"
                  "                [--screenshot out.ppm] [--screenshot-frame N] [--cpus N] [--stack-mb N]\n"
+                 "                [--flythrough-seconds S] [--flythrough-settle S] [--flythrough-dir DIR]\n"
+                 "                [--flythrough-slow-ms MS] [--flythrough-load-timeout S] [--flythrough-segment-shots]\n"
+                 "                [--no-png] [--framerate-cap 0|1|2|keep] [--game-vsync 0|1|keep]\n"
                  "                [--gl-check] [--verbose] [--quiet] [-- <argumentos do jogo>]\n");
 }
 
@@ -107,8 +129,15 @@ bool parse(int argc, char **argv, Options *o) {
         else if (a == "--user-data-dir") { if (!val(&o->user_data_dir)) return false; }
         else if (a == "--city") { if (!val(&o->city)) return false; }
         else if (a == "--screenshot") { if (!val(&o->screenshot)) return false; }
+        else if (a == "--flythrough-dir") { if (!val(&o->flythrough_dir)) return false; }
+        else if ((a == "--framerate-cap" || a == "--game-vsync") && i + 1 < argc && std::string(argv[i + 1]) == "keep") {
+            (a == "--framerate-cap" ? o->framerate_cap : o->game_vsync) = -1;
+            ++i;
+        }
         else if (a == "--width" || a == "--height" || a == "--max-frames" || a == "--screenshot-frame" || a == "--cpus" ||
-                 a == "--stack-mb" || a == "--benchmark-seconds") {
+                 a == "--stack-mb" || a == "--benchmark-seconds" || a == "--flythrough-seconds" || a == "--flythrough-settle" ||
+                 a == "--flythrough-slow-ms" || a == "--flythrough-load-timeout" || a == "--framerate-cap" ||
+                 a == "--game-vsync") {
             if (!val(&v)) return false;
             char *end = nullptr;
             const double d = std::strtod(v.c_str(), &end);
@@ -122,7 +151,23 @@ bool parse(int argc, char **argv, Options *o) {
             else if (a == "--screenshot-frame") o->screenshot_frame = uint64_t(d);
             else if (a == "--cpus") o->cpus = uint32_t(d);
             else if (a == "--stack-mb") o->stack_mb = uint32_t(d);
-            else o->benchmark_seconds = d;
+            else if (a == "--flythrough-seconds") o->flythrough_seconds = d;
+            else if (a == "--flythrough-settle") o->flythrough_settle = d;
+            else if (a == "--flythrough-slow-ms") o->flythrough_slow_ms = d;
+            else if (a == "--flythrough-load-timeout") o->flythrough_load_timeout = d;
+            else if (a == "--framerate-cap") {
+                if (d != 0 && d != 1 && d != 2) {
+                    std::fprintf(stderr, "sc_simcity: --framerate-cap aceita 0, 1 ou 2\n");
+                    return false;
+                }
+                o->framerate_cap = int(d);
+            } else if (a == "--game-vsync") {
+                if (d != 0 && d != 1) {
+                    std::fprintf(stderr, "sc_simcity: --game-vsync aceita 0, 1 ou keep\n");
+                    return false;
+                }
+                o->game_vsync = int(d);
+            } else o->benchmark_seconds = d;
         } else if (a == "--hidden") o->hidden = true;
         else if (a == "--silent-audio") o->silent_audio = true;
         else if (a == "--no-audio") o->no_audio = true;
@@ -131,6 +176,8 @@ bool parse(int argc, char **argv, Options *o) {
         else if (a == "--no-overlay") o->no_overlay = true;
         else if (a == "--overlay-hidden") o->overlay_hidden = true;
         else if (a == "--gl-check") o->gl_check = true;
+        else if (a == "--flythrough-segment-shots") o->flythrough_segment_shots = true;
+        else if (a == "--no-png") o->no_png = true;
         else if (a == "--verbose" || a == "-v") o->verbose = true;
         else if (a == "--quiet") o->quiet = true;
         else if (a == "--help" || a == "-h") {
@@ -260,6 +307,51 @@ void seed_ecogame_scripts(const std::string &src, const std::string &dst) {
     if (cloned) std::fprintf(stderr, "sc_simcity: %d pacotes de scripts GlassBox semeados em %s\n", cloned, dst.c_str());
 }
 
+/* Uma opção do jogo em Preferences.prop (texto "Nome valor" por linha, o formato que o próprio jogo grava).
+ * OptionFramerateCap (Properties.txt 0x0f1e2951): SP::cConfigManager::ApplyOption a converte em
+ * AppProperties[0x2c] = 0/17/33 ms (níveis 0/1/2), o teto que cSimCityApp::PreInputTick (0x100005410) impõe
+ * dormindo. OptionVsync: Canvas::SetVsync. */
+void write_game_pref(const std::string &udd, const std::string &name, int level) {
+    const std::string dir = udd + "/ApplicationSupport/SimCity/Preferences";
+    const std::string path = dir + "/Preferences.prop";
+    mkdirs(dir);
+    std::string text, line;
+    if (FILE *f = std::fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+        std::fclose(f);
+    }
+    std::string out;
+    bool replaced = false;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        line = text.substr(pos, nl - pos);
+        if (line.rfind(name + " ", 0) == 0) {
+            line = name + " " + std::to_string(level);
+            replaced = true;
+        }
+        out += line;
+        out += '\n';
+        pos = nl + 1;
+    }
+    if (!replaced) out += name + " " + std::to_string(level) + "\n";
+    FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f || std::fwrite(out.data(), 1, out.size(), f) != out.size()) die("não consegui gravar " + path);
+    std::fclose(f);
+    std::fprintf(stderr, "sc_simcity: %s %d gravado em %s\n", name.c_str(), level, path.c_str());
+}
+
+/* PPM → PNG com sips (inspeção visual). */
+void ppm_to_png(const std::string &ppm) {
+    const size_t dot = ppm.rfind('.');
+    const std::string png = (dot == std::string::npos ? ppm : ppm.substr(0, dot)) + ".png";
+    const std::string cmd = "/usr/bin/sips -s format png " + shell_quote(ppm) + " --out " + shell_quote(png) + " >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) != 0) std::fprintf(stderr, "sc_simcity: sips falhou para %s\n", ppm.c_str());
+}
+
 /* Bundle-sombra (ver cabeçalho). Devolve o caminho do executável-sombra. */
 std::string make_shadow_bundle(const Options &o) {
     const std::string udd = absolute(o.user_data_dir);
@@ -311,6 +403,8 @@ int main(int argc, char **argv) {
      * EA::IO::GetSpecialDirectory (0x1001de6e0) monta "$HOME/Documents/" — é ali que o
      * cLocalSaveManager grava os jogos offline (SimCityMedia/Games/<usuário>/<jogo>/<box>/state_file_*.egb).
      * Sem isto, --city escreveria em ~/Documents/SimCityMedia do usuário real. */
+    if (o.framerate_cap >= 0) write_game_pref(udd, "OptionFramerateCap", o.framerate_cap);
+    if (o.game_vsync >= 0) write_game_pref(udd, "OptionVsync", o.game_vsync);
     ::setenv("HOME", (udd + "/home").c_str(), 1);
     ::setenv("TMPDIR", (udd + "/tmp/").c_str(), 1);
 
@@ -340,6 +434,15 @@ int main(int argc, char **argv) {
     mc.screenshot_frame = o.screenshot_frame;
     mc.auto_load_city = city;
     mc.verbose = o.verbose;
+    mc.flythrough_seconds = o.flythrough_seconds;
+    mc.flythrough_settle_s = o.flythrough_settle;
+    mc.flythrough_slow_frame_ms = o.flythrough_slow_ms;
+    mc.flythrough_load_timeout_s = o.flythrough_load_timeout;
+    mc.flythrough_segment_shots = o.flythrough_segment_shots;
+    if (o.flythrough_seconds > 0 && !o.flythrough_dir.empty()) {
+        mkdirs(o.flythrough_dir);
+        mc.flythrough_dir = absolute(o.flythrough_dir);
+    }
     sc_manual_sdl3_configure(mc);
 
     /* ---- shims + imagem ---- */
@@ -456,6 +559,28 @@ int main(int argc, char **argv) {
     std::printf("input.events=%" PRIu64 " sdl_events=%" PRIu64 " ui_captured=%" PRIu64 " canvas_events=%" PRIu64 "\n", s.input_events,
                 s.sdl_events, s.ui_captured_events, s.canvas_events);
     std::printf("quit=%d reason=%s\n", s.quit_requested, s.quit_reason.c_str());
+    std::printf("loop.canvas_tick_calls=%" PRIu64 " frame_cap_ms=%d frame_cap_changes=%u vsync=%d gl_errors_frame_check=%" PRIu64 "\n",
+                s.canvas_tick_calls, s.frame_cap_ms, s.frame_cap_changes, s.vsync ? 1 : 0, s.gl_errors_frame_check);
+    if (s.flythrough.requested) {
+        const ScFlythroughReport &f = s.flythrough;
+        std::printf("flythrough.started=%d completed=%d load_timeout=%d start_after_boot_s=%.2f load_wait_s=%.2f\n", f.started,
+                    f.completed, f.load_timeout, f.start_after_boot_s, f.load_wait_s);
+        std::printf("flythrough.duration_s=%.0f elapsed_s=%.3f frames=%" PRIu64 " frame_cap_ms=%d\n", f.duration_s, f.elapsed_s, f.frames,
+                    f.frame_cap_ms);
+        std::printf("flythrough.fps_avg=%.2f fps_p1=%.2f fps_min=%.2f\n", f.fps_avg, f.fps_p1_low, f.fps_min);
+        std::printf("flythrough.frame_ms_avg=%.2f p50=%.2f p99=%.2f max=%.2f\n", f.frame_ms_avg, f.frame_ms_p50, f.frame_ms_p99,
+                    f.frame_ms_max);
+        std::printf("flythrough.draw_calls_avg=%.1f min=%" PRIu64 " max=%" PRIu64 "\n", f.draw_calls_avg, f.draw_calls_min,
+                    f.draw_calls_max);
+        std::printf("flythrough.gl_errors=%" PRIu64 " (jogo %" PRIu64 ", dreno por frame %" PRIu64 ") last=0x%x input_events=%" PRIu64 "\n",
+                    f.gl_errors_game + f.gl_errors_frame, f.gl_errors_game, f.gl_errors_frame, f.last_gl_error, f.input_events);
+        for (const std::string &p : f.screenshots) {
+            if (!o.no_png && exists(p)) ppm_to_png(p);
+            std::printf("flythrough.screenshot=%s%s\n", p.c_str(), exists(p) ? "" : " (não gravado)");
+        }
+        if (!f.csv.empty()) std::printf("flythrough.csv=%s\n", f.csv.c_str());
+        std::printf("flythrough.gate_30fps=%s\n", f.completed && f.fps_avg >= 30.0 ? "PASSA" : "NÃO PASSA");
+    }
     if (s.screenshot_written)
         std::printf("screenshot=%s nonblack=%" PRIu64 "/%" PRIu64 " (%.1f%%) unique_colors=%" PRIu64 " mean_luma=%.1f overlay=%s\n",
                     s.screenshot_file.c_str(), s.screenshot_nonblack, s.screenshot_pixels,
@@ -474,6 +599,7 @@ int main(int argc, char **argv) {
 
     /* Sem destrutores estáticos/atexit guest (threads guest podem continuar vivas): fecha janela e
      * áudio e sai. */
+    sc_cov_dump();
     if (!o.no_audio) sc_audio_sdl3_shutdown();
     sc_manual_sdl3_shutdown();
     std::fflush(stderr);

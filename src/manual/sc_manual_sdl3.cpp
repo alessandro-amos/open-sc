@@ -61,6 +61,8 @@ constexpr uint64_t kSendCanvasEvent = 0x100231170; /* EA::App::Canvas::SendCanva
 constexpr uint64_t kGLViewRender = 0x100233960;    /* GLViewRender() → CanvasEvent 0x1ee100a */
 constexpr uint64_t kCurrentCursor = 0x100fc7408;   /* (anon)::sCurrentCursor */
 constexpr uint64_t kSpCanvas = 0x10047d6a0, kSpApp = 0x10047d730; /* SP::Canvas(), SP::App() */
+constexpr uint64_t kGAppProperties = 0x1011d5668; /* SP::gAppProperties (cDirectPropertyList*; +0x50 = int[] por id) */
+constexpr uint32_t kPropFrameCapMs = 0x2c;         /* lido por cSimCityApp::PreInputTick (0x100005410) */
 
 /* (0x1ee1001 = input: o jogo o gera sozinho a partir de SendInputEvent) */
 constexpr uint32_t kEvMove = 0x1ee1003, kEvInit = 0x1ee1004, kEvShutdown = 0x1ee1005, kEvQuit = 0x1ee1009, kEvUpdate = 0x1ee1020;
@@ -82,6 +84,15 @@ inline void st(uint64_t a, T v) {
     std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(a)), &v, sizeof v);
 }
 inline void ret(CpuCtx *ctx) { ctx->rsp += 8; }
+
+/* SP::AppProperties()->IntProp(id) sem chamar o guest (cDirectPropertyList::IntProp 0x1000055d0:
+ * [[this+0x50] + 4*id]). -1 se a lista ainda não existe. */
+int32_t app_int_prop(const CpuCtx *ctx, uint32_t id) {
+    const uint64_t list = ld<uint64_t>(img(ctx, kGAppProperties));
+    if (!list) return -1;
+    const uint64_t arr = ld<uint64_t>(list + 0x50);
+    return arr ? ld<int32_t>(arr + 4 * uint64_t(id)) : -1;
+}
 inline void ret_bool(CpuCtx *ctx, bool v) {
     ctx->rax = v ? 1 : 0;
     ret(ctx);
@@ -207,6 +218,17 @@ void copy_cstr(uint64_t dst, size_t n, const std::string &s) {
     st<char>(dst + c, 0);
 }
 
+/* Estado da cidade lido do jogo (ver read_city_state). */
+constexpr uint64_t kGameUI = 0x1009ae180;
+struct CityState {
+    uint64_t active_city = 0;
+    uint32_t ui_loading = 0;
+    uint8_t ui_finalized = 0;
+    bool operator!=(const CityState &o) const {
+        return (active_city != 0) != (o.active_city != 0) || ui_loading != o.ui_loading || ui_finalized != o.ui_finalized;
+    }
+};
+
 /* ---- Canvas: estado comum (real e headless) ------------------------------------------------------ */
 struct CanvasState {
     uint64_t canvas = 0;   /* EA::App::Canvas* guest (sCanvas) */
@@ -231,6 +253,12 @@ struct CanvasState {
     std::string city_status;
     bool city_auto_done = false;
     uint64_t cursor_next = 1;
+    int32_t frame_cap_ms = -2; /* AppProperties 0x2c visto no último Tick (-2 = ainda não lido) */
+    uint32_t frame_cap_changes = 0;
+    uint64_t tick_calls = 0;
+    CityState city{};
+    bool city_ready = false;          /* ActiveCity != 0 e cGameUI::IsLoadingFinalized (fim da carga da região/cidade) */
+    uint64_t city_ready_frame = 0;
 };
 CanvasState &C() {
     static CanvasState s;
@@ -453,6 +481,23 @@ uint32_t load_city_offline(CpuCtx *ctx, const std::string &path, std::string *wh
     return req ? box_id : 0;
 }
 
+/* Estado da cidade lido do jogo (sem efeitos colaterais): SC::cGameAppMode::ActiveCity() 0x1009c8df0 =
+ * AutoRefCount<GB::cIEcoGame> em +0x268 (não nulo depois que a cidade ativa foi criada pela carga) e
+ * SC::GameUI() 0x1009ae180 → cGameUI::IsLoading() 0x100c3cbd0 (+0xd4 != 0) / IsLoadingFinalized() (+0xd8). */
+CityState read_city_state(CpuCtx *ctx) {
+    CityState r;
+    GuestScope g(ctx);
+    const uint64_t app = g.call(img(ctx, kSpApp));
+    const uint64_t gam = app ? g.call(img(ctx, kGameAppMode), app) : 0;
+    if (gam) r.active_city = ld<uint64_t>(gam + 0x268);
+    const uint64_t ui = g.call(img(ctx, kGameUI));
+    if (ui) {
+        r.ui_loading = ld<uint32_t>(ui + 0xd4);
+        r.ui_finalized = ld<uint8_t>(ui + 0xd8);
+    }
+    return r;
+}
+
 void city_load_step(CpuCtx *ctx, const std::string &path) {
     CanvasState &c = C();
     ++c.city_requests;
@@ -491,6 +536,10 @@ struct Window {
     uint64_t shot_nonblack = 0, shot_pixels = 0, shot_unique = 0;
     double shot_luma = 0.0;
     bool want_shot_this_frame = false;
+    std::vector<std::string> pending_shots; /* screenshots do percurso a capturar no próximo pré-swap */
+    std::vector<std::string> shots_done;
+    uint64_t frame_gl_errors = 0;        /* glGetError drenado 1x por frame no pré-swap */
+    uint32_t frame_last_gl_error = 0;
     uint64_t swaps_at_tick_start = 0;
     bool in_tick = false;
     CpuCtx *tick_ctx = nullptr;
@@ -692,7 +741,10 @@ void translate_event(CpuCtx *ctx, const SDL_Event &e) {
     case SDL_EVENT_WINDOW_RESTORED:
     case SDL_EVENT_WINDOW_MAXIMIZED: c.minimized = false; break;
     case SDL_EVENT_WINDOW_SHOWN: c.visible = true; break;
-    case SDL_EVENT_WINDOW_HIDDEN: c.visible = false; break;
+    case SDL_EVENT_WINDOW_HIDDEN:
+        if (G().cfg.verbose) std::fprintf(stderr, "sc: canvas: SDL_EVENT_WINDOW_HIDDEN (frame %" PRIu64 ")\n", c.ticks);
+        c.visible = false;
+        break;
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
     case SDL_EVENT_QUIT: request_quit(ctx, "janela fechada"); break;
     default: break;
@@ -768,6 +820,19 @@ void pre_swap_hook(void *) {
     Window &w = W();
     ++c.game_swaps;
     const ScManualSdl3Config &cfg = G().cfg;
+    /* Erros GL do frame do jogo: 1 glGetError por frame (o flag é pegajoso até ser lido), antes do overlay.
+     * Os que o próprio jogo leu já estão em ScGlStats::gl_errors. */
+    for (int i = 0; i < 8; ++i) {
+        const GLenum e = glGetError();
+        if (e == GL_NO_ERROR) break;
+        ++w.frame_gl_errors;
+        w.frame_last_gl_error = e;
+    }
+    for (const std::string &shot : w.pending_shots) {
+        if (capture_ppm(shot, false)) w.shots_done.push_back(shot);
+        else std::fprintf(stderr, "sc: percurso: falha ao gravar %s\n", shot.c_str());
+    }
+    w.pending_shots.clear();
     if (w.want_shot_this_frame && !w.screenshot_done && !cfg.screenshot_path.empty()) {
         w.screenshot_done = capture_ppm(cfg.screenshot_path, true);
         if (w.screenshot_done) w.screenshot_file = cfg.screenshot_path;
@@ -793,6 +858,397 @@ void pre_swap_hook(void *) {
 }
 
 void apply_actions(CpuCtx *ctx);
+
+/* ---- percurso gravado de câmera ----------------------------------------------------------------------
+ * Roteiro determinístico em função do progresso p ∈ [0, 1) (escala com --flythrough-seconds). Cada
+ * segmento segura teclas de câmera (EA::Input key down/up com a VK do Win32 — os mesmos eventos do teclado
+ * real, via SendInputEvent), gira a roda do mouse (notches/s; + = aproximar) e/ou arrasta com um botão
+ * (px/s). A vista inicial da cidade já é o afastamento máximo (roda para trás não muda nada ali). Mapeamento
+ * medido no jogo (out/phase4/flythrough_analysis.md §3, diferença entre screenshots de
+ * cada segmento): W/A/S/D e setas deslocam, Q/E giram, Z/X e a roda aproximam/afastam, arrasto com o botão
+ * direito orbita (horizontal) e inclina (vertical); R/F não fazem nada. O controlador WASD bloqueia a
+ * órbita do mouse enquanto o deslocamento por teclado ainda tem inércia: arrastos vêm depois de um
+ * segmento parado. */
+struct FlySeg {
+    double p0, p1;
+    const char *keys;   /* letras/setas: "W", "AD", "<" (←), ">" (→), "^" (↑), "v" (↓) */
+    double wheel_per_s; /* notches/s (1 notch = 120 unidades EA) */
+    double drag_dx_per_s, drag_dy_per_s;
+    const char *what;
+    char button = 'R'; /* botão do arrasto: 'L', 'M' ou 'R' */
+};
+constexpr FlySeg kFlyScript[] = {
+    {0.000, 0.100, "", 1.5, 0, 0, "aproxima (roda) — borda da cidade e montanhas"},
+    {0.100, 0.220, "W", 0, 0, 0, "avança (W) sobre o terreno"},
+    {0.220, 0.320, "E", 0, 0, 0, "gira (E)"},
+    {0.320, 0.340, "", 0, 0, 0, "pausa (inércia do WASD)"},
+    {0.340, 0.440, "", 0, 150, 0, "orbita (arrasto com botão direito →)"},
+    {0.440, 0.540, "D", 1.0, 0, 0, "desloca à direita (D) + aproxima"},
+    {0.540, 0.640, "S", 0, 0, 0, "recua (S)"},
+    {0.640, 0.660, "", 0, 0, 0, "pausa (inércia do WASD)"},
+    {0.660, 0.740, "", 0, 0, 80, "inclina (arrasto com botão direito ↓)"},
+    {0.740, 0.840, "Q", 0, 0, 0, "gira (Q)"},
+    {0.840, 0.920, "A<", 0, 0, 0, "desloca à esquerda (A + ←)"},
+    {0.920, 1.001, "", -3.0, 0, 0, "afasta (roda) — visão geral"},
+};
+
+/* SC_FLY_SCRIPT (diagnóstico, para validar o mapeamento de controles): segmentos iguais separados por ';',
+ * cada um "teclas,roda/s,dx/s,dy/s,botão" (ex.: "W,0,0,0,R;,0,150,0,M"). Vazio = roteiro padrão. */
+struct FlyScript {
+    std::vector<FlySeg> segs;
+    std::vector<std::string> keys_store;
+};
+const std::vector<FlySeg> &fly_script() {
+    static FlyScript sc = [] {
+        FlyScript r;
+        const char *env = std::getenv("SC_FLY_SCRIPT");
+        if (!env || !*env) {
+            r.segs.assign(std::begin(kFlyScript), std::end(kFlyScript));
+            return r;
+        }
+        std::vector<std::string> parts;
+        std::string cur;
+        for (const char *q = env;; ++q) {
+            if (*q == ';' || !*q) {
+                parts.push_back(cur);
+                cur.clear();
+                if (!*q) break;
+            } else {
+                cur.push_back(*q);
+            }
+        }
+        r.keys_store.reserve(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i) {
+            char keys[32] = {0}, btn = 'R';
+            double wh = 0, dx = 0, dy = 0;
+            const std::string &pt = parts[i];
+            const size_t c1 = pt.find(',');
+            std::snprintf(keys, sizeof keys, "%s", pt.substr(0, c1).c_str());
+            if (c1 != std::string::npos) std::sscanf(pt.c_str() + c1 + 1, "%lf,%lf,%lf,%c", &wh, &dx, &dy, &btn);
+            r.keys_store.emplace_back(keys);
+            FlySeg sg{double(i) / double(parts.size()), double(i + 1) / double(parts.size()) + (i + 1 == parts.size() ? 0.001 : 0.0),
+                      nullptr, wh, dx, dy, "SC_FLY_SCRIPT", btn};
+            r.segs.push_back(sg);
+        }
+        for (size_t i = 0; i < r.segs.size(); ++i) r.segs[i].keys = r.keys_store[i].c_str();
+        return r;
+    }();
+    return sc.segs;
+}
+
+SDL_Scancode fly_scancode(char k) {
+    switch (k) {
+    case '<': return SDL_SCANCODE_LEFT;
+    case '>': return SDL_SCANCODE_RIGHT;
+    case '^': return SDL_SCANCODE_UP;
+    case 'v': return SDL_SCANCODE_DOWN;
+    default: return (k >= 'A' && k <= 'Z') ? SDL_Scancode(SDL_SCANCODE_A + (k - 'A')) : SDL_SCANCODE_UNKNOWN;
+    }
+}
+
+struct Fly {
+    enum Phase { Off, WaitLoad, Running, Done } phase = Off;
+    std::chrono::steady_clock::time_point t_request{}, t_last_slow{}, t0{};
+    bool saw_load_frame = false, have_slow = false;
+    double duration = 0.0;
+    int seg = -1;
+    std::string keys_down;     /* teclas seguradas agora */
+    bool rdrag = false;
+    char drag_button = 'R';
+    double drag_x = 0, drag_y = 0, wheel_acc = 0.0;
+    std::vector<double> frame_ms;
+    std::vector<uint64_t> draws;
+    uint64_t gl_err_game0 = 0, gl_err_frame0 = 0, input0 = 0, input_sent = 0;
+    int next_shot = 0;         /* 0..3 → p = 0, 1/3, 2/3, 1 */
+    ScFlythroughReport rep;
+};
+Fly &F() {
+    static Fly f;
+    return f;
+}
+
+std::string fly_shot_path(const char *tag) {
+    const ScManualSdl3Config &cfg = G().cfg;
+    if (cfg.flythrough_dir.empty()) return {};
+    return with_slash(cfg.flythrough_dir) + "flythrough_" + tag + ".ppm";
+}
+
+void fly_send(CpuCtx *ctx, const SDL_Event &e) {
+    translate_event(ctx, e);
+    ++F().input_sent;
+}
+void fly_key(CpuCtx *ctx, char k, bool down) {
+    SDL_Event e{};
+    e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    e.key.scancode = fly_scancode(k);
+    e.key.mod = SDL_KMOD_NONE;
+    e.key.down = down;
+    fly_send(ctx, e);
+}
+void fly_rbutton(CpuCtx *ctx, bool down, float x, float y) {
+    SDL_Event e{};
+    e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    const char b = F().drag_button;
+    e.button.button = b == 'L' ? SDL_BUTTON_LEFT : b == 'M' ? SDL_BUTTON_MIDDLE : SDL_BUTTON_RIGHT;
+    e.button.down = down;
+    e.button.x = x;
+    e.button.y = y;
+    fly_send(ctx, e);
+}
+void fly_motion(CpuCtx *ctx, float x, float y, float dx, float dy) {
+    SDL_Event e{};
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.x = x;
+    e.motion.y = y;
+    e.motion.xrel = dx;
+    e.motion.yrel = dy;
+    e.motion.state = !F().rdrag ? 0 : F().drag_button == 'L' ? SDL_BUTTON_LMASK : F().drag_button == 'M' ? SDL_BUTTON_MMASK : SDL_BUTTON_RMASK;
+    fly_send(ctx, e);
+}
+void fly_wheel(CpuCtx *ctx, float notches, float x, float y) {
+    SDL_Event e{};
+    e.type = SDL_EVENT_MOUSE_WHEEL;
+    e.wheel.y = notches;
+    e.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+    e.wheel.mouse_x = x;
+    e.wheel.mouse_y = y;
+    fly_send(ctx, e);
+}
+
+/* Solta tudo o que o roteiro segura. */
+void fly_release(CpuCtx *ctx) {
+    Fly &f = F();
+    for (char k : f.keys_down) fly_key(ctx, k, false);
+    f.keys_down.clear();
+    if (f.rdrag) {
+        fly_rbutton(ctx, false, float(f.drag_x), float(f.drag_y));
+        f.rdrag = false;
+    }
+}
+
+/* Aplica o segmento do roteiro para o progresso p (chamado 1x por frame, antes do update/render). */
+void fly_drive(CpuCtx *ctx, double p, double dt) {
+    Fly &f = F();
+    const ScManualSdl3Config &cfg = G().cfg;
+    const std::vector<FlySeg> &script = fly_script();
+    int seg = -1;
+    for (int i = 0; i < int(script.size()); ++i)
+        if (p >= script[i].p0 && p < script[i].p1) seg = i;
+    const float cx = float(cfg.width) * 0.5f, cy = float(cfg.height) * 0.5f;
+    if (seg != f.seg) {
+        if (f.seg >= 0 && cfg.flythrough_segment_shots) {
+            char tag[32];
+            std::snprintf(tag, sizeof tag, "seg%02d", f.seg);
+            const std::string path = fly_shot_path(tag);
+            if (!path.empty()) {
+                f.rep.screenshots.push_back(path);
+                W().pending_shots.push_back(path);
+            }
+        }
+        fly_release(ctx);
+        f.seg = seg;
+        f.wheel_acc = 0.0;
+        if (seg >= 0) {
+            const FlySeg &s = script[size_t(seg)];
+            if (cfg.verbose) std::fprintf(stderr, "sc: percurso: p=%.3f segmento %d: %s\n", p, seg, s.what);
+            for (const char *k = s.keys; *k; ++k) {
+                fly_key(ctx, *k, true);
+                f.keys_down.push_back(*k);
+            }
+            if (s.drag_dx_per_s != 0.0 || s.drag_dy_per_s != 0.0) {
+                /* começa deslocado para o arrasto inteiro caber na janela */
+                const double secs = (s.p1 - s.p0) * f.duration;
+                f.drag_x = std::clamp(double(cx) - s.drag_dx_per_s * secs * 0.5, 8.0, double(cfg.width) - 8.0);
+                f.drag_y = std::clamp(double(cy) - s.drag_dy_per_s * secs * 0.5, 8.0, double(cfg.height) - 8.0);
+                f.drag_button = s.button;
+                fly_motion(ctx, float(f.drag_x), float(f.drag_y), 0, 0);
+                fly_rbutton(ctx, true, float(f.drag_x), float(f.drag_y));
+                f.rdrag = true;
+            }
+        }
+    }
+    if (seg < 0) return;
+    const FlySeg &s = script[size_t(seg)];
+    if (f.rdrag) {
+        const double nx = std::clamp(f.drag_x + s.drag_dx_per_s * dt, 1.0, double(cfg.width) - 1.0);
+        const double ny = std::clamp(f.drag_y + s.drag_dy_per_s * dt, 1.0, double(cfg.height) - 1.0);
+        const float dx = float(std::lround(nx) - std::lround(f.drag_x)), dy = float(std::lround(ny) - std::lround(f.drag_y));
+        f.drag_x = nx;
+        f.drag_y = ny;
+        if (dx != 0.0f || dy != 0.0f) fly_motion(ctx, float(std::lround(nx)), float(std::lround(ny)), dx, dy);
+    }
+    if (s.wheel_per_s != 0.0) {
+        f.wheel_acc += s.wheel_per_s * dt;
+        /* notches inteiros (como um mouse real): o resto fica para o próximo frame */
+        const double whole = std::trunc(f.wheel_acc);
+        if (whole != 0.0) {
+            f.wheel_acc -= whole;
+            fly_wheel(ctx, float(whole), cx, cy);
+        }
+    }
+}
+
+double fly_percentile(std::vector<double> v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t i = std::min(v.size() - 1, size_t(std::ceil(q * double(v.size()))) - (q > 0 ? 1 : 0));
+    return v[i];
+}
+
+void fly_finish(CpuCtx *ctx, std::chrono::steady_clock::time_point now) {
+    Fly &f = F();
+    Window &w = W();
+    CanvasState &c = C();
+    const ScManualSdl3Config &cfg = G().cfg;
+    fly_release(ctx);
+    f.phase = Fly::Done;
+    ScFlythroughReport &r = f.rep;
+    r.completed = w.fly.completed();
+    r.elapsed_s = std::chrono::duration<double>(now - f.t0).count();
+    r.frames = f.frame_ms.size();
+    double sum = 0.0;
+    for (double m : f.frame_ms) sum += m;
+    r.frame_ms_avg = r.frames ? sum / double(r.frames) : 0.0;
+    r.fps_avg = r.elapsed_s > 0 ? double(r.frames) / r.elapsed_s : 0.0;
+    std::vector<double> sorted = f.frame_ms;
+    std::sort(sorted.begin(), sorted.end(), std::greater<double>());
+    const size_t n1 = std::max<size_t>(1, sorted.size() / 100);
+    double worst = 0.0;
+    for (size_t i = 0; i < n1 && i < sorted.size(); ++i) worst += sorted[i];
+    r.fps_p1_low = sorted.empty() ? 0.0 : 1000.0 / (worst / double(std::min(n1, sorted.size())));
+    r.frame_ms_max = sorted.empty() ? 0.0 : sorted.front();
+    r.fps_min = r.frame_ms_max > 0 ? 1000.0 / r.frame_ms_max : 0.0;
+    r.frame_ms_p50 = fly_percentile(f.frame_ms, 0.50);
+    r.frame_ms_p99 = fly_percentile(f.frame_ms, 0.99);
+    uint64_t dsum = 0, dmin = UINT64_MAX, dmax = 0;
+    for (uint64_t d : f.draws) {
+        dsum += d;
+        dmin = std::min(dmin, d);
+        dmax = std::max(dmax, d);
+    }
+    r.draw_calls_avg = f.draws.empty() ? 0.0 : double(dsum) / double(f.draws.size());
+    r.draw_calls_min = f.draws.empty() ? 0 : dmin;
+    r.draw_calls_max = dmax;
+    const ScGlStats gs = sc_gl_real_stats();
+    r.gl_errors_game = gs.gl_errors - f.gl_err_game0;
+    r.gl_errors_frame = w.frame_gl_errors - f.gl_err_frame0;
+    r.last_gl_error = r.gl_errors_frame ? w.frame_last_gl_error : (r.gl_errors_game ? gs.last_gl_error : 0);
+    r.input_events = f.input_sent;
+    r.frame_cap_ms = c.frame_cap_ms;
+    if (!cfg.flythrough_dir.empty()) {
+        r.csv = with_slash(cfg.flythrough_dir) + "flythrough_frames.csv";
+        if (FILE *out = std::fopen(r.csv.c_str(), "w")) {
+            std::fprintf(out, "frame,t_ms,frame_ms,draw_calls\n");
+            double t = 0.0;
+            for (size_t i = 0; i < f.frame_ms.size(); ++i) {
+                t += f.frame_ms[i];
+                std::fprintf(out, "%zu,%.3f,%.3f,%" PRIu64 "\n", i + 1, t, f.frame_ms[i], i < f.draws.size() ? f.draws[i] : 0);
+            }
+            std::fclose(out);
+        } else {
+            r.csv.clear();
+        }
+    }
+    std::fprintf(stderr,
+                 "sc: percurso: fim em %.2f s: %" PRIu64 " frames, %.2f fps médio, 1%% low %.2f fps, %.2f ms/frame (p99 %.2f), "
+                 "%.1f draw calls/frame, gl_errors %" PRIu64 "+%" PRIu64 ", %" PRIu64 " eventos de input\n",
+                 r.elapsed_s, r.frames, r.fps_avg, r.fps_p1_low, r.frame_ms_avg, r.frame_ms_p99, r.draw_calls_avg, r.gl_errors_game,
+                 r.gl_errors_frame, r.input_events);
+    if (cfg.flythrough_seconds > 0.0 && cfg.flythrough_quit) request_quit(ctx, "--flythrough-seconds");
+}
+
+void fly_start(CpuCtx *ctx, std::chrono::steady_clock::time_point now, double duration, bool timeout) {
+    Fly &f = F();
+    Window &w = W();
+    CanvasState &c = C();
+    (void)ctx;
+    f.phase = Fly::Running;
+    f.t0 = now;
+    f.duration = duration;
+    f.seg = -1;
+    f.frame_ms.clear();
+    f.draws.clear();
+    f.frame_ms.reserve(size_t(duration * 120) + 16);
+    f.draws.reserve(size_t(duration * 120) + 16);
+    f.gl_err_game0 = sc_gl_real_stats().gl_errors;
+    f.gl_err_frame0 = w.frame_gl_errors;
+    f.input_sent = 0;
+    f.next_shot = 0;
+    f.rep = ScFlythroughReport{};
+    f.rep.requested = f.rep.started = true;
+    f.rep.load_timeout = timeout;
+    f.rep.duration_s = duration;
+    f.rep.start_after_boot_s = std::chrono::duration<double>(now - c.t_first).count();
+    f.rep.load_wait_s = std::chrono::duration<double>(now - f.t_request).count();
+    w.fly = ScUiFlythroughRecorder(duration);
+    w.fly.start(std::chrono::duration<double>(now - c.t_first).count());
+    std::fprintf(stderr, "sc: percurso: início (%.0f s) no frame %" PRIu64 ", %.2f s após o boot%s; AppProperties[0x2c] = %d ms\n", duration,
+                 c.ticks, f.rep.start_after_boot_s, timeout ? " (timeout da carga!)" : "", c.frame_cap_ms);
+}
+
+/* Chamado no começo de cada frame (depois do SDL_PollEvent): estado de espera, medição do frame anterior,
+ * screenshots e input do roteiro. frame_ms = duração do frame anterior. */
+void fly_frame_begin(CpuCtx *ctx, std::chrono::steady_clock::time_point now, double frame_ms) {
+    Fly &f = F();
+    CanvasState &c = C();
+    Window &w = W();
+    const ScManualSdl3Config &cfg = G().cfg;
+    if (f.phase == Fly::Off) {
+        if (cfg.flythrough_seconds <= 0.0) return;
+        f.phase = Fly::WaitLoad;
+        f.t_request = now;
+        f.saw_load_frame = cfg.auto_load_city.empty(); /* sem cidade: só o settle a partir do boot */
+        f.rep.requested = true;
+    }
+    if (f.phase == Fly::WaitLoad) {
+        if (c.city_ready) f.saw_load_frame = true;
+        if (!f.saw_load_frame || frame_ms > cfg.flythrough_slow_frame_ms) {
+            f.t_last_slow = now;
+            f.have_slow = true;
+        }
+        const double since_slow = f.have_slow ? std::chrono::duration<double>(now - f.t_last_slow).count() : 1e9;
+        const double waited = std::chrono::duration<double>(now - f.t_request).count();
+        if (f.saw_load_frame && since_slow >= cfg.flythrough_settle_s) fly_start(ctx, now, cfg.flythrough_seconds, false);
+        else if (waited >= cfg.flythrough_load_timeout_s) fly_start(ctx, now, cfg.flythrough_seconds, true);
+        else return;
+        /* frame de início: screenshot t00, input do 1º segmento */
+        const std::string t00 = fly_shot_path("t00");
+        if (!t00.empty()) {
+            w.pending_shots.push_back(t00);
+            f.rep.screenshots.push_back(t00);
+        }
+        f.next_shot = 1;
+        fly_drive(ctx, 0.0, 0.0);
+        return;
+    }
+    if (f.phase != Fly::Running) return;
+    f.frame_ms.push_back(frame_ms);
+    const double t = std::chrono::duration<double>(now - f.t0).count();
+    const bool done = w.fly.on_frame(std::chrono::duration<double>(now - c.t_first).count());
+    const double p = std::min(1.0, t / f.duration);
+    /* screenshots em p = 1/3, 2/3 (t20/t40 em 60 s) e 1 (t60) */
+    while (f.next_shot <= 3 && p >= double(f.next_shot) / 3.0) {
+        char tag[16];
+        std::snprintf(tag, sizeof tag, "t%02.0f", f.duration * double(f.next_shot) / 3.0);
+        const std::string path = fly_shot_path(tag);
+        if (!path.empty()) {
+            w.pending_shots.push_back(path);
+            f.rep.screenshots.push_back(path);
+        }
+        ++f.next_shot;
+    }
+    if (done) {
+        fly_finish(ctx, now);
+        return;
+    }
+    fly_drive(ctx, p, frame_ms / 1000.0);
+}
+
+/* Fim do frame: draw calls do frame (account_frame já rodou). */
+void fly_frame_end() {
+    Fly &f = F();
+    if (f.phase == Fly::Running) f.draws.push_back(C().draw_last_frame);
+}
 
 bool window_init(CpuCtx *ctx, uint64_t self) {
     (void)ctx;
@@ -837,7 +1293,12 @@ bool window_init(CpuCtx *ctx, uint64_t self) {
                 w.ui.sim_paused = false;
             }
         }
-        if (!cfg.hidden) SDL_StartTextInput(w.sdl);
+        if (!cfg.hidden) {
+            SDL_ShowWindow(w.sdl);
+            SDL_RaiseWindow(w.sdl);
+            SDL_PumpEvents();
+            SDL_StartTextInput(w.sdl);
+        }
         sc_gl_real_set_pre_swap_hook(&pre_swap_hook, nullptr);
     }
     int pw = cfg.width, ph = cfg.height;
@@ -938,8 +1399,13 @@ void apply_actions(CpuCtx *ctx) {
     w.actions_pending = false;
     const ScUiActions a = w.actions;
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - c.t_first).count();
-    if (a.start_flythrough_60s) w.fly.start(now);
-    if (a.stop_flythrough) w.fly.stop(now);
+    (void)now;
+    if (a.start_flythrough_60s && F().phase != Fly::Running) {
+        F().t_request = std::chrono::steady_clock::now();
+        fly_start(ctx, std::chrono::steady_clock::now(), 60.0, false);
+        fly_drive(ctx, 0.0, 0.0);
+    }
+    if (a.stop_flythrough && F().phase == Fly::Running) fly_finish(ctx, std::chrono::steady_clock::now());
     if (a.toggle_pause) w.ui.sim_paused = !w.ui.sim_paused;
     if (a.set_speed >= 1) w.ui.sim_speed = a.set_speed;
     if (a.request_load_city) {
@@ -998,8 +1464,14 @@ ScManualSdl3Stats sc_manual_sdl3_stats() {
     s.city_load_requests = c.city_requests;
     s.city_load_status = c.city_status;
     s.webview_calls = G().webview_calls.load();
+    s.frame_cap_ms = c.frame_cap_ms;
+    s.frame_cap_changes = c.frame_cap_changes;
+    s.vsync = c.vsync;
+    s.canvas_tick_calls = c.tick_calls;
 #if defined(SC_HAVE_SDL3)
     const Window &w = W();
+    s.gl_errors_frame_check = w.frame_gl_errors;
+    s.flythrough = F().rep;
     s.window_created = w.sdl != nullptr;
     s.overlay_initialized = w.overlay && w.overlay->initialized();
     s.gl_version = w.gl_version;
@@ -1070,8 +1542,8 @@ void sc_fn_1002327e0(CpuCtx *ctx) {
     ret_bool(ctx, true);
 }
 
-/* bool Canvas::Tick() — UM frame (o original era [NSApp run], que não volta). */
-void sc_fn_1002331e0(CpuCtx *ctx) {
+/* Um frame do laço do Canvas (o que o run loop Cocoa fazia por frame do CVDisplayLink). Devolve !quit. */
+static bool canvas_frame(CpuCtx *ctx) {
     CanvasState &c = C();
     const ScManualSdl3Config &cfg = G().cfg;
     const auto now = std::chrono::steady_clock::now();
@@ -1089,6 +1561,9 @@ void sc_fn_1002331e0(CpuCtx *ctx) {
     window_tick_events(ctx);
 #endif
     const double frame_ms = dt * 1000.0;
+#if defined(SC_HAVE_SDL3)
+    if (c.ticks > 1) fly_frame_begin(ctx, now, frame_ms);
+#endif
     if (dt > cfg.dt_max) dt = cfg.dt_max;
     if (dt < 0) dt = 0;
 
@@ -1097,6 +1572,28 @@ void sc_fn_1002331e0(CpuCtx *ctx) {
         send_move_event(ctx, kMoveResizeRenderer, c.pw, c.ph);
     }
     if (c.canvas) send_update_event(ctx, float(dt));
+    {
+        const int32_t cap = app_int_prop(ctx, kPropFrameCapMs);
+        if (cap != c.frame_cap_ms) {
+            if (c.frame_cap_ms != -2) ++c.frame_cap_changes;
+            std::fprintf(stderr, "sc: canvas: frame %" PRIu64 ": AppProperties[0x2c] (teto de frame do PreInputTick) = %d ms\n", c.ticks, cap);
+            c.frame_cap_ms = cap;
+        }
+    }
+    if (c.city_requests > 0) {
+        const CityState cs = read_city_state(ctx);
+        if (cs != c.city || c.ticks == 1) {
+            if (cfg.verbose)
+                std::fprintf(stderr, "sc: canvas: frame %" PRIu64 ": cidade ativa=%s, GameUI IsLoading=%u Finalized=%u\n", c.ticks,
+                             cs.active_city ? "sim" : "não", cs.ui_loading, unsigned(cs.ui_finalized));
+        }
+        c.city = cs;
+        if (!c.city_ready && cs.active_city && cs.ui_finalized) {
+            c.city_ready = true;
+            c.city_ready_frame = c.ticks;
+            std::fprintf(stderr, "sc: canvas: frame %" PRIu64 ": cidade carregada (ActiveCity != 0, cGameUI::IsLoadingFinalized)\n", c.ticks);
+        }
+    }
     if (!c.city_auto_done && !cfg.auto_load_city.empty() && c.ticks >= cfg.auto_load_after_frames) {
         c.city_auto_done = true;
         city_load_step(ctx, cfg.auto_load_city);
@@ -1123,16 +1620,16 @@ void sc_fn_1002331e0(CpuCtx *ctx) {
         }
     }
     apply_actions(ctx);
-    if (c.ticks > 1) {
-        w.fps60.push(std::chrono::duration<double>(now - c.t_first).count(), frame_ms / 1000.0);
-        w.fly.on_frame(std::chrono::duration<double>(now - c.t_first).count());
-    }
+    if (c.ticks > 1) w.fps60.push(std::chrono::duration<double>(now - c.t_first).count(), frame_ms / 1000.0);
     w.ui.fps = frame_ms > 0 ? 1000.0 / frame_ms : 0.0;
     w.ui.frame_ms = frame_ms;
 #endif
     c.t_last = std::chrono::steady_clock::now();
     account_frame(frame_ms);
-    if (cfg.verbose && (c.ticks <= 5 || c.ticks % 60 == 0))
+#if defined(SC_HAVE_SDL3)
+    fly_frame_end();
+#endif
+    if (cfg.verbose && (c.ticks <= 5 || c.ticks % 60 == 0 || frame_ms > 250.0))
         std::fprintf(stderr, "sc: canvas: frame %" PRIu64 " dt=%.2f ms draws=%" PRIu64 " swaps(jogo)=%" PRIu64 "\n", c.ticks, frame_ms,
                      c.draw_last_frame, c.game_swaps);
 
@@ -1141,8 +1638,34 @@ void sc_fn_1002331e0(CpuCtx *ctx) {
         std::chrono::duration<double>(c.t_last - c.t_first).count() >= cfg.benchmark_seconds)
         request_quit(ctx, "--benchmark-seconds");
     if (c.quit) request_quit(ctx, c.quit_reason.c_str()); /* garante 0x1ee1009 uma vez */
-    ret_bool(ctx, !c.quit);
+    return !c.quit;
 }
+
+/* bool Canvas::Tick() — o original é `[sApp run]; return false` (0x1002331e0): o run loop Cocoa não volta
+ * enquanto o app roda e bombeia todos os frames (CVDisplayLink → update 0x1ee1020; drawView → GLViewRender
+ * → cSimCityApp::Tick(true)). Aqui o laço de frames roda dentro do Tick e só devolve false na saída, como o
+ * original — cSimCityApp::Run (0x1000052e0) então sai do seu laço. Devolver a cada frame faria Run chamar
+ * também cSimCityApp::Tick(drawFlag) por frame (Run toma esse caminho com a janela "invisível": o jogo chama
+ * Canvas::SetVisible(false) no boot e nunca SetVisible(true) sem a UI HTML) → dois PreInputTick por frame,
+ * cada um dormindo até AppProperties[0x2c] ms. Chamada reentrante (alguém bombeando o Canvas de dentro de
+ * um frame): um frame só, devolvendo !quit. */
+static int g_tick_depth = 0;
+void sc_fn_1002331e0(CpuCtx *ctx) {
+    CanvasState &c = C();
+    ++c.tick_calls;
+    if (g_tick_depth > 0) {
+        if (G().cfg.verbose) std::fprintf(stderr, "sc: canvas: Canvas::Tick reentrante (frame %" PRIu64 ")\n", c.ticks);
+        ret_bool(ctx, canvas_frame(ctx));
+        return;
+    }
+    ++g_tick_depth;
+    while (canvas_frame(ctx)) {
+    }
+    --g_tick_depth;
+    ret_bool(ctx, false);
+}
+
+
 
 /* void Canvas::Quit() — próximo Tick devolve false. */
 void sc_fn_100233210(CpuCtx *ctx) {
@@ -1214,17 +1737,20 @@ void sc_fn_100232ee0(CpuCtx *ctx) {
     ret(ctx);
 }
 
-/* bool GetVisible() const / void SetVisible(bool) — com --hidden o jogo continua "visível" (desenha). */
+/* bool GetVisible() const / void SetVisible(bool) — com --hidden o jogo continua "visível" (desenha).
+ * No boot o jogo chama SetVisible(false) 3× esperando o EAWebKit mostrar a janela depois; como o
+ * EAWebKit é cortado (D8), em modo janela visível (!hidden) nunca escondemos a janela SDL3. */
 void sc_fn_100232f50(CpuCtx *ctx) { ret_bool(ctx, C().canvas != 0 && C().visible); }
 void sc_fn_100232fa0(CpuCtx *ctx) {
     const bool v = (ctx->rsi & 0xFF) != 0;
 #if defined(SC_HAVE_SDL3)
-    if (W().sdl && !G().cfg.hidden) {
-        if (v) SDL_ShowWindow(W().sdl);
-        else SDL_HideWindow(W().sdl);
+    if (W().sdl && !G().cfg.hidden && v) {
+        SDL_ShowWindow(W().sdl);
+        SDL_RaiseWindow(W().sdl);
     }
 #endif
-    C().visible = v;
+    if (G().cfg.verbose) std::fprintf(stderr, "sc: canvas: SetVisible(%d) (frame %" PRIu64 ")\n", int(v), C().ticks);
+    C().visible = G().cfg.hidden ? v : true;
     ret(ctx);
 }
 
