@@ -1,0 +1,79 @@
+# metadata/renames.toml — comandos determinísticos da Fase 5 (renomeação/tipagem estruturada).
+#
+# Consumido por:   sc-migrate apply-renames --renames metadata/renames.toml --compile-commands <dir> [--dry-run]
+# Alimentado por:  sc-migrate batch-fetch (modo haiku-commands → entradas `status = "proposed"`)
+#                  e por edição manual (revisão humana muda `proposed` → `approved`).
+#
+# O apply-renames fala com /usr/bin/clangd (LSP JSON-RPC): localiza cada símbolo pelo documentSymbol
+# (escopo qualificado exato), confere offset/tamanho do membro pelo hover do clangd, pede
+# `textDocument/rename` e aplica os WorkspaceEdits de todos os comandos sobre o MESMO snapshot, em
+# ordem reversa de offset por arquivo, conferindo que cada trecho substituído é exatamente o nome
+# antigo. Membros dentro de `offsetof(T, m)` (os `static_assert` dos headers do 5.1), que o rename do
+# clangd não alcança, são cobertos à parte com o tipo `T` confirmado por `textDocument/definition`.
+# Depois de gravar, um clangd novo reabre os arquivos: se surgir erro que não existia (p.ex. o membro
+# usado no corpo de um `#define`), TODOS os arquivos são restaurados (desligar: --no-verify).
+# Reaplicar o mesmo arquivo é idempotente ("já aplicado").
+# Nada é aplicado ao código levantado (`src/recomp/`, gerado); o alvo são os headers do Passo 5.1
+# (cópia de trabalho: o gerador marca "NÃO EDITAR") e o C++ migrado (`src/manual/`, `out/phase5/candidates/`).
+#
+# ---------------------------------------------------------------------------------------------
+# Campos comuns
+#   status   = "approved" (padrão se ausente; aplicado)
+#            | "proposed" (vindo do lote; só com --include-proposed)
+#            | "conflict" (propostas divergentes; nunca aplicado — resolver à mão)
+#            | "rejected" (nunca aplicado)
+#   source   = origem opcional, p.ex. "batch:msgbatch_01...:hc-1009200c0" ou "manual"
+#   evidence = frase factual curta que justifica o comando (do modelo ou do revisor)
+#
+# [[rename]]        renomeia um membro/símbolo declarado no escopo qualificado `scope`
+#   scope = "GB::cEcoGameEffect"     classe (ou namespace) que declara o símbolo
+#   from  = "m_0x60"                 nome atual exato; membros sem nome dos headers do 5.1 são m_0x<hex>
+#                                    (`field_60` é aceito como o mesmo membro)
+#   to    = "mpEcoGame"              identificador C++ novo (sem `__`, sem `_Maiúscula`, não-palavra-chave)
+#   file  = "out/phase5/headers/GB/cEcoGameEffect.h"   (opcional) dica de arquivo
+#   votes / alternatives             (opcionais) preenchidos pelo batch-fetch ao agregar propostas
+#
+# [[const_name]]    acrescenta `static constexpr <type> <name> = <value>;` ao corpo da classe `scope`
+#   scope = "GB::cEcoGameEffect"
+#   value = "0x7"                    inteiro (hex ou decimal; `-` permitido)
+#   name  = "kParamUnitSlot"
+#   type  = "uint32_t"               (opcional; padrão: uint32_t se couber, senão uint64_t; int64_t se negativo)
+#   Membros static constexpr não mudam o layout. Idempotente (mesmo nome+valor já presente → nada).
+#
+# [[field_type]]    troca o tipo do membro no `offset` de `class` (confere offset e tamanho via hover)
+#   class  = "GB::cEcoGameEffect"
+#   offset = "0x60"
+#   type   = "GB::cEcoGame*"         ponteiro só substitui campo de 8 B; inteiro/float só do mesmo tamanho
+#
+# [[local_rename]]  renomeia local/parâmetro dentro de uma função (C++ migrado)
+#   function = "GB::cEcoGameEffect::Update"   nome (qualificado ou não) da função no documentSymbol
+#   from     = "v1"
+#   to       = "nUnitCount"
+#   file     = "src/manual/GBEcoGameEffect_migrated.cpp"   (opcional) dica de arquivo
+# ---------------------------------------------------------------------------------------------
+#
+# Exemplos (comentados: este arquivo versionado não aplica nada em arquivos existentes):
+#
+# [[rename]]
+# scope = "GB::cEcoGameEffect"
+# from = "m_0x60"
+# to = "mpEcoGame"
+# status = "approved"
+# evidence = "ctor grava rsi (cEcoGame*) em [rdi+0x60]"
+#
+# [[const_name]]
+# scope = "GB::cEcoGameEffect"
+# value = "0x7"
+# name = "kParamUnitSlot"
+#
+# [[field_type]]
+# class = "GB::cEcoGameEffect"
+# offset = "0x60"
+# type = "GB::cEcoGame*"
+#
+# [[local_rename]]
+# function = "GB::cEcoGameEffect::Update"
+# from = "v1"
+# to = "nUnitCount"
+
+schema_version = 1
