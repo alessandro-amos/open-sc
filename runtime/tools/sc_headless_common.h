@@ -456,8 +456,9 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
             if (!next(&o->gameplay_script)) return false;
             if (o->gameplay_script == "none") o->gameplay_script.clear();
             else if (o->gameplay_script != "layers" && o->gameplay_script != "tools" &&
-                     o->gameplay_script != "disasters" && o->gameplay_script != "all") {
-                *err = "--gameplay-script desconhecido: " + o->gameplay_script + " (none|layers|tools|disasters|all)";
+                     o->gameplay_script != "disasters" && o->gameplay_script != "all" &&
+                     o->gameplay_script != "deep") {
+                *err = "--gameplay-script desconhecido: " + o->gameplay_script + " (none|layers|tools|disasters|all|deep)";
                 return false;
             }
         } else if (a == "--disaster-idx") {
@@ -1464,6 +1465,12 @@ inline constexpr uint64_t kVtblToolTornado = 0x100f87b00;   /* __ZTVN2SC12cToolT
 inline constexpr uint64_t kVtblToolUFO = 0x100f87d18;       /* __ZTVN2SC8cToolUFOE (+0x10 = vptr) */
 inline constexpr uint64_t kVtblToolDisasterPlop = 0x100f8d018; /* __ZTVN2SC17cToolDisasterPlopE (+0x10 = vptr) */
 inline constexpr uint64_t kVtblToolMonsterTester = 0x100f8d230; /* __ZTVN2SC18cToolMonsterTesterE (+0x10 = vptr) */
+inline constexpr uint64_t kVtblToolPathPlacer = 0x100f874b8;    /* __ZTVN2SC15cToolPathPlacerE (+0x10 = vptr) */
+inline constexpr uint64_t kVtblToolMetaLotZone = 0x100f872a0;   /* __ZTVN2SC16cToolMetaLotZoneE (+0x10 = vptr) */
+inline constexpr uint64_t kVtblToolPlop = 0x100f876d0;          /* __ZTVN2SC9cToolPlopE (+0x10 = vptr) */
+inline constexpr uint64_t kVtblToolBulldozer = 0x100f87068;     /* __ZTVN2SC14cToolBulldozerE (+0x10 = vptr) */
+inline constexpr uint64_t kSendInputEvent = 0x100231890;        /* (anon)::SendInputEvent(EA::Input::Event*) */
+inline constexpr uint64_t kExecRoadDrawType = 0x100c8a960;      /* ExecuteRoadDrawType(SC::cIGameUI*, char*) */
 inline constexpr uint64_t kSafeGap = 65536; /* oráculo: chamadas guest 64 KiB abaixo do quadro host */
 
 struct GameplayState {
@@ -1471,20 +1478,28 @@ struct GameplayState {
     uint64_t ready_frame = 0;
     uint32_t num_layers = 0;
     uint32_t num_tools = 0;
-    std::vector<int32_t> unique_tool_indices; /* 1 ferramenta por classe (vptr distinto) */
-    std::vector<std::pair<int32_t, int32_t>> disaster_entries; /* (disaster_type, unit_entry_idx) */
+    std::vector<int32_t> unique_tool_indices; /* ferramentas selecionadas (1 por classe + extras no modo deep) */
+    std::vector<uint64_t> unique_tool_vptrs;  /* vptr correspondente */
+    std::vector<std::pair<int32_t, int32_t>> disaster_entries; /* (kind, id_or_idx) */
     size_t layer_cursor = 0;
     int32_t active_layer = -1;
     size_t tool_cursor = 0;
     int32_t active_tool = -1;
+    uint32_t tool_substep = 0;
+    uint32_t road_draw_mode = 0;
+    uint32_t sim_boost_steps = 0;
     size_t disaster_cursor = 0;
     int32_t active_disaster_slot = -1;
     uint64_t active_disaster_frame = 0;
     uint32_t layers_toggled = 0;
     uint32_t tools_exercised = 0;
+    uint32_t mouse_events_sent = 0;
+    uint32_t extra_simticks = 0;
     uint32_t disasters_spawned = 0;
     uint32_t units_inspected = 0;
     uint32_t camera_ops = 0;
+    uint64_t ev_buf = 0;
+    int32_t last_mx = 640, last_my = 360;
 };
 
 struct Run {
@@ -1697,7 +1712,45 @@ inline void checkpoint(State &st, uint64_t frame) {
     log(st, "scgame frame %" PRIu64 " clock_ns=%" PRIu64, frame, sc_shims_det_clock_peek());
 }
 
-/* Passo determinístico de gameplay (--gameplay-script layers|tools|disasters|all) sobre a cidade ativa. */
+inline void send_mouse_move(State &st, GameplayState &gp, int32_t x, int32_t y) {
+    if (!gp.ev_buf) gp.ev_buf = galloc(st, 0x30);
+    uint8_t ev[0x28]{};
+    const uint32_t dev = 2, typ = 7;
+    const int64_t id = -1;
+    const int32_t dx = x - gp.last_mx, dy = -(y - gp.last_my);
+    std::memcpy(ev + 0x00, &dev, 4);
+    std::memcpy(ev + 0x08, &id, 8);
+    std::memcpy(ev + 0x10, &typ, 4);
+    std::memcpy(ev + 0x14, &x, 4);
+    std::memcpy(ev + 0x18, &y, 4);
+    std::memcpy(ev + 0x1c, &dx, 4);
+    std::memcpy(ev + 0x20, &dy, 4);
+    std::memcpy(gptr(gp.ev_buf), ev, sizeof ev);
+    call_guest_addr(st, kSendInputEvent, {gp.ev_buf}, "SendInputEvent(mouse_move)");
+    gp.last_mx = x;
+    gp.last_my = y;
+    ++gp.mouse_events_sent;
+}
+
+inline void send_mouse_button(State &st, GameplayState &gp, uint32_t btn, bool down, int32_t x, int32_t y) {
+    if (!gp.ev_buf) gp.ev_buf = galloc(st, 0x30);
+    uint8_t ev[0x28]{};
+    const uint32_t dev = 2, typ = 5, code = 1000 + btn;
+    const int64_t id = -1;
+    const uint8_t d = down ? 1 : 0;
+    std::memcpy(ev + 0x00, &dev, 4);
+    std::memcpy(ev + 0x08, &id, 8);
+    std::memcpy(ev + 0x10, &typ, 4);
+    std::memcpy(ev + 0x14, &code, 4);
+    std::memcpy(ev + 0x18, &d, 1);
+    std::memcpy(ev + 0x1c, &x, 4);
+    std::memcpy(ev + 0x20, &y, 4);
+    std::memcpy(gptr(gp.ev_buf), ev, sizeof ev);
+    call_guest_addr(st, kSendInputEvent, {gp.ev_buf}, "SendInputEvent(mouse_btn)");
+    ++gp.mouse_events_sent;
+}
+
+/* Passo determinístico de gameplay (--gameplay-script layers|tools|disasters|all|deep) sobre a cidade ativa. */
 inline void gameplay_step(State &st, uint64_t frame) {
     const std::string &mode = st.opt.gameplay_script;
     if (mode.empty()) return;
@@ -1730,16 +1783,36 @@ inline void gameplay_step(State &st, uint64_t frame) {
         const uint64_t vp_ufo = st.host(kVtblToolUFO + 0x10);
         const uint64_t vp_dplop = st.host(kVtblToolDisasterPlop + 0x10);
         const uint64_t vp_mtest = st.host(kVtblToolMonsterTester + 0x10);
+        const uint64_t vp_road = st.host(kVtblToolPathPlacer + 0x10);
+        const uint64_t vp_zone = st.host(kVtblToolMetaLotZone + 0x10);
+        const uint64_t vp_plop = st.host(kVtblToolPlop + 0x10);
+        const uint64_t vp_doze = st.host(kVtblToolBulldozer + 0x10);
+        const bool is_deep = (mode == "deep");
         std::vector<uint64_t> seen_vptrs;
+        uint32_t road_cnt = 0, zone_cnt = 0, plop_cnt = 0;
         std::vector<int32_t> seen_disaster_entries;
         for (uint32_t i = 0; i < gp.num_tools; ++i) {
             const uint64_t tp = vcall(st, ui, kUiToolFromIndexVt, {i}, "cGameUI::ToolFromIndex");
             if (!tp) continue;
             const uint64_t vp = gload<uint64_t>(tp);
-            if (std::find(seen_vptrs.begin(), seen_vptrs.end(), vp) == seen_vptrs.end()) {
+            const bool is_disaster_tool = (vp == vp_tornado || vp == vp_ufo || vp == vp_dplop || vp == vp_mtest);
+            bool take = false;
+            if (is_deep && is_disaster_tool) {
+                /* no modo deep os desastres são disparados de forma controlada na Fase C (--disaster-idx) */
+                take = false;
+            } else if (std::find(seen_vptrs.begin(), seen_vptrs.end(), vp) == seen_vptrs.end()) {
                 seen_vptrs.push_back(vp);
-                gp.unique_tool_indices.push_back(int32_t(i));
+                take = true;
+            } else if (is_deep) {
+                if (vp == vp_road && road_cnt < 4) { take = true; ++road_cnt; }
+                else if (vp == vp_zone && zone_cnt < 3) { take = true; ++zone_cnt; }
+                else if (vp == vp_plop && plop_cnt < 4) { take = true; ++plop_cnt; }
             }
+            if (take) {
+                gp.unique_tool_indices.push_back(int32_t(i));
+                gp.unique_tool_vptrs.push_back(vp);
+            }
+            (void)vp_doze;
             if (vp == vp_tornado || vp == vp_ufo || vp == vp_dplop || vp == vp_mtest) {
                 const uint32_t uid = gload<uint32_t>(tp + 0x38); /* cTool::mnTargetUnitEntryId (FNV ID) */
                 const int32_t uentry = int32_t(vcall(st, tp, kToolTargetUnitIdxVt, {}, "cTool::GetTargetUnitEntryIndex"));
@@ -1766,12 +1839,14 @@ inline void gameplay_step(State &st, uint64_t frame) {
     }
 
     const uint64_t dt_frame = frame - gp.ready_frame;
-    const bool do_layers = (mode == "layers" || mode == "all");
-    const bool do_tools = (mode == "tools" || mode == "all");
-    const bool do_disasters = (mode == "disasters" || mode == "all");
+    const bool is_deep = (mode == "deep");
+    const bool do_layers = (mode == "layers" || mode == "all" || is_deep);
+    const bool do_tools = (mode == "tools" || mode == "all" || is_deep);
+    const bool do_disasters = (mode == "disasters" || mode == "all" || is_deep);
 
-    /* Fase A: cicla todos os data maps (cLayerManager) + seleção de unidades + câmera */
-    if (do_layers && gp.layer_cursor < gp.num_layers && (dt_frame % 2 == 0)) {
+    /* Fase A (deep: 1 layer/frame para sobrar tempo para arrastes e ciclo dia/noite) */
+    const uint64_t layer_stride = is_deep ? 1 : 2;
+    if (do_layers && gp.layer_cursor < gp.num_layers && (dt_frame % layer_stride == 0)) {
         const uint64_t lm = vcall(st, ui, kUiLayerManagerVt, {}, "cGameUI::LayerManager");
         if (lm) {
             if (gp.active_layer >= 0) {
@@ -1810,22 +1885,82 @@ inline void gameplay_step(State &st, uint64_t frame) {
         gp.active_layer = -1;
     }
 
-    /* Fase B: ativa cada classe única de ferramenta (SCTool*), clica, dá escape e desativa */
+    /* Fase B: ativa cada ferramenta; no modo deep faz arraste real de mouse (rua/zona/plop/bulldoze) */
     if (do_tools && (!do_layers || gp.layer_cursor >= gp.num_layers) && gp.tool_cursor < gp.unique_tool_indices.size()) {
-        if (gp.active_tool < 0) {
-            const int32_t ti = gp.unique_tool_indices[gp.tool_cursor];
-            vcall(st, ui, kUiActivateToolVt, {uint64_t(ti)}, "UIActivateTool");
+        if (!is_deep) {
+            if (gp.active_tool < 0) {
+                const int32_t ti = gp.unique_tool_indices[gp.tool_cursor];
+                vcall(st, ui, kUiActivateToolVt, {uint64_t(ti)}, "UIActivateTool");
+                gp.active_tool = ti;
+            } else if (dt_frame % 3 == 1) {
+                vcall(st, ui, kUiLeftClickVt, {}, "OnLeftMouseClick");
+                vcall(st, ui, kUiLeftDoubleClickVt, {}, "OnLeftMouseDoubleClick");
+            } else if (dt_frame % 3 == 2) {
+                vcall(st, ui, kUiEscapeKeyVt, {}, "HandleEscapeKey");
+                vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool");
+                gp.active_tool = -1;
+                ++gp.tool_cursor;
+                ++gp.tools_exercised;
+            }
+            return;
+        }
+        const int32_t ti = gp.unique_tool_indices[gp.tool_cursor];
+        const uint64_t vp = gp.unique_tool_vptrs[gp.tool_cursor];
+        const uint64_t vp_road = st.host(kVtblToolPathPlacer + 0x10);
+        const int32_t ox = int32_t((gp.tool_cursor % 5) * 45);
+        const int32_t oy = int32_t(((gp.tool_cursor / 5) % 4) * 35);
+        const int32_t x0 = 420 + ox, y0 = 280 + oy;
+        const int32_t x1 = 760 + ox, y1 = 420 + oy;
+        switch (gp.tool_substep++) {
+        case 0:
+            vcall(st, ui, kUiActivateToolVt, {uint64_t(ti)}, "UIActivateTool(deep)");
             gp.active_tool = ti;
-        } else if (dt_frame % 3 == 1) {
-            vcall(st, ui, kUiLeftClickVt, {}, "OnLeftMouseClick");
-            vcall(st, ui, kUiLeftDoubleClickVt, {}, "OnLeftMouseDoubleClick");
-        } else if (dt_frame % 3 == 2) {
-            vcall(st, ui, kUiEscapeKeyVt, {}, "HandleEscapeKey");
-            vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool");
+            if (vp == vp_road) {
+                const char *modes[5] = {"0", "1", "2", "3", "4"};
+                call_guest_addr(st, kExecRoadDrawType, {ui, gstr(st, modes[gp.road_draw_mode % 5])}, "ExecuteRoadDrawType");
+                ++gp.road_draw_mode;
+            }
+            send_mouse_move(st, gp, x0, y0);
+            break;
+        case 1:
+            send_mouse_button(st, gp, 0, true, x0, y0);
+            break;
+        case 2:
+            send_mouse_move(st, gp, x0 + (x1 - x0) / 3, y0 + (y1 - y0) / 3);
+            break;
+        case 3:
+            send_mouse_move(st, gp, x0 + 2 * (x1 - x0) / 3, y0 + 2 * (y1 - y0) / 3);
+            break;
+        case 4:
+            send_mouse_move(st, gp, x1, y1);
+            break;
+        case 5:
+            send_mouse_button(st, gp, 0, false, x1, y1);
+            vcall(st, ui, kUiLeftClickVt, {}, "OnLeftMouseClick(deep)");
+            break;
+        case 6:
+            /* 2º clique no ponto final (confirma estradas em arco/curva e plops) */
+            send_mouse_button(st, gp, 0, true, x1, y1);
+            send_mouse_button(st, gp, 0, false, x1, y1);
+            vcall(st, ui, kUiLeftDoubleClickVt, {}, "OnLeftMouseDoubleClick(deep)");
+            break;
+        default:
+            vcall(st, ui, kUiEscapeKeyVt, {}, "HandleEscapeKey(deep)");
+            vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(deep)");
             gp.active_tool = -1;
+            gp.tool_substep = 0;
             ++gp.tool_cursor;
             ++gp.tools_exercised;
+            break;
         }
+        return;
+    }
+
+    /* Fase B2 (deep): avança 400 SimTicks em passos de 20 para cruzar ciclo dia → noite (SCGraphicsLights/Pedestrians/Zombies) */
+    if (is_deep && gp.sim_boost_steps < 20) {
+        vcall(st, city, vt::kEgUpdateBySimTicks, {20}, "cEcoGame::UpdateBySimTicks(deep_night)");
+        gp.extra_simticks += 20;
+        ++gp.sim_boost_steps;
         return;
     }
 
@@ -2105,9 +2240,9 @@ inline void stage_scgame(State &st) {
     if (!o.gameplay_script.empty()) {
         const auto &gp = scg::g_run.gp;
         fact(st, "scgame.gameplay.summary",
-             fmt("mode=%s layers_toggled=%u/%u tools_exercised=%u/%zu disasters_spawned=%u/%zu units_inspected=%u camera_ops=%u",
+             fmt("mode=%s layers_toggled=%u/%u tools_exercised=%u/%zu mouse_events=%u extra_simticks=%u disasters_spawned=%u/%zu units_inspected=%u camera_ops=%u",
                  o.gameplay_script.c_str(), gp.layers_toggled, gp.num_layers, gp.tools_exercised, gp.unique_tool_indices.size(),
-                 gp.disasters_spawned, gp.disaster_entries.size(), gp.units_inspected, gp.camera_ops));
+                 gp.mouse_events_sent, gp.extra_simticks, gp.disasters_spawned, gp.disaster_entries.size(), gp.units_inspected, gp.camera_ops));
     }
     fact(st, "scgame.webview_calls", fmt("%" PRIu64, s.webview_calls));
     fact(st, "scgame.audio_hal_srnd_fixed", fmt("%" PRIu64, scg::g_srnd_fixed.load()));
