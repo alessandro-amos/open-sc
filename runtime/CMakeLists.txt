@@ -326,4 +326,5 @@ endif()
 
 include(tools/sc_headless_targets.cmake)
 include(tools/sc_gl_real_targets.cmake)
+include(tools/sc_audio_sdl3_targets.cmake)
 include(tools/sc_ui_overlay_targets.cmake)
