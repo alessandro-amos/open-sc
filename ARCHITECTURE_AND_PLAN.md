@@ -285,7 +285,7 @@ Por que não Python: regerar 127 mil funções a cada mudança no lifter precisa
   - `sc_shadow` (Record & Shadow Mode + guarda FFI `sc_ffi_catch_guest` contra `GuestException`, 742 checks `arm64`/`x86_64`, 7/7 mutações pegas).
   - `sc_multi_city_gate.sh` (20 cidades estratificadas em 11 regiões + ações `--script-actions` + roundtrip): **65/65 pares `arm64`×`x86_64` e 265/265 checkpoints idênticos byte a byte**.
   - `--stage scgame` (`sc_scgame_gate.sh`, camada `SC::` completa): **6/6 cidades idênticas byte a byte** em 300 frames completos, elevando a cobertura real sob oráculo Rosetta 2 de `16,97%` para **`48,03%` (61.708 funções)** (`SCTerrain` 83%, `SCTransport` 67%, `SCGraphics` 66%, `SCZoning` 58%, `SCUI` 55%, `GlassBox` 43%).
-  - `sc_simcity --deterministic` (framebuffers idênticos byte a byte), `sc_cov` (1,19× overhead), auditoria de mutação `sc_gate_mutation_test.sh` (G1..G4) e `LICENSE` MIT + `scripts/build_from_app.sh`.
+  - `sc_simcity --deterministic` (framebuffers idênticos byte a byte), `sc_cov` (1,19× overhead), auditoria de mutação `sc_gate_mutation_test.sh` (G1..G4) e `LICENSE` LGPL-3.0 + `scripts/build_from_app.sh`.
 - [ ] **Próxima etapa — Migração limpa para crates Rust (validados em Shadow Mode):** `sc-dbpf` → `sc-egb` → `sc-ecomap` → `sc-render` (`wgpu`), sempre com gate de 0 divergência no `sc_shadow` + `sc_multi_city_gate` + `sc_scgame_gate`.
 - **Gate por função/módulo migrado:** passa no diferencial (`sc_diff_fn` / `sc_shadow`) + nos gates multi-cidade e `--stage scgame` com 0 divergência. Sem isso, o override não entra.
 

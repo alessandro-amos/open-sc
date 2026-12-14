@@ -117,4 +117,4 @@ With the C++ verification fortress and 48%+ Rosetta 2 oracle coverage in place, 
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Third-party Dear ImGui in `third_party/imgui/` is MIT-licensed.
+GNU Lesser General Public License v3.0 (LGPL-3.0) — see [LICENSE](LICENSE). Third-party Dear ImGui in `third_party/imgui/` is MIT-licensed.
