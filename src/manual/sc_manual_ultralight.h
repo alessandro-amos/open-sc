@@ -36,6 +36,9 @@ struct ScUltralightConfig {
     std::string log_dir;        /* ul_console.log, live_sc_simcity_client.log, ul_events.log, ul_fs.log */
     std::string inject_js;      /* (dev) arquivo .js avaliado em todo window object novo, depois de window.Client */
     std::string cookie_file;    /* jar de cookies persistente (o EAWebKit original persistia; ex.: SCC de sessão) */
+    std::string cache_dir;      /* ul::Config::cache_path (Session persistente: cookie.jar.db, localStorage); vazio →
+                                 * <user_data_dir>/UltralightCache (ou <log_dir>/UltralightCache). Nunca o diretório
+                                 * corrente: com cache_path "" o Ultralight criaria ./default/ onde o jogo foi aberto. */
     double snapshot_every_s = 0; /* >0: grava ul_view<N>_tSSS.png no log_dir a cada S s (diagnóstico) */
     bool offline_session = true; /* sem cookie SCC, semeia a sessão do usuário offline do jogo (UserData) */
     bool verbose = false;

@@ -13,9 +13,9 @@
  *
  * --framerate-cap N grava a opção do jogo OptionFramerateCap (menu Gráficos) em
  * <user-data-dir>/ApplicationSupport/SimCity/Preferences/Preferences.prop antes do boot, como o menu de
- * opções faria: 0 = sem teto (AppProperties[0x2c] = 0), 1 = 60 fps (17 ms), 2 = 30 fps (33 ms, padrão do jogo).
- * Sem a opção, grava 2 (o padrão de uma instalação nova, medido: Preferences.prop criado pelo jogo com
- * OptionFramerateCap 2) a cada execução, para o teto não depender de execuções anteriores (o jogo regrava o
+ * opções faria: 0 = sem teto (AppProperties[0x2c] = 0), 1 = 60 fps (17 ms), 2 = 30 fps (33 ms, padrão de
+ * uma instalação nova do jogo). Sem a opção, grava 0 a cada execução (com OptionVsync 1 o swap espera o vsync:
+ * ~60 fps suaves desde o boot), para o teto não depender de execuções anteriores (o jogo regrava o
  * arquivo); --framerate-cap keep não mexe. O relatório sempre mostra o teto efetivo (loop.frame_cap_ms).
  * --game-vsync 0|1|keep faz o mesmo com OptionVsync (padrão 1, o do jogo): o jogo a aplica chamando
  * Canvas::SetVsync → SDL_GL_SetSwapInterval, por cima de --vsync. Com 1, o swap espera o vsync (60 Hz).
@@ -94,7 +94,7 @@ struct Options {
     double flythrough_seconds = 0, flythrough_settle = 4.0, flythrough_slow_ms = 250.0, flythrough_load_timeout = 180.0;
     std::string flythrough_dir = SC_SIMCITY_REPO_ROOT "/out/phase4";
     bool flythrough_segment_shots = false, no_png = false;
-    int framerate_cap = 2; /* padrão de instalação nova do jogo; -1 (--framerate-cap keep) = não mexe */
+    int framerate_cap = 0; /* sem teto (o vsync do jogo limita a 60 Hz); -1 (--framerate-cap keep) = não mexe */
     int game_vsync = 1;    /* OptionVsync; padrão de instalação nova do jogo; -1 (keep) = não mexe */
     std::vector<std::string> game_args;
     /* UI HTML original via Ultralight (só com SC_HAVE_ULTRALIGHT): ligada por padrão; o overlay ImGui
@@ -538,6 +538,7 @@ int main(int argc, char **argv) {
         uc.verbose = o.verbose;
         if (!o.ultralight_inject.empty()) uc.inject_js = absolute(o.ultralight_inject);
         uc.cookie_file = udd + "/ultralight_cookies.txt";
+        uc.cache_dir = udd + "/UltralightCache"; /* Session persistente do Ultralight (nunca o diretório corrente) */
         uc.offline_session = !o.ultralight_no_offline_session;
         uc.snapshot_every_s = o.ultralight_snapshots;
         set_progress("ultralight");
@@ -613,7 +614,8 @@ int main(int argc, char **argv) {
     std::printf("frames.ticks=%" PRIu64 " render_events=%" PRIu64 " game_swaps=%" PRIu64 " own_swaps=%" PRIu64
                 " overlay_frames=%" PRIu64 "\n",
                 s.ticks, s.render_events, s.game_swaps, s.own_swaps, s.overlay_frames);
-    std::printf("frames.fps_avg=%.1f frame_ms_max=%.1f elapsed_s=%.2f\n", s.fps_avg, s.frame_ms_max, s.elapsed_s);
+    std::printf("frames.fps_avg=%.1f fps_avg_last60s=%.1f frame_ms_max=%.1f elapsed_s=%.2f\n", s.fps_avg, s.fps_avg_60s, s.frame_ms_max,
+                s.elapsed_s);
     std::printf("gl.draw_calls_total=%" PRIu64 " last_frame=%" PRIu64 " max_frame=%" PRIu64 " frames_with_draws=%" PRIu64 "\n",
                 gs.draw_calls, s.draw_calls_last_frame, s.draw_calls_max_frame, s.frames_with_draws);
     std::printf("gl.calls=%" PRIu64 " swaps=%" PRIu64 " errors=%" PRIu64 " last_error=0x%x fallback_noop=%" PRIu64

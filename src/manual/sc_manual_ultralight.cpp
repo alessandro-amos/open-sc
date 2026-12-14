@@ -81,6 +81,7 @@ constexpr uint64_t kBindingsHasMethod = 0x1008aed20;  /* hasMethod(char const*) 
 constexpr uint64_t kBindingsInvoke = 0x1008aed40;     /* invokeMethod(char const*, JSV* args, unsigned n, JSV* res) */
 constexpr uint64_t kLoadUpdate = 0x1008a90b0;      /* cEAWebKitWebView::LoadUpdate(LoadInfo&) */
 constexpr uint64_t kCreateView = 0x1008a9230;      /* cEAWebKitWebView::CreateView(CreateViewInfo&) */
+constexpr uint64_t kDestroyView = 0x1008a9300;     /* cEAWebKitWebView::DestroyView(DestroyViewInfo&) */
 constexpr uint64_t kRefGetJSValue = 0x1008aea00;   /* cWebViewJavaScriptValueRef::GetJSValue() */
 constexpr uint64_t kStrAssignC = 0x100005a60;      /* eastl::string::operator=(char const*) */
 constexpr uint64_t kStrAssign = 0x10004ad80;       /* eastl::string::operator=(eastl::string const&) */
@@ -499,6 +500,7 @@ struct Packages {
 };
 
 constexpr uint32_t T_HTML = 0xDD6233D6, T_JS = 0x67771F5C, T_CSS = 0x2C978DB6, T_PNG = 0x2F7D0004, T_TTF = 0x276CA4B9;
+constexpr uint32_t T_GIF = 0x2F7D0007, T_JPG = 0x3F8662EA; /* loadingBar.gif, ajax-loader.gif, Credits_Background.jpg... */
 constexpr uint32_t G_PACKED = 0x40464200, G_LAYOUT = 0x0B074E5A, G_FONTS = 0x0CE7480E;
 constexpr uint32_t T_LOCALE_JSON = 0x0A98EAF0, G_LOCALE = 0x02FABF01;
 
@@ -508,6 +510,8 @@ const char *ext_for_type(uint32_t t) {
     case T_JS: return "js";
     case T_CSS: return "css";
     case T_PNG: return "png";
+    case T_GIF: return "gif";
+    case T_JPG: return "jpg";
     case T_TTF: return "ttf";
     case T_LOCALE_JSON: return "json";
     default: return "bin";
@@ -536,6 +540,7 @@ struct ViewState {
     bool ui_capture = false;
     std::string url_game; /* último URL no formato do jogo (game://...) */
     std::vector<int> pending_load;
+    bool close_requested = false, close_sent = false; /* window.close() → DestroyView no próximo pump */
     uint64_t id = 0;
 };
 using ViewRef = std::shared_ptr<ViewState>;
@@ -923,7 +928,18 @@ public:
             if (!r.ok) r.why = "resource tgi ausente";
         } else {
             const auto dot = base.find_last_of('.');
-            const std::string stem = dot == std::string::npos ? base : base.substr(0, dot);
+            std::string stem = dot == std::string::npos ? base : base.substr(0, dot);
+            /* "Grupo!Instância.ext" (chave de recurso por nome, ex.: <script src="DataBindings!Garbage.js"> do
+             * SimCity Global UI 312D90C8.html): grupo = FNV-1(lower(grupo)) com o bit 31 ligado (DataBindings →
+             * 0x8792243B no SimCity_Game.package), instância = FNV-1(lower(instância)). Sem isto as 41 DataBindings
+             * (simcity.Garbage, simcity.Roads...) nunca carregavam e o update da região lançava exceção antes de
+             * PostGameCommand("uiLoaded"): a tela de loading nunca fechava. */
+            std::vector<uint32_t> named_groups;
+            if (const auto bang = stem.find('!'); bang != std::string::npos && bang > 0) {
+                const uint32_t gh = fnv1(lower(stem.substr(0, bang)));
+                named_groups = {gh | 0x80000000u, gh};
+                stem = stem.substr(bang + 1);
+            }
             const std::string ext = dot == std::string::npos ? "" : lower(base.substr(dot + 1));
             uint32_t t = 0;
             if (ext == "html" || ext == "htm")
@@ -934,6 +950,10 @@ public:
                 t = T_CSS;
             else if (ext == "png")
                 t = T_PNG;
+            else if (ext == "gif")
+                t = T_GIF;
+            else if (ext == "jpg" || ext == "jpeg")
+                t = T_JPG;
             else if (ext == "ttf" || ext == "otf")
                 t = T_TTF;
             if (t) {
@@ -949,6 +969,7 @@ public:
                     t = T_LOCALE_JSON;
                     gp = {G_LOCALE};
                 }
+                if (!named_groups.empty()) gp = named_groups;
                 if (const Rec *rec = pk.find(t, inst, gp)) {
                     r.ok = true;
                     r.rec = *rec;
@@ -967,6 +988,8 @@ public:
             case T_JS: r.mime = (lower(p).find(".json") != std::string::npos) ? "application/json" : "application/javascript"; break;
             case T_CSS: r.mime = "text/css"; break;
             case T_PNG: r.mime = "image/png"; break;
+            case T_GIF: r.mime = "image/gif"; break;
+            case T_JPG: r.mime = "image/jpeg"; break;
             case T_TTF: r.mime = "font/ttf"; break;
             default: r.mime = "application/octet-stream";
             }
@@ -976,7 +999,23 @@ public:
         return r;
     }
 
-    bool FileExists(const ul::String &file_path) override { return resolve(ul_str(file_path)).ok; }
+    std::set<std::string> logged_noexist;
+    bool FileExists(const ul::String &file_path) override {
+        const std::string raw = ul_str(file_path);
+        const Resolved r = resolve(raw);
+        if (!r.ok) { /* o Ultralight não chama OpenFile depois de FileExists=false: registra aqui (uma vez) */
+            bool first;
+            {
+                std::lock_guard<std::mutex> lk(mx);
+                first = logged_noexist.insert(raw).second;
+            }
+            if (first) {
+                ++S().stats.fs_missing;
+                S().L_fs.line("MISS  " + raw + "  (" + r.why + ") [FileExists]");
+            }
+        }
+        return r.ok;
+    }
     ul::String GetFileMimeType(const ul::String &file_path) override {
         const Resolved r = resolve(ul_str(file_path));
         return r.ok ? ul::String(r.mime.c_str()) : ul::String("application/unknown");
@@ -1300,7 +1339,8 @@ const char *kCookieShim = R"JS((function(){
  * EAWebKit, que abria janelas sem restrição). O Ultralight 1.4 aplica o bloqueio de popup do WebKit: fora
  * de um gesto do usuário, window.open devolve null sem chamar OnCreateChildView. O shim chama o host, que
  * dispara um mousedown/mouseup sintético na view; o handler de captura abre a janela de dentro do gesto
- * (com opener real: o painel pai acessa w.document) e consome os eventos sintéticos. */
+ * (com opener real: o painel pai acessa w.document) e consome os eventos sintéticos. window.close() vira
+ * __ulRequestClose() (ver close_call). */
 const char *kWindowOpenShim = R"JS((function(){
   if (window.__ulOpenShim) return; window.__ulOpenShim = true;
   var nativeOpen = window.open, pend = null, res = null, eat = 0;
@@ -1318,6 +1358,7 @@ const char *kWindowOpenShim = R"JS((function(){
     eat = 0;
     return res;
   };
+  window.close = function(){ window.__ulRequestClose(); };
 })();)JS";
 
 struct GestureData {
@@ -1340,6 +1381,21 @@ JSValueRef gesture_call(JSContextRef c, JSObjectRef function, JSObjectRef, size_
     return JSValueMakeUndefined(c);
 }
 void gesture_finalize(JSObjectRef o) { delete static_cast<GestureData *>(JSObjectGetPrivate(o)); }
+
+/* window.close() → __ulRequestClose(): o Ultralight 1.4 não repassa window.close() ao ViewListener::OnRequestClose
+ * (medido: window.close() na WebKitPanel aberta por window.open não chama o callback, nem avisa no console). O
+ * EAWebKit original encaminhava o pedido ao jogo (EAWebKitClient::DestroyView → cEAWebKitViewHandler::DestroyView);
+ * aqui o shim marca a view e o pump chama cEAWebKitWebView::DestroyView (mesmo caminho de OnRequestClose). */
+JSClassRef g_close_class = nullptr;
+JSValueRef close_call(JSContextRef c, JSObjectRef function, JSObjectRef, size_t, const JSValueRef[], JSValueRef *) {
+    auto *gd = static_cast<GestureData *>(JSObjectGetPrivate(function));
+    ViewRef v = gd ? gd->view.lock() : nullptr;
+    if (v && v->alive && !v->close_requested) {
+        v->close_requested = true;
+        S().L_events.line(fmt("view#%" PRIu64 " RequestClose (window.close)", v->id));
+    }
+    return JSValueMakeUndefined(c);
+}
 
 /* ---- window.Client (IJSBoundObject do jogo) ----------------------------------------------------- */
 const char *const kClientMethods[] = {"RequestGameData", "RequestGameEvents", "PostGameCommand", "DebugPrint",
@@ -1457,6 +1513,11 @@ void ensure_classes() {
     gd.callAsFunction = gesture_call;
     gd.finalize = gesture_finalize;
     g_gesture_class = JSClassCreate(&gd);
+    JSClassDefinition cl = kJSClassDefinitionEmpty;
+    cl.className = "UlRequestClose";
+    cl.callAsFunction = close_call;
+    cl.finalize = gesture_finalize;
+    g_close_class = JSClassCreate(&cl);
 }
 
 void inject_window_objects(const ViewRef &v) {
@@ -1487,6 +1548,11 @@ void inject_window_objects(const ViewRef &v) {
     {
         JSStringRef n = JSStringCreateWithUTF8CString("__ulGestureClick");
         JSObjectSetProperty(c, global, n, JSObjectMake(c, g_gesture_class, new GestureData{v}), kJSPropertyAttributeDontEnum, nullptr);
+        JSStringRelease(n);
+    }
+    {
+        JSStringRef n = JSStringCreateWithUTF8CString("__ulRequestClose");
+        JSObjectSetProperty(c, global, n, JSObjectMake(c, g_close_class, new GestureData{v}), kJSPropertyAttributeDontEnum, nullptr);
         JSStringRelease(n);
     }
     {
@@ -1630,6 +1696,16 @@ struct Listener : public ul::ViewListener, public ul::LoadListener {
         ++v->gen;
         inject_window_objects(v);
     }
+    /* window.close() (ex.: cLoadingScreenUIHandler, ao fim da animação de Hide depois de kGameMessageGameLoaded).
+     * O EAWebKit original avisava o jogo por EAWebKitClient → cEAWebKitViewHandler::DestroyView →
+     * cEAWebKitWebView::DestroyView, que manda 0xdb677c3 ao cUIManager (RemoveView(idx, adiado)). Aqui só marca:
+     * o pedido chega no meio do renderer->Update() e é entregue ao jogo no fim do pump. */
+    void OnRequestClose(ul::View *caller) override {
+        ViewRef v = view_by_ul(caller);
+        if (!v || !v->alive || v->close_requested) return;
+        S().L_events.line(fmt("view#%" PRIu64 " RequestClose (OnRequestClose)", v->id));
+        v->close_requested = true;
+    }
     void OnDOMReady(ul::View *caller, uint64_t, bool main, const ul::String &url) override {
         ViewRef v = view_by_ul(caller);
         S().L_events.line(fmt("view#%" PRIu64 " DOMReady %s ", v ? v->id : 0, main ? "main" : "sub") + ul_str(url));
@@ -1672,6 +1748,21 @@ void pump(CpuCtx *ctx, bool force) {
             st<int32_t>(info + 0x28, type);
             g.call(img(ctx, kLoadUpdate), v->guest_this, info);
         }
+    }
+    for (size_t i = 0; i < s.all.size(); ++i) {
+        ViewRef v = s.all[i];
+        if (!v->alive || !v->close_requested || v->close_sent) continue;
+        v->close_sent = true;
+        /* EA::WebKit::DestroyViewInfo { View* mpView; void* mpUserData (= cEAWebKitWebView*, lido por
+         * cEAWebKitViewHandler::DestroyView); int mType (+0x10: 1 = fechar a view, 2 = inspector) }.
+         * O cUIManager remove a view no próximo Update (RemoveView(idx, true) só enfileira) → Shutdown → fv_destroy. */
+        s.L_events.line(fmt("view#%" PRIu64 " DestroyView(cEAWebKitWebView 0x%" PRIx64 ")", v->id, v->guest_this));
+        GCall g(ctx);
+        const uint64_t info = g.alloc(0x20);
+        st<uint64_t>(info + 0x00, v->fake_view);
+        st<uint64_t>(info + 0x08, v->guest_this);
+        st<int32_t>(info + 0x10, 1);
+        g.call(img(ctx, kDestroyView), v->guest_this, info);
     }
 }
 
@@ -2663,6 +2754,14 @@ bool file_exists(const std::string &p) {
     return ::stat(p.c_str(), &sb) == 0;
 }
 
+bool mkdirs(const std::string &d) {
+    if (d.empty()) return false;
+    for (size_t i = 1; i <= d.size(); ++i)
+        if (i == d.size() || d[i] == '/') ::mkdir(d.substr(0, i).c_str(), 0755);
+    struct stat sb;
+    return ::stat(d.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode);
+}
+
 }  // namespace
 
 bool sc_ultralight_enable(const ScUltralightConfig &cfg, ScLoader *loader, ScRuntime *rt, std::string *error) {
@@ -2790,6 +2889,17 @@ bool sc_ultralight_enable(const ScUltralightConfig &cfg, ScLoader *loader, ScRun
     Fonts().platform = ul::GetPlatformFontLoader();
     ul::Config config;
     config.resource_path_prefix = "file:///";
+    /* Session persistente padrão ("default"): Ultralight grava <cache_path>/default/{cookie.jar.db,*.localstorage}.
+     * Com cache_path vazio isso cai no diretório corrente (a raiz do repo ao abrir ./out/build-arm64/sc_simcity). */
+    std::string cache = cfg.cache_dir;
+    if (cache.empty() && !cfg.user_data_dir.empty()) cache = cfg.user_data_dir + "/UltralightCache";
+    if (cache.empty() && !cfg.log_dir.empty()) cache = cfg.log_dir + "/UltralightCache";
+    if (cache.empty()) {
+        const char *tmp = std::getenv("TMPDIR");
+        cache = std::string(tmp && *tmp ? tmp : "/tmp") + "/sc_ultralight_cache";
+    }
+    if (!mkdirs(cache)) return fail("cache do Ultralight não pôde ser criado: " + cache);
+    config.cache_path = ul::String(cache.c_str());
     ul::Platform::instance().set_config(config);
     ul::Platform::instance().set_font_loader(&Fonts());
     ul::Platform::instance().set_file_system(&FS());
@@ -2800,7 +2910,8 @@ bool sc_ultralight_enable(const ScUltralightConfig &cfg, ScLoader *loader, ScRun
     s.enabled = true;
     s.stats.enabled = true;
     sc_manual_sdl3_set_webkit_backend(&backend_resolve);
-    s.L_events.line(fmt("Ultralight ligado: %d pacotes, SDK %s, log %s", npk, cfg.sdk_dir.c_str(), cfg.log_dir.c_str()));
+    s.L_events.line(fmt("Ultralight ligado: %d pacotes, SDK %s, log %s, cache %s", npk, cfg.sdk_dir.c_str(), cfg.log_dir.c_str(),
+                        cache.c_str()));
     return true;
 }
 
