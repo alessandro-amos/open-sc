@@ -1,0 +1,597 @@
+# metadata/file_layout.toml — reconstrução dos caminhos dos 2 `_no_source.cpp`
+#
+# Todos os outros 1.617 arquivos mantêm 100% o caminho exato original da Maxis/Aspyr (stabs SO).
+# Gerado por Opus a partir de symbols.sqlite + nlist/stabs do SimCitysub (Aspyr 2021, Xcode 12.4).
+#
+# O que os dados mostram:
+#   * As 1.456 funções sem `source_path` também têm `object_path` vazio: não há N_SO nem N_OSO
+#     para elas. As 1.455 de GlassBox/GBLib vêm de uma biblioteca estática GB::cEco* compilada SEM
+#     debug (não é a libGlassBox.a, cujos .o, como GBEcoGameDescription.o e GBStateFlow.o, têm OSO).
+#     Por isso os nomes dos .o NÃO aparecem no binário. A única fonte exata de nome são os
+#     inicializadores estáticos `__GLOBAL__sub_I_<arquivo>.cpp` (GBEcoMap, GBEcoUnit, GBEcoVersion
+#     e GBEcoZone).
+#   * Calibração no próprio binário (TUs com stabs): 358/358 `__GLOBAL__sub_I_X.cpp` são a última
+#     função da faixa contígua de X. Os templates eastl que são linkonce e passam por wrappers inline
+#     são emitidos no FIM da TU, e uma "cauda de templates" marca a fronteira.
+#   * Bloco 0x100391bd0–0x1004477a0 (1.453 funções, entre OpenSSL conf_lib.c e VP6 pb_globals.c) =
+#     20 TUs contíguas. A ordem dos .o é alfabética (BinSet<CellRegion<Game<History<…<Map<Path<…<
+#     Unit<Utilities<Version<Zone), batendo com os 4 nomes exatos. GameScripts e RoutingTable
+#     vêm depois, fora da ordem.
+#   * Bloco 0x100dc17b0 (2 funções): D1/D0 weak de ~cEcoRuleSet, que o ld64 juntou no fim de __text.
+#   * Core/RWMovie: sub_1004753e2 é o label do laço em asm inline de _WmtReconIntra64
+#     (`jb 0x1004753e2`). O FUN do stabs para no label, então ele pertence a wmtrecon.c (arquivo que
+#     JÁ existe). Não há arquivo novo no RWMovie.
+#
+# Semântica para o consumidor (sc-recomp), aplicada SÓ a funções com source_path vazio:
+#   1. [[tu_range]]: module igual e addr_start <= addr <= addr_end (inclusivo). Prioridade máxima.
+#      As faixas não se sobrepõem e cobrem 100% das 1.456 funções órfãs.
+#   2. [[class_file]]: fallback para órfãs futuras fora de qualquer faixa. Casa pelo escopo
+#      demangled (sem "non-virtual thunk to "), onde o nome começa com `class + "::"`.
+#      Vale o prefixo mais longo.
+#   3. Sem regra → `<module>/_no_source.cpp` (comportamento atual).
+# `target` é o caminho final relativo a src/recomp/ (igual ao que paths::normalize_source gera
+# a partir de `original_source`).
+# `confidence`: exact = nome vindo do binário; high = limites por marcador + nome pela convenção
+# classe→arquivo; medium = nome inferido (há alternativa plausível descrita em `evidence`).
+
+version = 1
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100391bd0"
+addr_end        = "0x10039389f"
+functions       = 20
+first           = "__ZN2GB10cEcoBinSetC2Ev"
+last            = "__ZN5eastl6vectorIN2GB19cEcoBinSetRuleStateENS_22fixed_compat_allocatorEE13DoInsertValueEPS2_RKS2_"
+target          = "GlassBox/GBLib/source/GBEcoBinSet.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoBinSet.cpp"
+confidence      = "high"
+evidence        = "Início exato do bloco sem stabs (função anterior = _NCONF_dump_fp, OpenSSL conf_lib.c). 15 métodos GB::cEcoBinSet (ctor C2/C1 … Compare) + cauda de templates eastl::vector<cEcoBinSetRuleState>. Nome = convenção classe→arquivo (cEcoGameEffect→GBEcoGameEffect.cpp)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003938a0"
+addr_end        = "0x10039a59f"
+functions       = 55
+first           = "__ZN2GB11RegionClearEPNS_14cEcoCellRegionE"
+last            = "__ZN5eastl6vectorIN2GB9cSpanInfoENS_22fixed_compat_allocatorEEaSERKS4_"
+target          = "GlassBox/GBLib/source/GBEcoCellRegion.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoCellRegion.cpp"
+confidence      = "high"
+evidence        = "Começa após a cauda de templates de BinSet. Funções livres GB::Region*(cEcoCellRegion…), Write/ReadRegion(cEcoCellRegion), (anon)::RegionsTouchInternal, cEcoCellRegionSample, cEcoCellRegionOverlaps + cauda de templates (cSpanInfo, cEcoCellSpan, cRegionInfo, quick_sort com functors anônimos cOverlapSort/cRectPointSortBy*)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x10039a5a0"
+addr_end        = "0x1003da42f"
+functions       = 453
+first           = "__ZN2GB8cEcoGameC2Ev"
+last            = "__ZN5eastl6vectorIN2GB15cEcoTransactionENS_22fixed_compat_allocatorEE4swapERS4_.cold.1"
+target          = "GlassBox/GBLib/source/GBEcoGame.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoGame.cpp"
+confidence      = "high"
+evidence        = "GB::cEcoGame (ctor 6.512 B … History()), GB::CreateEcoGame, cEcoChunk (intercalado entre métodos de cEcoGame ⇒ mesma TU), cauda de 113 instanciações eastl adiadas e 3 fragmentos .cold.1 fechando a TU. Não conflita com GBEcoGameDescription.cpp/GBEcoGameEffect.cpp (têm stabs, libGlassBox.a)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003da430"
+addr_end        = "0x1003ddd5f"
+functions       = 28
+first           = "__ZN2GB7cEcoKey4ReadEPN2EA2IO7IStreamE"
+last            = "__ZN5eastl6vectorIN2GB8cEcoFactENS_22fixed_compat_allocatorEE13DoInsertValueEPS2_RKS2_"
+target          = "GlassBox/GBLib/source/GBEcoHistory.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoHistory.cpp"
+confidence      = "high"
+evidence        = "GB::cEcoKey::Read/Write + GB::cEcoHistory (ctor … Recall) + cauda hash_map/hashtable<cEcoKey, vector<cEcoFact>>."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003ddd60"
+addr_end        = "0x1003e2eff"
+functions       = 32
+first           = "__ZN2GB18EncodeActionHeaderEPN2EA2IO7IStreamENS_12tLogActionIDEii"
+last            = "__ZN5eastl6vectorIN2GB19cEcoResourcePackageENS_22fixed_compat_allocatorEE4swapERS4_.cold.1"
+target          = "GlassBox/GBLib/source/GBEcoServerDelta.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoServerDelta.cpp"
+confidence      = "medium"
+evidence        = "GB::Encode/DecodeActionHeader(tLogActionID), Encode/DecodeIDList, GB::cEcoServerDelta (ctor … Compare), GB::WriteAsText(cEcoServerDelta) + cauda de templates. Nome pela convenção classe→arquivo. ÚNICA quebra da ordem alfabética do arquivo .a (History<?<Map): um nome alternativo entre 'History' e 'Map' (ex.: GBEcoLog.cpp, pelo tLogActionID) não pode ser descartado."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003e2f00"
+addr_end        = "0x1003e97bf"
+functions       = 37
+first           = "__ZN2GB16cEcoMapRuleStateC2Ev"
+last            = "__GLOBAL__sub_I_GBEcoMap.cpp"
+target          = "GlassBox/GBLib/source/GBEcoMap.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoMap.cpp"
+confidence      = "exact"
+evidence        = "Nome EXATO: termina em __GLOBAL__sub_I_GBEcoMap.cpp (no binário com stabs, 358/358 inicializadores __GLOBAL__sub_I_X.cpp são a última função da faixa contígua de X). cEcoMapRuleState, cEcoMapEntry, cEcoMap, GetMapsFromIDs, MapRuleCount/ApplyMapRule*."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003e97c0"
+addr_end        = "0x1003f987f"
+functions       = 129
+first           = "__ZN2GB13cEcoPathEntryC2Ev"
+last            = "__ZN2GB11cEcoPathSet18MergePathsInternalEiiPi.cold.1"
+target          = "GlassBox/GBLib/source/GBEcoPath.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoPath.cpp"
+confidence      = "high"
+evidence        = "Começa logo após __GLOBAL__sub_I_GBEcoMap.cpp (início exato). cEcoPathEntry, cEcoPointEntry, cEcoPathFilter (padrão *Entry na TU da classe dona, como cEcoMapEntry→GBEcoMap.cpp e cEcoZoneEntry→GBEcoZone.cpp), cSlotArray<cSPVector3/cEcoPathSegment>, GB::cEcoPathSet (94 métodos), cauda + MergePathsInternal(.cold.1). 'GBEcoPath' (e não 'GBEcoPathSet') mantém a ordem alfabética antes de GBEcoPathRegion."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003f9880"
+addr_end        = "0x1003fb0bf"
+functions       = 14
+first           = "__ZN2GB11WriteRegionEPN2EA2IO7IStreamERKNS_14cEcoPathRegionE"
+last            = "__ZN5eastl6vectorIN2GB9cEcoTSpanENS_22fixed_compat_allocatorEE14DoInsertValuesEPS2_jRKS2_"
+target          = "GlassBox/GBLib/source/GBEcoPathRegion.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoPathRegion.cpp"
+confidence      = "high"
+evidence        = "GB::Write/ReadRegion(cEcoPathRegion) + GB::cEcoPathRegion (UpdateStamps … ContainsValue) + cauda eastl::vector<cEcoTSpan>."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003fb0c0"
+addr_end        = "0x1003fd3af"
+functions       = 12
+first           = "__ZNK2GB15cPathSearchInfo10FilterPathEPKNS_11cEcoPathSetEi"
+last            = "__ZN5eastl6vectorIfNS_22fixed_compat_allocatorEE4swapERS2_"
+target          = "GlassBox/GBLib/source/GBEcoPathUtilities.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoPathUtilities.cpp"
+confidence      = "medium"
+evidence        = "Nova TU após a cauda de templates de PathRegion: cPathSearchInfo::FilterPath, FindPathsInSphere, FindShortestPath, FindShortestDistanceToPoints, CostForPath*, CanAffordPathCost, EstimatePathLength + cauda vector<float>. Nome inferido pela convenção *Utilities da Maxis (GBNetUtilities.cpp, SPMathUtilities.cpp, SCQueryRoadUtilities.cpp) e cabe na ordem alfabética (PathRegion<PathUtilities<Resource)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003fd3b0"
+addr_end        = "0x1003ff42f"
+functions       = 21
+first           = "__ZN2GB12cEcoResourceC2Ev"
+last            = "__ZN5eastl6vectorIN2GB18cEcoResourceAmountENS_22fixed_vector_allocatorILm8ELm4ELm4ELm0ELb1ENS_9allocatorEEEE13DoInsertValueEPS2_RKS2_"
+target          = "GlassBox/GBLib/source/GBEcoResource.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoResource.cpp"
+confidence      = "high"
+evidence        = "GB::cEcoResource, BinFromResourceID, BinRuleCount, ApplyAmountsFromBins, ApplyBinRule, TransferBins, cEcoResourceBins::reserve/add, Read/WriteBins, FindResourceBinCount + cauda (cEcoResourceBin/Amount)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x1003ff430"
+addr_end        = "0x10040d8ef"
+functions       = 79
+first           = "__ZN2GB11cEcoSimInfoC2Ev"
+last            = "__ZN5eastl6vectorIN2GB7cPropOpENS_22fixed_compat_allocatorEEaSERKS4_"
+target          = "GlassBox/GBLib/source/GBEcoRules.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoRules.cpp"
+confidence      = "high"
+evidence        = "cEcoSimInfo, cEcoRuleBase, cEcoUnitRule, cEcoMapRule, cEcoBinSetRule, cEcoZoneRule, cEcoRuleSet (Specialise*/Read/Write/BuildIDMaps), (anon)::Read/WritePropSet, GB::CreateNullRules + (anon)::cEcoRulesNull, cauda deque<cEcoUnitRule>/vector<cEcoZoneRule>."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x10040d8f0"
+addr_end        = "0x10041051f"
+functions       = 59
+first           = "__ZN2EA11ResourceMan8ResourceD1Ev"
+last            = "__ZN5eastl9hashtableINS_12fixed_stringIcLi256ELb1ENS_9allocatorEEENS_4pairIKS3_N2EA11ResourceMan3KeyEEES2_NS_9use_firstIS9_EENS_8equal_toIS3_EENS_4hashIS3_EENS_17mod_range_hashingENS_19default_ranged_hashENS_19prime_rehash_policyELb0ELb1ELb1EE8DoRehashEj"
+target          = "GlassBox/GBLib/source/GBEcoRulesFactory.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoRulesFactory.cpp"
+confidence      = "high"
+evidence        = "cEcoRulesResource + cEcoRulesFactory + EcoRulesFromResource + RegisterRulesResourceFactory, inlines de EA::ResourceMan::Resource/RefCounted e ~cEcoRuleSet (C2). Mesmo padrão de SPJSONResourceFactory.cpp (cJSONResource + cJSONResourceFactory)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100410520"
+addr_end        = "0x10041115f"
+functions       = 27
+first           = "__ZN2GB14cSlotArrayBase7NewSlotEv"
+last            = "__ZN2GB12CompareSlotsERKNS_22cSlotArrayRefCountBaseES2_PKcPN2EA2IO7IStreamE"
+target          = "GlassBox/GBLib/source/GBEcoSlotArray.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoSlotArray.cpp"
+confidence      = "medium"
+evidence        = "cSlotArrayBase, cSlotArrayRefBase, cSlotArrayRefCountBase + Read/Write/CompareSlots. Prefixo GBEco mantém a ordem alfabética (RulesFactory<SlotArray<Spline)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100411160"
+addr_end        = "0x10041917f"
+functions       = 62
+first           = "__ZN2GB17cNearbySplineInfoC2Ev"
+last            = "__ZN5eastl6vectorIfNS_22fixed_compat_allocatorEE20DoInsertFromIteratorIPKfEEvPfT_S7_NS_26bidirectional_iterator_tagE"
+target          = "GlassBox/GBLib/source/GBEcoSpline.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoSpline.cpp"
+confidence      = "medium"
+evidence        = "cNearbySplineInfo, MakeSplineRep*, Interpolate*, Split/JoinSplines, FindBounds, *NearbySplines, Find*Intersections + (anon)::FindExactBounds/FindSubSplineIntersections + cauda vector<cSubSplineRep>/vector<float>."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100419180"
+addr_end        = "0x100424cdf"
+functions       = 65
+first           = "__ZN2GB15cEcoTransactionC2Ev"
+last            = "__GLOBAL__sub_I_GBEcoUnit.cpp"
+target          = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoUnit.cpp"
+confidence      = "exact"
+evidence        = "Nome EXATO: termina em __GLOBAL__sub_I_GBEcoUnit.cpp. O C1 cEcoUnit::cEcoUnit() em 0x10041a550 (C2 em 0x10041cef0) prova que 0x10041a020+ é do mesmo .o. cEcoTransaction (0x100419180–0x1004195cf, sem cauda de templates própria) foi mantido aqui; poderia ser um GBEcoTransaction.cpp separado (ainda cabe na ordem Spline<Transaction<Unit)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100424ce0"
+addr_end        = "0x10042c41f"
+functions       = 109
+first           = "__ZN2SP10cKeyFilter13IsKeyIncludedERKN2EA11ResourceMan3KeyE"
+last            = "__ZN5eastl6rbtreeIiNS_4pairIKiiEENS_4lessIiEENS_9allocatorENS_9use_firstIS3_EELb1ELb1EE13DoInsertValueERKS3_NS_17integral_constantIbLb1EEE"
+target          = "GlassBox/GBLib/source/GBEcoUtilities.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoUtilities.cpp"
+confidence      = "medium"
+evidence        = "Começa logo após __GLOBAL__sub_I_GBEcoUnit.cpp (início exato). SP::cKeyFilter (inline), cEcoRuleSimState, AsEcoGame, helpers de célula/zona/sink/unidade, Summarize*AsXML/JSON, BuildRoutingTable, Read*GameInfo, Compress/DecompressStreamCrypto + (anon)::cEncryptionStream/cDecryptionStream. Nome inferido (*Utilities; Unit<Utilities<Version)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x10042c420"
+addr_end        = "0x100432c5f"
+functions       = 42
+first           = "__ZN5eastl6vectorIN2EA3COM12AutoRefCountIN2GB15cEcoGameScriptsEEENS_22fixed_compat_allocatorEED1Ev"
+last            = "__GLOBAL__sub_I_GBEcoVersion.cpp"
+target          = "GlassBox/GBLib/source/GBEcoVersion.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoVersion.cpp"
+confidence      = "exact"
+evidence        = "Nome EXATO: termina em __GLOBAL__sub_I_GBEcoVersion.cpp (precedido por __cxx_global_array_dtor da mesma TU). Começa em vector<AutoRefCount<cEcoGameScripts>>::~vector() (referenciado pelos globais da TU), logo depois InitGameVersions, SwitchTo*Version*, GetGameScripts, (anon)::cGameVersionInfo."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100432c60"
+addr_end        = "0x100437c6f"
+functions       = 52
+first           = "__ZN2GB8cEcoZoneC1Ev"
+last            = "__GLOBAL__sub_I_GBEcoZone.cpp"
+target          = "GlassBox/GBLib/source/GBEcoZone.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoZone.cpp"
+confidence      = "exact"
+evidence        = "Nome e limites EXATOS: começa logo após __GLOBAL__sub_I_GBEcoVersion.cpp e termina em __GLOBAL__sub_I_GBEcoZone.cpp. cEcoZoneEntry, cEcoZone{CellRegion,PathRegion,PathGroup}Attachment, cEcoZone."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100437c70"
+addr_end        = "0x10044558f"
+functions       = 138
+first           = "__ZN2GB15cEcoGameScriptsC2Ev"
+last            = "__ZN2GB13cEcoUnitEntryC2ERKS0_.cold.1"
+target          = "GlassBox/GBLib/source/GBEcoGameScripts.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoGameScripts.cpp"
+confidence      = "high"
+evidence        = "Início exato (logo após __GLOBAL__sub_I_GBEcoZone.cpp). GB::cEcoGameScripts (ctor 4.096 B … dtor), CreateGameScripts, (anon)::AddGlobalRules/FindNonSimProps, cauda deque<c*Entry> e cópias de cEcoUnitEntry/cEcoSinkEntry/cEcoMapEntry, termina em cEcoUnitEntry(const&) (.cold.1). Fora da ordem alfabética, como RoutingTable (provavelmente adicionados depois ao projeto)."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100445590"
+addr_end        = "0x10044779f"
+functions       = 19
+first           = "__ZN2GB20RoutePackageToParentERKNS_19cEcoResourcePackageEjRNS_16cEcoRoutingTableERN5eastl10vector_mapIjNS_15cEcoServerDeltaENS5_4lessIjEENS5_9allocatorENS5_6vectorINS5_4pairIjS7_EESA_EEEE"
+last            = "__ZN5eastl6vectorINS_4pairINS1_IjjEEN2GB9cEcoRouteEEENS_9allocatorEE13DoInsertValueEPS5_RKS5_"
+target          = "GlassBox/GBLib/source/GBEcoRoutingTable.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoRoutingTable.cpp"
+confidence      = "high"
+evidence        = "Fim exato (a próxima função é _VP6_DeleteTmpBuffers, de pb_globals.c). RoutePackageToParent/Child, CreateRouteFromLink, cEcoRoute, cEcoRoutingTable, RouteServerDelta + cauda vector<pair<…, cEcoRoute/cEcoServerDelta>>."
+
+[[tu_range]]
+module          = "GlassBox/GBLib"
+addr_start      = "0x100dc17b0"
+addr_end        = "0x100dc17cf"
+functions       = 2
+first           = "__ZN2GB11cEcoRuleSetD1Ev"
+last            = "__ZN2GB11cEcoRuleSetD0Ev"
+target          = "GlassBox/GBLib/source/GBEcoRulesFactory.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/GlassBox/GBLib/source/GBEcoRulesFactory.cpp"
+confidence      = "high"
+evidence        = "D1/D0 weak de GB::cEcoRuleSet::~cEcoRuleSet() que o ld64 juntou no fim de __text (vizinhos com stabs: EA::SSL::IStreamSSLSocket (SSLSocket.cpp) e rw::movie::IAudioRenderer). O C2 inline (0x10040d9c0) é instanciado em GBEcoRulesFactory.cpp, então D1/D0 vão para o mesmo arquivo."
+
+[[tu_range]]
+module          = "Core/RWMovie"
+addr_start      = "0x1004753e2"
+addr_end        = "0x10047540f"
+functions       = 1
+first           = "sub_1004753e2"
+last            = "sub_1004753e2"
+target          = "Core/RWMovie/source/3rdparty/vp6/decode/OSX/wmtrecon.c.cpp"
+original_source = "/Volumes/Workspace 01/SimCity5/SimCity5/Port/Core/RWMovie/source/3rdparty/vp6/decode/OSX/wmtrecon.c"
+confidence      = "exact"
+evidence        = "Arquivo JÁ EXISTENTE (intencional). Label do laço SSE2 em asm inline de _WmtReconIntra64 (0x1004753b0; o FUN do stabs tem 50 B e termina exatamente em 0x1004753e2; o `jb 0x1004753e2` em 0x1004753fd volta para cá). Entre _WmtReconIntra64 e _WmtReconInter, ambos de wmtrecon.c."
+
+# ---- Fallback por classe (casa de cada classe = TU com os métodos fora de linha dela) ----
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoBinSet"
+target   = "GlassBox/GBLib/source/GBEcoBinSet.cpp"
+evidence = "métodos fora de linha de GB::cEcoBinSet estão na faixa de GBEcoBinSet.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoCellRegionSample"
+target   = "GlassBox/GBLib/source/GBEcoCellRegion.cpp"
+evidence = "métodos fora de linha de GB::cEcoCellRegionSample estão na faixa de GBEcoCellRegion.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoCellRegionOverlaps"
+target   = "GlassBox/GBLib/source/GBEcoCellRegion.cpp"
+evidence = "métodos fora de linha de GB::cEcoCellRegionOverlaps estão na faixa de GBEcoCellRegion.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoGame"
+target   = "GlassBox/GBLib/source/GBEcoGame.cpp"
+evidence = "métodos fora de linha de GB::cEcoGame estão na faixa de GBEcoGame.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoChunk"
+target   = "GlassBox/GBLib/source/GBEcoGame.cpp"
+evidence = "métodos fora de linha de GB::cEcoChunk estão na faixa de GBEcoGame.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoKey"
+target   = "GlassBox/GBLib/source/GBEcoHistory.cpp"
+evidence = "métodos fora de linha de GB::cEcoKey estão na faixa de GBEcoHistory.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoHistory"
+target   = "GlassBox/GBLib/source/GBEcoHistory.cpp"
+evidence = "métodos fora de linha de GB::cEcoHistory estão na faixa de GBEcoHistory.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoServerDelta"
+target   = "GlassBox/GBLib/source/GBEcoServerDelta.cpp"
+evidence = "métodos fora de linha de GB::cEcoServerDelta estão na faixa de GBEcoServerDelta.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoMap"
+target   = "GlassBox/GBLib/source/GBEcoMap.cpp"
+evidence = "métodos fora de linha de GB::cEcoMap estão na faixa de GBEcoMap.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoMapEntry"
+target   = "GlassBox/GBLib/source/GBEcoMap.cpp"
+evidence = "métodos fora de linha de GB::cEcoMapEntry estão na faixa de GBEcoMap.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoMapRuleState"
+target   = "GlassBox/GBLib/source/GBEcoMap.cpp"
+evidence = "métodos fora de linha de GB::cEcoMapRuleState estão na faixa de GBEcoMap.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoPathSet"
+target   = "GlassBox/GBLib/source/GBEcoPath.cpp"
+evidence = "métodos fora de linha de GB::cEcoPathSet estão na faixa de GBEcoPath.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoPathEntry"
+target   = "GlassBox/GBLib/source/GBEcoPath.cpp"
+evidence = "métodos fora de linha de GB::cEcoPathEntry estão na faixa de GBEcoPath.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoPointEntry"
+target   = "GlassBox/GBLib/source/GBEcoPath.cpp"
+evidence = "métodos fora de linha de GB::cEcoPointEntry estão na faixa de GBEcoPath.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoPathFilter"
+target   = "GlassBox/GBLib/source/GBEcoPath.cpp"
+evidence = "métodos fora de linha de GB::cEcoPathFilter estão na faixa de GBEcoPath.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoPathRegion"
+target   = "GlassBox/GBLib/source/GBEcoPathRegion.cpp"
+evidence = "métodos fora de linha de GB::cEcoPathRegion estão na faixa de GBEcoPathRegion.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cPathSearchInfo"
+target   = "GlassBox/GBLib/source/GBEcoPathUtilities.cpp"
+evidence = "métodos fora de linha de GB::cPathSearchInfo estão na faixa de GBEcoPathUtilities.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoResource"
+target   = "GlassBox/GBLib/source/GBEcoResource.cpp"
+evidence = "métodos fora de linha de GB::cEcoResource estão na faixa de GBEcoResource.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoResourceBins"
+target   = "GlassBox/GBLib/source/GBEcoResource.cpp"
+evidence = "métodos fora de linha de GB::cEcoResourceBins estão na faixa de GBEcoResource.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoSimInfo"
+target   = "GlassBox/GBLib/source/GBEcoRules.cpp"
+evidence = "métodos fora de linha de GB::cEcoSimInfo estão na faixa de GBEcoRules.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoRuleBase"
+target   = "GlassBox/GBLib/source/GBEcoRules.cpp"
+evidence = "métodos fora de linha de GB::cEcoRuleBase estão na faixa de GBEcoRules.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoUnitRule"
+target   = "GlassBox/GBLib/source/GBEcoRules.cpp"
+evidence = "métodos fora de linha de GB::cEcoUnitRule estão na faixa de GBEcoRules.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoMapRule"
+target   = "GlassBox/GBLib/source/GBEcoRules.cpp"
+evidence = "métodos fora de linha de GB::cEcoMapRule estão na faixa de GBEcoRules.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoBinSetRule"
+target   = "GlassBox/GBLib/source/GBEcoRules.cpp"
+evidence = "métodos fora de linha de GB::cEcoBinSetRule estão na faixa de GBEcoRules.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoZoneRule"
+target   = "GlassBox/GBLib/source/GBEcoRules.cpp"
+evidence = "métodos fora de linha de GB::cEcoZoneRule estão na faixa de GBEcoRules.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoRuleSet"
+target   = "GlassBox/GBLib/source/GBEcoRules.cpp"
+evidence = "métodos fora de linha de GB::cEcoRuleSet estão na faixa de GBEcoRules.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoRulesResource"
+target   = "GlassBox/GBLib/source/GBEcoRulesFactory.cpp"
+evidence = "métodos fora de linha de GB::cEcoRulesResource estão na faixa de GBEcoRulesFactory.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoRulesFactory"
+target   = "GlassBox/GBLib/source/GBEcoRulesFactory.cpp"
+evidence = "métodos fora de linha de GB::cEcoRulesFactory estão na faixa de GBEcoRulesFactory.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cSlotArrayBase"
+target   = "GlassBox/GBLib/source/GBEcoSlotArray.cpp"
+evidence = "métodos fora de linha de GB::cSlotArrayBase estão na faixa de GBEcoSlotArray.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cSlotArrayRefBase"
+target   = "GlassBox/GBLib/source/GBEcoSlotArray.cpp"
+evidence = "métodos fora de linha de GB::cSlotArrayRefBase estão na faixa de GBEcoSlotArray.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cSlotArrayRefCountBase"
+target   = "GlassBox/GBLib/source/GBEcoSlotArray.cpp"
+evidence = "métodos fora de linha de GB::cSlotArrayRefCountBase estão na faixa de GBEcoSlotArray.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cNearbySplineInfo"
+target   = "GlassBox/GBLib/source/GBEcoSpline.cpp"
+evidence = "métodos fora de linha de GB::cNearbySplineInfo estão na faixa de GBEcoSpline.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoTransaction"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoTransaction estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoTransportEntry"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoTransportEntry estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoSinkEntry"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoSinkEntry estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoSinkInfo"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoSinkInfo estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoUnitEntry"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoUnitEntry estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoUnitRuleRunState"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoUnitRuleRunState estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoUnitRuleState"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoUnitRuleState estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoUnit"
+target   = "GlassBox/GBLib/source/GBEcoUnit.cpp"
+evidence = "métodos fora de linha de GB::cEcoUnit estão na faixa de GBEcoUnit.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoRuleSimState"
+target   = "GlassBox/GBLib/source/GBEcoUtilities.cpp"
+evidence = "métodos fora de linha de GB::cEcoRuleSimState estão na faixa de GBEcoUtilities.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoZone"
+target   = "GlassBox/GBLib/source/GBEcoZone.cpp"
+evidence = "métodos fora de linha de GB::cEcoZone estão na faixa de GBEcoZone.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoZoneEntry"
+target   = "GlassBox/GBLib/source/GBEcoZone.cpp"
+evidence = "métodos fora de linha de GB::cEcoZoneEntry estão na faixa de GBEcoZone.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoZoneCellRegionAttachment"
+target   = "GlassBox/GBLib/source/GBEcoZone.cpp"
+evidence = "métodos fora de linha de GB::cEcoZoneCellRegionAttachment estão na faixa de GBEcoZone.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoZonePathRegionAttachment"
+target   = "GlassBox/GBLib/source/GBEcoZone.cpp"
+evidence = "métodos fora de linha de GB::cEcoZonePathRegionAttachment estão na faixa de GBEcoZone.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoZonePathGroupAttachment"
+target   = "GlassBox/GBLib/source/GBEcoZone.cpp"
+evidence = "métodos fora de linha de GB::cEcoZonePathGroupAttachment estão na faixa de GBEcoZone.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoGameScripts"
+target   = "GlassBox/GBLib/source/GBEcoGameScripts.cpp"
+evidence = "métodos fora de linha de GB::cEcoGameScripts estão na faixa de GBEcoGameScripts.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoRoute"
+target   = "GlassBox/GBLib/source/GBEcoRoutingTable.cpp"
+evidence = "métodos fora de linha de GB::cEcoRoute estão na faixa de GBEcoRoutingTable.cpp"
+
+[[class_file]]
+module   = "GlassBox/GBLib"
+class    = "GB::cEcoRoutingTable"
+target   = "GlassBox/GBLib/source/GBEcoRoutingTable.cpp"
+evidence = "métodos fora de linha de GB::cEcoRoutingTable estão na faixa de GBEcoRoutingTable.cpp"
