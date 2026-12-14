@@ -10,6 +10,7 @@
 //!
 //! Arquivos gerados são ASCII puro, sem data/hora nem caminho absoluto do host.
 
+use crate::layout::FileLayout;
 use crate::model::{Func, Input};
 use crate::overrides::{Mode, Overrides};
 use crate::paths;
@@ -154,8 +155,14 @@ pub fn banner(o: &mut String, tool: Tool, what: &str) {
 /// Agrupa as funções pelo `.cpp` de destino (caminho relativo seguro para FS sem caixa), cada
 /// grupo em ordem de endereço.
 pub fn group_sources(inp: &Input) -> BTreeMap<String, Vec<&Func>> {
-    let norm: BTreeMap<u64, String> =
-        inp.funcs.values().map(|f| (f.addr, paths::normalize_source(&f.source_path, &f.module))).collect();
+    group_sources_with(inp, None, &BTreeMap::new())
+}
+
+/// [`group_sources`] com `--file-layout` ([`FileLayout`]): funções sem `source_path` vão para o
+/// arquivo reconstruído em vez de `<module>/_no_source.cpp`; `readable` (endereço → nome
+/// demangled) serve ao `[[class_file]]`.
+pub fn group_sources_with<'a>(inp: &'a Input, layout: Option<&FileLayout>, readable: &BTreeMap<u64, String>) -> BTreeMap<String, Vec<&'a Func>> {
+    let norm: BTreeMap<u64, String> = inp.funcs.values().map(|f| (f.addr, source_path_for(f, layout, readable))).collect();
     let distinct: BTreeSet<String> = norm.values().cloned().collect();
     let canon = paths::canonicalize(&distinct);
     let mut groups: BTreeMap<String, Vec<&Func>> = BTreeMap::new();
@@ -165,12 +172,30 @@ pub fn group_sources(inp: &Input) -> BTreeMap<String, Vec<&Func>> {
     groups
 }
 
+/// Caminho normalizado (antes de [`paths::canonicalize`]) do `.cpp` de uma função.
+pub fn source_path_for(f: &Func, layout: Option<&FileLayout>, readable: &BTreeMap<u64, String>) -> String {
+    match layout {
+        Some(l) => l.source_for(f, readable.get(&f.addr).map(String::as_str)),
+        None => paths::normalize_source(&f.source_path, &f.module),
+    }
+}
+
 /// Comentários `// Origem:` e `// Modulo:` do cabeçalho de um `.cpp` de funções.
 pub fn origin_header(o: &mut String, funcs: &[&Func], counts: &str) {
+    origin_header_ex(o, funcs, counts, &[]);
+}
+
+/// [`origin_header`]; `no_so` (não vazio) descreve as regras do `--file-layout` que puseram
+/// aqui as funções sem `SO` (substitui o "agrupado por modulo").
+pub fn origin_header_ex(o: &mut String, funcs: &[&Func], counts: &str, no_so: &[String]) {
     let origins: BTreeSet<&str> = funcs.iter().map(|f| f.source_path.as_str()).collect();
     let modules: BTreeSet<&str> = funcs.iter().map(|f| f.module.as_str()).collect();
     for src in &origins {
-        if src.is_empty() {
+        if src.is_empty() && !no_so.is_empty() {
+            for n in no_so {
+                let _ = writeln!(o, "// Origem: (sem SO; reconstruida por metadata/file_layout.toml: {n})");
+            }
+        } else if src.is_empty() {
             o.push_str("// Origem: (sem SO; agrupado por modulo)\n");
         } else {
             let _ = writeln!(o, "// Origem: {}", c_string(src));

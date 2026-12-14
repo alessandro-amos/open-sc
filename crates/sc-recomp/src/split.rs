@@ -17,6 +17,7 @@
 //! `extern "C"` são os mesmos (o [`crate::verify::verify_emit`] confere a árvore inteira).
 
 use crate::annotate::Annotations;
+use crate::layout::FileLayout;
 use crate::model::{Func, Input};
 use crate::paths;
 use std::collections::{BTreeMap, BTreeSet};
@@ -305,6 +306,17 @@ pub struct SplitStats {
 /// construtores → destrutores → getters/setters → demais), o resto como [`crate::emit::group_sources`].
 /// Determinístico (D1): depende só de `inp`/`ann`.
 pub fn group_sources_by_class<'a>(inp: &'a Input, ann: Option<&Annotations>) -> (BTreeMap<String, Vec<&'a Func>>, SplitStats) {
+    group_sources_by_class_with(inp, ann, None, &BTreeMap::new())
+}
+
+/// [`group_sources_by_class`] com `--file-layout`: o arquivo de módulo/fonte das funções sem
+/// `SO` sai de [`FileLayout`] (ver [`crate::emit::group_sources_with`]).
+pub fn group_sources_by_class_with<'a>(
+    inp: &'a Input,
+    ann: Option<&Annotations>,
+    layout: Option<&FileLayout>,
+    readable: &BTreeMap<u64, String>,
+) -> (BTreeMap<String, Vec<&'a Func>>, SplitStats) {
     let parsed: BTreeMap<u64, Method> = inp.funcs.values().filter_map(|f| parse_method(&f.name).map(|m| (f.addr, m))).collect();
     // classes provadas: ctor/dtor/const no binário + classes.json
     let mut known: BTreeSet<String> = BTreeSet::new();
@@ -318,7 +330,7 @@ pub fn group_sources_by_class<'a>(inp: &'a Input, ann: Option<&Annotations>) -> 
     }
     let class_of = |f: &Func| -> Option<&Method> { parsed.get(&f.addr).filter(|m| eligible(m) && known.contains(&m.class_name())) };
 
-    let module_path: BTreeMap<u64, String> = inp.funcs.values().map(|f| (f.addr, paths::normalize_source(&f.source_path, &f.module))).collect();
+    let module_path: BTreeMap<u64, String> = inp.funcs.values().map(|f| (f.addr, crate::emit::source_path_for(f, layout, readable))).collect();
     let module_set: BTreeSet<&str> = inp.funcs.values().filter(|f| class_of(f).is_none()).map(|f| module_path[&f.addr].as_str()).collect();
     let mut norm: BTreeMap<u64, String> = BTreeMap::new();
     for f in inp.funcs.values() {

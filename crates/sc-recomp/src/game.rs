@@ -16,6 +16,8 @@
 
 use crate::annotate::{self, AnnStats, Annotations};
 use crate::emit::{self, Tool, c_string, fn_symbol};
+use crate::layout::{FileLayout, LayoutStats};
+use crate::names;
 use crate::lift::{LiftOptions, LiftedFn, Program, lift_function};
 use crate::split::{self, SplitStats};
 use crate::typed::{self, Offsets, TypedCtx, TypedStats};
@@ -45,11 +47,14 @@ pub struct EmitOptions {
     /// Fase 5 (Passo 5.3): `emit --split-by-class` — métodos de classe nomeada em
     /// `<Modulo>/<Classe>.cpp` ([`split`]); o resto como sem a opção.
     pub split_by_class: bool,
+    /// `emit --file-layout metadata/file_layout.toml` ([`layout`]): caminho reconstruído para as
+    /// funções sem `source_path` (em vez de `<module>/_no_source.cpp`).
+    pub file_layout: Option<Arc<FileLayout>>,
 }
 
 impl Default for EmitOptions {
     fn default() -> Self {
-        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default(), annotate: None, typed: None, split_by_class: false }
+        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default(), annotate: None, typed: None, split_by_class: false, file_layout: None }
     }
 }
 
@@ -95,6 +100,10 @@ pub struct EmitStats {
     pub native_global: Option<(usize, usize, [usize; 16], u16, usize, usize)>,
     /// Fase 5 (Passo 5.3): contagens do `--split-by-class`.
     pub split: Option<SplitStats>,
+    /// `--file-layout`: funções sem `SO` resolvidas por faixa/classe.
+    pub layout: Option<LayoutStats>,
+    /// `--annotate`/`--typed`: declarações `extern "C"` com o nome legível no comentário.
+    pub named_decls: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -140,6 +149,17 @@ pub fn check_program(inp: &Input, prog: &Program) -> Result<()> {
     Ok(())
 }
 
+/// Máximo de caracteres do nome legível no comentário de uma declaração `extern "C"`.
+const DECL_NAME_MAX: usize = 160;
+
+/// Nomes de um `.cpp`: legíveis das declarações (`--annotate`/`--typed`) e notas do
+/// `--file-layout` para o cabeçalho `// Origem:`.
+#[derive(Clone, Copy)]
+struct SourceNames<'a> {
+    decl: Option<&'a BTreeMap<u64, String>>,
+    no_so: &'a [String],
+}
+
 /// Um `.cpp` de funções da árvore do `emit`.
 fn render_source(
     funcs: &[&Func],
@@ -148,7 +168,9 @@ fn render_source(
     jt: &BTreeMap<u64, u32>,
     trace_vcall: bool,
     typed: Option<(&BTreeMap<u64, Offsets>, &BTreeMap<u64, String>)>,
+    names: &SourceNames,
 ) -> String {
+    let SourceNames { decl: decl_names, no_so } = *names;
     let mode = |a: u64| ovs.get(&a).map(|o| o.mode);
     let n_manual = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Manual)).count();
     let n_stub = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Stub)).count();
@@ -169,7 +191,7 @@ fn render_source(
     let mut o = String::with_capacity(code_len + decls.len() * 48 + 1024);
     emit::banner(&mut o, Tool::Emit, "Codigo levantado (x86_64 -> C++20): uma funcao C++ por funcao original, em ordem de endereco.");
     let _ = writeln!(o, "// Compilar com: {CXXFLAGS_LINE} (nunca -ffast-math).");
-    emit::origin_header(&mut o, funcs, &format!("levantadas: {n_lifted}, stub: {n_stub}, manual em src/manual: {n_manual}"));
+    emit::origin_header_ex(&mut o, funcs, &format!("levantadas: {n_lifted}, stub: {n_stub}, manual em src/manual: {n_manual}"), no_so);
     o.push_str("#include \"sc_lift_rt.h\"\n");
     if let Some((offs, _)) = typed {
         o.push_str("#include \"sc_typed_rt.h\"\n\n");
@@ -194,10 +216,21 @@ fn render_source(
     );
     for &a in &decls {
         let _ = write!(o, "extern \"C\" void {}(CpuCtx *ctx);", fn_symbol(a));
-        if mode(a) == Some(Mode::Manual) {
-            o.push_str(" // manual (src/manual)");
-        } else if !defined.contains(&a) {
-            o.push_str(" // outra unidade");
+        // `--annotate`/`--typed`: nome legível (demangled) no comentário; sem eles, como antes.
+        let name = decl_names.and_then(|n| n.get(&a)).filter(|n| !n.is_empty());
+        match name {
+            Some(n) if mode(a) == Some(Mode::Manual) => {
+                let _ = write!(o, " // manual (src/manual): {}", names::comment_text(n, DECL_NAME_MAX));
+            }
+            Some(n) if !defined.contains(&a) => {
+                let _ = write!(o, " // {}", names::comment_text(n, DECL_NAME_MAX));
+            }
+            Some(n) => {
+                let _ = write!(o, " // aqui: {}", names::comment_text(names::short(n), DECL_NAME_MAX));
+            }
+            None if mode(a) == Some(Mode::Manual) => o.push_str(" // manual (src/manual)"),
+            None if !defined.contains(&a) => o.push_str(" // outra unidade"),
+            None => {}
         }
         o.push('\n');
     }
@@ -228,6 +261,21 @@ fn render_source(
     o
 }
 
+/// Notas (`// Origem:`) das regras do `--file-layout` que puseram funções sem `SO` neste arquivo.
+fn no_so_notes(funcs: &[&Func], fl: Option<&FileLayout>, readable: &BTreeMap<u64, String>) -> Vec<String> {
+    let Some(l) = fl else { return Vec::new() };
+    let mut v: Vec<String> = Vec::new();
+    for f in funcs.iter().filter(|f| f.source_path.is_empty()) {
+        if let Some(r) = l.resolve(f, readable.get(&f.addr).map(String::as_str)) {
+            let n = r.note();
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+    }
+    v
+}
+
 /// Gera em memória a árvore do `emit` e a verifica ([`verify::verify_emit`]).
 pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions) -> Result<EmitGenerated> {
     emit::check_input(inp)?;
@@ -236,6 +284,20 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     }
     check_program(inp, prog)?;
     let jobs = opts.jobs.max(1);
+
+    // Nomes legíveis (c++filt): comentários das declarações (`--annotate`/`--typed`) e
+    // `[[class_file]]` do `--file-layout`. Sem nenhuma dessas opções, nada muda.
+    let want_decl_names = opts.annotate.is_some() || opts.typed.is_some();
+    let readable: BTreeMap<u64, String> = if want_decl_names || opts.file_layout.is_some() {
+        let dm = names::demangle_all(inp.funcs.values().map(|f| f.name.as_str()))?;
+        inp.funcs.values().map(|f| (f.addr, names::readable(&f.name, dm.get(&f.name).map(String::as_str)))).collect()
+    } else {
+        BTreeMap::new()
+    };
+    let layout_st = match &opts.file_layout {
+        Some(l) => Some(l.check(&inp.funcs, &|a| readable.get(&a).cloned())?),
+        None => None,
+    };
 
     // 1. Levanta todas as funções que não são override, em paralelo (resultado por endereço).
     let t0 = Instant::now();
@@ -312,14 +374,19 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let t1 = Instant::now();
     let by_addr: BTreeMap<u64, &LiftedFn> = fns.iter().map(|f| (f.addr, f)).collect();
     let jt = inp.jump_tables_per_func();
+    let fl = opts.file_layout.as_deref();
     let (groups, split_st) = if opts.split_by_class {
-        let (g, s) = split::group_sources_by_class(inp, opts.annotate.as_deref());
+        let (g, s) = split::group_sources_by_class_with(inp, opts.annotate.as_deref(), fl, &readable);
         (g, Some(s))
     } else {
-        (emit::group_sources(inp), None)
+        (emit::group_sources_with(inp, fl, &readable), None)
     };
     let groups: Vec<(String, Vec<&Func>)> = groups.into_iter().collect();
-    let rendered = par::map(&groups, jobs, |(_, funcs)| render_source(funcs, ovs, &by_addr, &jt, opts.lift.trace_vcall, opts.typed.as_ref().map(|_| (&offsets, &fb_fns))));
+    let decl_names = want_decl_names.then_some(&readable);
+    let rendered = par::map(&groups, jobs, |(_, funcs)| {
+        let no_so = no_so_notes(funcs, fl, &readable);
+        render_source(funcs, ovs, &by_addr, &jt, opts.lift.trace_vcall, opts.typed.as_ref().map(|_| (&offsets, &fb_fns)), &SourceNames { decl: decl_names, no_so: &no_so })
+    });
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     for ((path, _), text) in groups.iter().zip(rendered) {
         files.insert(path.clone(), text);
@@ -345,8 +412,12 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
         native_fallback: native_fb,
         native_global,
         split: split_st,
+        layout: layout_st,
         ..EmitStats::default()
     };
+    if want_decl_names {
+        st.named_decls = files.values().flat_map(|t| t.lines()).filter(|l| l.starts_with("extern \"C\" void sc_fn_") && l.contains("(CpuCtx *ctx); // ")).count();
+    }
     for f in &fns {
         st.insns += f.insns;
         st.blocks += f.blocks;

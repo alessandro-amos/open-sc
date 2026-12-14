@@ -295,3 +295,64 @@ fn emit_recusa_entrada_incoerente() {
     inp3.funcs.get_mut(&F_MANUAL).unwrap().size = 4;
     assert!(overrides::validate(&overrides::parse_str(short).unwrap(), &inp3.funcs).is_err(), "Gate 1(e)");
 }
+
+/// `--file-layout`: funções sem `source_path` vão para o arquivo de `[[tu_range]]` (prioridade)
+/// ou `[[class_file]]`; sem regra, `<module>/_no_source.cpp`; as que têm `SO` não mudam. Mesmo
+/// código por função, D1 com 1 e 4 threads, e o verificador aceita a árvore.
+#[test]
+fn emit_file_layout_reconstroi_no_source() {
+    let (mut inp, prog, ovs) = inputs();
+    for a in [F_TAIL, F_LESS, F_STUB] {
+        inp.funcs.get_mut(&a).unwrap().source_path.clear();
+    }
+    let layout = sc_recomp::layout::FileLayout::parse(&format!(
+        "version = 1\n\
+         [[tu_range]]\nmodule = \"GlassBox/GBApp\"\naddr_start = \"{F_TAIL:#x}\"\naddr_end = \"{:#x}\"\nfunctions = 1\n\
+         first = \"__ZN2GB4Game4TickEv\"\nlast = \"__ZN2GB4Game4TickEv\"\ntarget = \"GlassBox/GBApp/source/GBTick.cpp\"\n\
+         original_source = \"{PORT}GlassBox/GBApp/source/GBTick.cpp\"\nconfidence = \"high\"\n\
+         [[class_file]]\nmodule = \"GlassBox/GBApp\"\nclass = \"GB::Game\"\ntarget = \"GlassBox/GBApp/source/GBGameOnline.cpp\"\n",
+        F_TAIL + 0x1f
+    ))
+    .unwrap();
+    let plain = game::generate(&inp, &prog, &ovs, &opts(1)).unwrap();
+    assert!(plain.files.contains_key("GlassBox/GBApp/_no_source.cpp"));
+    assert!(plain.files.contains_key("Core/OpenSSL/_no_source.cpp"));
+    let with = |jobs: usize| {
+        let o = EmitOptions { jobs, file_layout: Some(std::sync::Arc::new(layout.clone())), ..EmitOptions::default() };
+        game::generate(&inp, &prog, &ovs, &o).unwrap()
+    };
+    let (g1, g4) = (with(1), with(4));
+    assert_eq!(g1.files, g4.files, "D1 com --file-layout");
+    let keys: BTreeSet<&str> = g1.files.keys().map(String::as_str).collect();
+    let cxxfilt = Command::new("c++filt").arg("--version").output().is_ok_and(|o| o.status.success());
+    assert!(keys.contains("GlassBox/GBApp/source/GBTick.cpp"), "{keys:?}");
+    assert!(keys.contains("GlassBox/GBApp/source/GBGame.cpp"), "função com SO mantém o caminho: {keys:?}");
+    assert!(!keys.contains("GlassBox/GBApp/_no_source.cpp") || !cxxfilt, "{keys:?}");
+    if cxxfilt {
+        // GB::Game::Online() fora de faixa → [[class_file]]
+        assert!(keys.contains("GlassBox/GBApp/source/GBGameOnline.cpp"), "{keys:?}");
+    }
+    // C sem regra: continua em _no_source.cpp
+    assert!(keys.contains("Core/OpenSSL/_no_source.cpp"), "{keys:?}");
+    let l = g1.stats.layout.as_ref().unwrap();
+    assert_eq!((l.orphans, l.by_range, l.unresolved + l.by_class), (3, 1, 2));
+    let t = &g1.files["GlassBox/GBApp/source/GBTick.cpp"];
+    assert!(t.contains("// Origem: (sem SO; reconstruida por metadata/file_layout.toml: [[tu_range]]"), "{t}");
+    // o código de cada função é o mesmo, só muda o arquivo
+    let body = |files: &BTreeMap<String, String>, a: u64| -> String {
+        let key = format!("extern \"C\" void sc_fn_{a:x}(CpuCtx *ctx) {{");
+        let t = files.values().find(|t| t.contains(&key)).unwrap();
+        let s = &t[t.find(&key).unwrap()..];
+        s[..s.find("\n}\n").unwrap()].to_string()
+    };
+    for a in [F_MAIN, F_TAIL, F_LESS, F_UNAL] {
+        assert_eq!(body(&plain.files, a), body(&g1.files, a), "{a:#x}");
+    }
+    // faixa com `functions` errado é recusada contra symbols.sqlite
+    let bad = sc_recomp::layout::FileLayout::parse(&format!(
+        "version = 1\n[[tu_range]]\nmodule = \"GlassBox/GBApp\"\naddr_start = \"{F_TAIL:#x}\"\naddr_end = \"{F_TAIL:#x}\"\nfunctions = 2\ntarget = \"GlassBox/GBApp/source/X.cpp\"\n"
+    ))
+    .unwrap();
+    let o = EmitOptions { jobs: 1, file_layout: Some(std::sync::Arc::new(bad)), ..EmitOptions::default() };
+    assert!(game::generate(&inp, &prog, &ovs, &o).is_err());
+}

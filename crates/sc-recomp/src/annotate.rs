@@ -805,12 +805,31 @@ pub fn annotate_fn(cfg: &FuncCfg, f: &mut LiftedFn, ann: &Annotations, module: O
 }
 
 /// Desfaz [`annotate_fn`]: remove as linhas `// [5.1] ` e `// vcall slot ` e os ` /* ... */`
-/// acrescentados às linhas `    { // 0x...`.
+/// acrescentados às linhas `    { // 0x...`. Também devolve ao formato sem anotação o comentário
+/// das declarações `extern "C"` do topo do arquivo, que com `--annotate`/`--typed` levam o nome
+/// legível: `// aqui: X` → nada, `// manual (src/manual): X` → `// manual (src/manual)`,
+/// `// X` → `// outra unidade`.
 pub fn strip(code: &str) -> String {
     let mut o = String::with_capacity(code.len());
     for line in code.split_inclusive('\n') {
         let t = line.trim_start();
         if t.starts_with(BANNER) || t.starts_with(VCALL) {
+            continue;
+        }
+        if line.starts_with("extern \"C\" void sc_fn_")
+            && let Some(i) = line.find("(CpuCtx *ctx); // ")
+        {
+            let head = &line[..i + "(CpuCtx *ctx);".len()];
+            let c = line[i + "(CpuCtx *ctx); // ".len()..].trim_end_matches('\n');
+            o.push_str(head);
+            if c.starts_with("manual (src/manual)") {
+                o.push_str(" // manual (src/manual)");
+            } else if !c.starts_with("aqui: ") {
+                o.push_str(" // outra unidade");
+            }
+            if line.ends_with('\n') {
+                o.push('\n');
+            }
             continue;
         }
         if line.starts_with(INSN_LINE)

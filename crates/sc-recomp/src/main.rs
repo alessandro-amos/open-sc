@@ -12,6 +12,7 @@ fn usage() -> ! {
          \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
          \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
          \x20                [--renames metadata/renames.toml] [--typed [--typed-range LO:HI] [--native-sig]] [--split-by-class]\n\
+         \x20                [--file-layout metadata/file_layout.toml]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
          \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
@@ -180,6 +181,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let mut typed = false;
     let mut native_sig = false;
     let mut typed_range: Option<(u64, u64)> = None;
+    let mut file_layout: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -202,6 +204,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             "--typed" => typed = true,
             "--native-sig" => native_sig = true,
             "--split-by-class" => opts.split_by_class = true,
+            "--file-layout" => file_layout = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--typed-range" => {
                 let v = it.next().unwrap_or_else(|| usage());
                 let p = |x: &str| u64::from_str_radix(x.trim_start_matches("0x"), 16).with_context(|| format!("--typed-range {v}"));
@@ -233,6 +236,17 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             t0.elapsed().as_secs_f64()
         );
         opts.annotate = Some(std::sync::Arc::new(a));
+    }
+    if let Some(p) = &file_layout {
+        let l = sc_recomp::layout::FileLayout::load(p)?;
+        println!(
+            "Fase 5 --file-layout {}: {} [[tu_range]] em {} módulos, {} [[class_file]]",
+            p.display(),
+            l.ranges.values().map(Vec::len).sum::<usize>(),
+            l.ranges.len(),
+            l.classes.len()
+        );
+        opts.file_layout = Some(std::sync::Arc::new(l));
     }
     if typed_range.is_some() && !typed {
         bail!("--typed-range exige --typed");
@@ -349,6 +363,15 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             "Fase 5.3 --split-by-class: {} classes em {} arquivos <Modulo>/<Classe>.cpp ({} funções) | {} arquivos de módulo/fonte ({} funções livres/templates)",
             sp.classes, sp.class_files, sp.class_funcs, sp.module_files, sp.module_funcs
         );
+    }
+    if let Some(l) = &s.layout {
+        println!(
+            "Fase 5 --file-layout: {} funções sem SO → {} por [[tu_range]], {} por [[class_file]], {} sem regra (_no_source.cpp) | {} arquivos de destino",
+            l.orphans, l.by_range, l.by_class, l.unresolved, l.targets
+        );
+    }
+    if opts.annotate.is_some() || opts.typed.is_some() {
+        println!("nomes legíveis (c++filt) nas declarações extern \"C\": {}", s.named_decls);
     }
     println!("Gate 1(d) tree_sha256 = {}", o.tree_sha256);
     Ok(())
