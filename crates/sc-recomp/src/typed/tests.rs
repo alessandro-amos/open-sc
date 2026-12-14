@@ -225,7 +225,8 @@ fn campos_nomeados_e_self() {
         ],
         vec![],
     );
-    let tcx = TypedCtx::new(Some(foo_ann()), None);
+    let mut tcx = TypedCtx::new(Some(foo_ann()), None);
+    tcx.field_views = false;
     assert_eq!(tcx.ns, vec!["GB_cFoo".to_string()]);
     let t = typed(&p, &tcx);
     let c = &t.lifted.code;
@@ -239,11 +240,51 @@ fn campos_nomeados_e_self() {
     assert!(c.contains("    sc_store32(rdi + 0x10ull, static_cast<uint32_t>(rax));\n"), "rdi depois do call não é self: {c}");
     let o = &t.offsets["GB_cFoo"];
     assert_eq!(o.0, "GB::cFoo");
-    assert_eq!(o.1.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>(), vec![("m_0x14", 0x14), ("mnCount", 0x10), ("vptr", 0)]);
+    assert_eq!(o.1.iter().map(|(k, v)| (k.as_str(), v.off, v.via_off, v.via_view)).collect::<Vec<_>>(), vec![("m_0x14", 0x14, true, false), ("mnCount", 0x10, true, false), ("vptr", 0, true, false)]);
     let mut r = String::new();
     render_offsets(&mut r, &t.offsets);
     assert!(r.contains("namespace sc_off::GB_cFoo { // GB::cFoo\n    constexpr uint32_t vptr = 0x0;\n    constexpr uint32_t mnCount = 0x10;\n    constexpr uint32_t m_0x14 = 0x14;\n}\n"), "{r}");
     assert_eq!((t.stats.field_get, t.stats.field_set, t.stats.self_fns, t.stats.calls_vcall), (2, 2, 1, 1));
+}
+
+/// Mesmo programa de `campos_nomeados_e_self`.
+fn prog_campos() -> Program {
+    prog(
+        &[
+            0x48, 0x89, 0xFB, // 0x0 mov rbx, rdi
+            0x8B, 0x47, 0x10, // 0x3 mov eax, [rdi+0x10]
+            0x89, 0x43, 0x14, // 0x6 mov [rbx+0x14], eax
+            0x48, 0x8B, 0x0B, // 0x9 mov rcx, [rbx]
+            0xFF, 0x51, 0x18, // 0xc call [rcx+0x18]
+            0x89, 0x43, 0x10, // 0xf mov [rbx+0x10], eax
+            0x89, 0x47, 0x10, // 0x12 mov [rdi+0x10], eax
+            0xC3, // 0x15 ret
+        ],
+        vec![],
+    )
+}
+
+#[test]
+fn self_seta_campo_com_visao() {
+    let p = prog_campos();
+    let tcx = TypedCtx::new(Some(foo_ann()), None);
+    assert!(tcx.field_views);
+    let t = typed(&p, &tcx);
+    let c = &t.lifted.code;
+    assert!(c.contains("    const ScView_GB_cFoo self{rdi}; // this: GB::cFoo*\n"), "{c}");
+    assert!(c.contains("    rax = self->mnCount;\n"), "{c}");
+    assert!(c.contains("    self->m_0x14 = static_cast<uint32_t>(rax);\n"), "{c}");
+    assert!(c.contains("    rcx = self->vptr;\n"), "{c}");
+    assert!(c.contains("    self->mnCount = static_cast<uint32_t>(rax);\n"), "{c}");
+    assert!(!c.contains("off::") && !c.contains("sc::field_") && !c.contains("namespace off"), "{c}");
+    assert_eq!((t.stats.view_fns, t.stats.view_reads, t.stats.view_writes), (1, 2, 2));
+    let mut r = String::new();
+    render_offsets(&mut r, &t.offsets);
+    assert!(!r.contains("sc_off::"), "{r}");
+    assert!(
+        r.contains("namespace {\nstruct ScView_GB_cFoo { // GB::cFoo\n    uint64_t raw_;\n    sc::FieldAt<uint64_t, 0x0> vptr;\n    sc::FieldAt<uint32_t, 0x10> mnCount;\n    sc::FieldAt<uint32_t, 0x14> m_0x14;\n"),
+        "{r}"
+    );
 }
 
 #[test]

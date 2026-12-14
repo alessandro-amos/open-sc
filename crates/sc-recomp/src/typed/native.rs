@@ -274,6 +274,10 @@ pub struct NativeGlobal {
     /// Funções de endereço tomado (ponteiro em dados, `__mod_init_func`, `lea [rip+f]`); `None` =
     /// todas.
     pub taken: Option<BTreeSet<u64>>,
+    /// N3 (auditoria pré-Rust): funções de fronteira — chamadas/referenciadas por código fora do
+    /// conjunto provado (`src/manual`, override, crate Rust futura). Quem as chama pode ler qualquer
+    /// caller-saved do `ctx` depois do retorno: devolvem todos ([`CALLER`]).
+    pub boundary: BTreeSet<u64>,
     /// Funções que provadamente não leem argumentos de pilha (`push` de alinhamento antes de
     /// chamá-las não precisa ir para a memória).
     pub no_stack_args: BTreeSet<u64>,
@@ -288,8 +292,37 @@ pub struct NativeGlobal {
 
 impl NativeGlobal {
     /// Registradores (além de `rax`) que a função precisa devolver no `ctx`.
+    ///
+    /// N3: sem prova (função fora do conjunto calculado, ou `NativeGlobal` vazio) ou função de
+    /// fronteira ([`Self::boundary`]) → padrão conservador: **todos** os caller-saved. Nunca
+    /// "só `rax`" sem prova.
     pub fn ret_of(&self, f: u64) -> Regs {
-        (self.ret.get(&f).copied().unwrap_or(0) | if self.is_taken(f) { self.ind } else { 0 } | bit(RAX)) & CALLER
+        if self.boundary.contains(&f) {
+            return CALLER;
+        }
+        match self.ret.get(&f) {
+            Some(&r) => (r | if self.is_taken(f) { self.ind } else { 0 } | bit(RAX)) & CALLER,
+            None => CALLER,
+        }
+    }
+
+    /// N3: fronteira a partir do código original das funções `manual` (overrides): todo chamado
+    /// direto, alvo de tail e endereço referenciado por elas, mais `extra` (p.ex. os `sc_fn_<hex>`
+    /// citados em `src/manual`).
+    pub fn with_boundary(mut self, prog: &Program, manual: &[u64], extra: &BTreeSet<u64>, jobs: usize) -> NativeGlobal {
+        let sums = crate::par::map(manual, jobs.max(1), |&a| summarize(prog, a));
+        let mut b: BTreeSet<u64> = extra.iter().copied().filter(|a| prog.funcs.contains_key(a)).collect();
+        for s in sums.iter().flatten() {
+            for t in s.calls.iter().map(|x| &x.0).chain(s.tails.iter()) {
+                if let CallTgt::Func(f) = t {
+                    b.insert(*f);
+                }
+            }
+            b.extend(s.refs.iter().copied());
+        }
+        self.cfg_errors += sums.iter().filter(|s| s.is_none()).count();
+        self.boundary = b;
+        self
     }
 
     pub fn is_taken(&self, f: u64) -> bool {
@@ -315,6 +348,36 @@ fn call_target(prog: &Program, cfg: &FuncCfg, a: u64) -> CallTgt {
 
 fn is_tail(f: &Flow) -> bool {
     matches!(f, Flow::Jmp { target: Dest::Func(_) | Dest::Stub(_) } | Flow::Jcc { target: Dest::Func(_) | Dest::Stub(_), .. } | Flow::JmpIndirect)
+}
+
+/// N1 (auditoria pré-Rust): destinos fora da função alcançados **sem** `jmp`/`jcc` explícito —
+/// queda (`fall`) de qualquer instrução no início de outra função/stub, e casos de `switch` que
+/// apontam para outra função. Semanticamente são tail calls: o corpo nativo não pode tê-los.
+pub fn other_exits(cfg: &FuncCfg, a: u64) -> Vec<Dest> {
+    let other = |d: &Dest| matches!(d, Dest::Func(_) | Dest::Stub(_));
+    let mut v: Vec<Dest> = cfg.fall.get(&a).filter(|d| other(d)).copied().into_iter().collect();
+    if matches!(cfg.flow.get(&a), Some(Flow::Switch))
+        && let Some(ds) = cfg.switches.get(&a)
+    {
+        for d in ds.iter().filter(|d| other(d)) {
+            if !v.contains(d) {
+                v.push(*d);
+            }
+        }
+    }
+    v
+}
+
+fn dest_target(prog: &Program, d: &Dest) -> CallTgt {
+    match d {
+        Dest::Func(f) => CallTgt::Func(*f),
+        Dest::Stub(s) => match prog.stubs.get(s).and_then(|x| x.target) {
+            Some(crate::lift::program::SlotTarget::Local(f)) => CallTgt::Func(f),
+            Some(crate::lift::program::SlotTarget::Import(_)) => CallTgt::Import,
+            None => CallTgt::Ind,
+        },
+        Dest::Local(_) => CallTgt::Import,
+    }
 }
 
 fn summarize(prog: &Program, addr: u64) -> Option<Summary> {
@@ -347,6 +410,12 @@ fn summarize(prog: &Program, addr: u64) -> Option<Summary> {
                     ao |= sa;
                     bo |= sb;
                 }
+            }
+            // N1: queda/caso de switch para outra função = tail: o destino pode ler qualquer
+            // caller-saved (A conservador) e tudo o que chega lá chega a um "retorno" (B)
+            if !other_exits(&cfg, a).is_empty() {
+                ao |= caller;
+                bo |= caller;
             }
             let f = &cfg.flow[&a];
             let (r, w, _) = info[&a];
@@ -405,6 +474,9 @@ fn summarize(prog: &Program, addr: u64) -> Option<Summary> {
             s.calls.push((call_target(prog, &cfg, a), regs_of(a_out[&a]) & CALLER, regs_of(b_out[&a]) & CALLER));
         } else if is_tail(f) {
             s.tails.push(call_target(prog, &cfg, a));
+        }
+        for d in other_exits(&cfg, a) {
+            s.tails.push(dest_target(prog, &d));
         }
     }
     Some(s)
@@ -811,6 +883,11 @@ fn drop_below(s: &mut FState) {
 
 /// Interpretação simbólica do frame (ver doc do módulo). Junções: altura, frame pointer e slots
 /// iguais; `ok` (callee-saved com o valor da entrada) = interseção, revisitando até estabilizar.
+#[cfg(test)]
+pub(crate) fn frame_for_test(cfg: &FuncCfg, rwm: &mut Rw, p: &mut Plan) -> Result<()> {
+    frame(cfg, rwm, &|_| 0, p, None)
+}
+
 fn frame(cfg: &FuncCfg, rwm: &mut Rw, emit_flags: &dyn Fn(u64) -> Flags, p: &mut Plan, glob: Option<&NativeGlobal>) -> Result<()> {
     // alturas de slots de push sem valor salvo que algum chamado (ou a própria função) pode ler
     let mut exposed: BTreeSet<i64> = BTreeSet::new();
@@ -830,6 +907,9 @@ fn frame(cfg: &FuncCfg, rwm: &mut Rw, emit_flags: &dyn Fn(u64) -> Flags, p: &mut
             let ins = &cfg.insns[&a];
             let flow = &cfg.flow[&a];
             let m = ins.mnemonic();
+            if !other_exits(cfg, a).is_empty() {
+                bail!("fallthrough/switch para outra função em {a:#x} (tail call implícito, N1)");
+            }
             let r0 = if ins.op_count() >= 1 && ins.op_kind(0) == OpKind::Register { idx(ins.op0_register()).filter(|_| ins.op0_register().size() == 8) } else { None };
             let r1 = if ins.op_count() >= 2 && ins.op_kind(1) == OpKind::Register { idx(ins.op1_register()).filter(|_| ins.op1_register().size() == 8) } else { None };
             let imm1 = || -> Option<i64> {
@@ -1388,6 +1468,50 @@ pub fn ret_ty(p: &Plan) -> (&'static str, u64) {
         (_, 0b0111) => ("uint32_t", 0xFFFF_FFFF),
         _ => ("uint64_t", parts_mask(w)),
     }
+}
+
+/// Tokens que nunca podem aparecer no corpo de uma função `--native-sig` (fora de comentários).
+/// `musttail`/`sc_dispatch_resolve` (N1): um tail call num corpo nativo não sincroniza os locais com
+/// o `ctx`, faz o `rsp` sofrer dois pops (o `ret` do alvo e o `+= d+8` do adaptador) e nunca desfaz
+/// o `ctx->rsp -= d`. Os demais: pilha/frame que o adaptador já modela.
+pub const NATIVE_FORBIDDEN: &[&str] =
+    &["musttail", "sc_dispatch_resolve", "sc_push", "sc_pop", "sc::push", "sc::pop", "sc::ret(", "sc::EhSnap", "ctx->rsp", "ctx->rbp", "sc_eh_"];
+
+/// Primeiro token proibido ([`NATIVE_FORBIDDEN`]) no código (comentários `//` ignorados).
+pub fn forbidden_in_native(lines: &[String]) -> Option<&'static str> {
+    let code_only: String = lines.iter().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+    NATIVE_FORBIDDEN.iter().copied().find(|bad| code_only.contains(bad))
+}
+
+/// N3: endereços `sc_fn_<hex>` citados nos arquivos (recursivo, ordem determinística) de `dir`.
+pub fn scan_fn_refs(dir: &std::path::Path) -> Result<BTreeSet<u64>> {
+    fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+        if d.is_file() {
+            out.push(d.to_path_buf());
+            return Ok(());
+        }
+        for e in std::fs::read_dir(d)? {
+            walk(&e?.path(), out)?;
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files).map_err(|e| anyhow::anyhow!("--ffi-boundary {}: {e}", dir.display()))?;
+    files.sort();
+    let mut s = BTreeSet::new();
+    for f in files {
+        let Ok(t) = std::fs::read(&f) else { continue };
+        let t = String::from_utf8_lossy(&t);
+        for (k, _) in t.match_indices("sc_fn_") {
+            let h: String = t[k + 6..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if !h.is_empty()
+                && let Ok(a) = u64::from_str_radix(&h, 16)
+            {
+                s.insert(a);
+            }
+        }
+    }
+    Ok(s)
 }
 
 // ---------------------------------------------------------------------------------------------

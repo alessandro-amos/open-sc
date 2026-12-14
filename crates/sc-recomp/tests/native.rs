@@ -1,6 +1,6 @@
 //! Passo 5.2b (`emit --typed --native-sig`) pela árvore inteira (`game::generate`), num programa
 //! sintético com código `x86_64` real:
-//! - folha sem `CpuCtx*` (`static uint8_t GB_cFoo_IsRunning(uint64_t self)` + adaptador que
+//! - folha sem `CpuCtx*` (`static uint8_t GB_cFoo_IsRunning(uint64_t pThis)`, `self->campo`, + adaptador que
 //!   preserva os bits altos de `rax`);
 //! - chamadas com argumentos inteiros (`rdi`, `rsi`) e float (`xmm0` no `ctx`);
 //! - retorno em `rax`/`rdx`/`xmm0`, early return de uma linha, frame via `sp`, `vcall` com
@@ -236,10 +236,12 @@ fn native_sig_formas_d1_e_fallback() {
     assert!(n1.stats.native_fallback.keys().any(|k| k.contains("tail call")), "{:?}", n1.stats.native_fallback);
     let t = &n1.files[FILE];
 
-    // folha sem CpuCtx: parâmetro `self`, retorno uint8_t, adaptador preserva o resto de rax
+    // folha sem CpuCtx: parâmetro `pThis` + visão `self` (self->campo), retorno uint8_t, adaptador
+    // preserva o resto de rax
     let leaf = native_fn(t, "GB_cFoo_IsRunning");
-    assert!(leaf.starts_with("static uint8_t GB_cFoo_IsRunning(uint64_t self) {\n"), "{leaf}");
-    assert!(leaf.contains("    return sc::field_get<uint8_t>(self, off::mbIsRunning);\n"), "{leaf}");
+    assert!(leaf.starts_with("static uint8_t GB_cFoo_IsRunning(uint64_t pThis) {\n    const ScView_GB_cFoo self{pThis}; // this: GB::cFoo*\n"), "{leaf}");
+    assert!(leaf.contains("    return self->mbIsRunning;\n"), "{leaf}");
+    assert!(t.contains("namespace {\nstruct ScView_GB_cFoo { // GB::cFoo\n"), "struct da visão no topo do .cpp");
     assert!(!leaf.contains("ctx"), "folha sem CpuCtx: {leaf}");
     assert_eq!(
         adapter(t, F_LEAF),

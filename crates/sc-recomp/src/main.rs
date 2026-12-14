@@ -182,6 +182,9 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let mut native_sig = false;
     let mut typed_range: Option<(u64, u64)> = None;
     let mut file_layout: Option<PathBuf> = None;
+    let mut ffi_boundary: Option<PathBuf> = None;
+    let mut field_views = true;
+    let mut magic_div = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -190,6 +193,9 @@ fn emit_cmd(args: &[String]) -> Result<()> {
         match a.as_str() {
             "--overrides" => ov = PathBuf::from(it.next().unwrap_or_else(|| usage())),
             "--out" => out = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--ffi-boundary" => ffi_boundary = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--no-field-views" => field_views = false,
+            "--no-magic-div" => magic_div = false,
             "--jobs" | "-j" => {
                 opts.jobs = it.next().unwrap_or_else(|| usage()).parse().context("--jobs")?;
                 if opts.jobs == 0 {
@@ -257,6 +263,14 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     if typed {
         let mut t = sc_recomp::typed::TypedCtx::new(opts.annotate.clone(), typed_range);
         t.native_sig = native_sig;
+        t.field_views = field_views;
+        t.magic_div = magic_div;
+        // N3: `sc_fn_<hex>` citados por código fora do conjunto provado (padrão: src/manual)
+        let dir = ffi_boundary.clone().unwrap_or_else(|| PathBuf::from("src/manual"));
+        if native_sig && (ffi_boundary.is_some() || dir.is_dir()) {
+            t.ffi_boundary = sc_recomp::typed::native::scan_fn_refs(&dir)?;
+            println!("Fase 5.2b --native-sig: fronteira FFI {}: {} endereços sc_fn_<hex>", dir.display(), t.ffi_boundary.len());
+        }
         opts.typed = Some(std::sync::Arc::new(t));
     }
     let fx = c.fixups.clone().unwrap_or_else(|| lift::default_fixups(&c.db));
@@ -310,10 +324,10 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             t.folded_int, t.folded_fp, t.folded_setcc, t.setcc_total, t.folded_cmov, t.cmov_total, t.pushpop_groups, t.pushpop_lines_saved, t.alias_fns, t.alias_regs, t.self_reads, t.readable_flags, t.field_get, t.field_set, t.field_off_named, t.field_off_m0x, t.self_fns, t.calls_direct, t.calls_vcall, t.calls_indirect, t.insn_blocks, t.classic_lines, t.typed_lines
         );
         if t.native + t.native_fallback > 0 || s.native_global.is_some() {
-            if let Some((sites, beyond, per, ind, cerr, taken)) = &s.native_global {
+            if let Some((sites, beyond, per, ind, cerr, taken, boundary)) = &s.native_global {
                 let regs: Vec<String> = (0..16).filter(|i| per[*i] > 0).map(|i| format!("{}={}", sc_recomp::typed::native::NAMES[i], per[i])).collect();
                 println!(
-                    "Fase 5.2b --native-sig: prova global: {sites} call sites, {beyond} leem algo além de rax depois do call ({}) | indiretos exigem: {} (só nas {taken} funções de endereço tomado) | {cerr} CFGs com erro",
+                    "Fase 5.2b --native-sig: prova global: {sites} call sites, {beyond} leem algo além de rax depois do call ({}) | indiretos exigem: {} (só nas {taken} funções de endereço tomado) | {boundary} funções de fronteira (manual/FFI: todos os caller-saved) | {cerr} CFGs com erro",
                     regs.join(" "),
                     sc_recomp::typed::native::names_of(*ind)
                 );
@@ -321,6 +335,12 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             println!(
                 "  nativas: {} (folha sem CpuCtx {}, folha com ctx {}, com chamadas {}) | ficaram no --typed: {} | void {} | parâmetros {} ({} com nome da assinatura) | prólogo/epílogo eliminados: {} instruções ({} push/pop) | calls {} ({} argumentos, {} levados para dentro da chamada, {} vcall com vtable dobrada, {} sincronizações ctx->r, {} recargas) | devolvem regs além de rax: {} | locais iniciados com parâmetro: {} | DSE: {} | linhas {}\n  frame via sp: {} funções | retorno estreito (uint8/16/32, resto de rax preservado): {} | escrita parcial → inteira (resto morto): {} | return E encaminhado: {} | setcc reg contra ele mesmo dobrado: {}",
                 t.native, t.native_leaf_noctx, t.native_leaf_ctx, t.native_calls, t.native_fallback, t.native_void, t.native_params, t.native_named_params, t.native_frame_ops, t.native_pushpop, t.native_call_sites, t.native_call_args, t.native_inlined_args, t.native_vfold, t.native_syncs, t.native_reloads, t.native_ret_extra, t.native_mixed, t.native_dse, t.native_lines, t.native_frame_mem, t.native_ret_narrow, t.native_partial_full, t.native_ret_fwd, t.native_self_cmp
+            );
+        }
+        {
+            println!(
+                "Acabamento visual: divisões por constante revertidas: {} sem sinal + {} com sinal + {} restos ({} auxiliares mortos omitidos) | self->campo em {} funções ({} leituras, {} escritas, {} .addr()) | {} funções mantiveram off::",
+                t.magic_udiv, t.magic_sdiv, t.magic_urem, t.magic_aux_dead, t.view_fns, t.view_reads, t.view_writes, t.view_addrs, t.view_kept_off
             );
             let mut nf: Vec<_> = s.native_fallback.iter().collect();
             nf.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));

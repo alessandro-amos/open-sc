@@ -182,3 +182,97 @@ fn inline_call_args_nao_dobra_sync_se_a_chamada_ainda_le_o_local() {
     assert_eq!(inline_call_args(&mut w), 1);
     assert_eq!(w[0], "ctx->rdx = rbx + 0x8ull;");
 }
+
+// ---------------------------------------------------------------------------------------------
+// N1 / N3 (ADVERSARIAL_AUDIT_PRE_RUST.md §3.1): fallthrough/switch para outra função é tail call;
+// `musttail` nunca no corpo nativo; sem prova, a prova global é conservadora.
+
+/// f: `mov eax, 1` e cai em g (sem ret); g: `mov rdx, rsi; ret`; h: `call f; mov rax, rdx; ret`.
+fn prog_fallthrough() -> (Program, u64, u64, u64) {
+    let (f, g, h) = (TEXT, TEXT + 5, TEXT + 0x20);
+    let p = prog(&[(f, &[0xB8, 0x01, 0x00, 0x00, 0x00]), (g, &[0x48, 0x89, 0xF2, 0xC3]), (h, &[0xE8, 0xDB, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0xD0, 0xC3])]);
+    (p, f, g, h)
+}
+
+#[test]
+fn n1_fallthrough_para_outra_funcao_e_tail_e_fica_no_typed() {
+    let (p, f, g, _) = prog_fallthrough();
+    let cfg = crate::lift::cfg::build(&p, f).unwrap();
+    assert_eq!(other_exits(&cfg, f), vec![Dest::Func(g)]);
+    let t = native(&p, f);
+    let why = t.native_fallback.as_deref().unwrap_or("");
+    assert!(why.contains("N1") && why.contains("fallthrough"), "{why}");
+    // o --typed (CpuCtx inteiro) é quem escreve o tail call; idêntico ao --typed sem --native-sig
+    assert!(t.lifted.code.contains("[[clang::musttail]] return sc_fn_100001005(ctx);"), "{}", t.lifted.code);
+    let typed = lift_function_typed(&p, f, &LiftOptions::default(), &TypedCtx::new(None, None)).unwrap();
+    assert_eq!(t.lifted.code, typed.lifted.code, "fallback = --typed byte a byte");
+    assert!(!t.lifted.code.contains("static "), "nenhum corpo nativo: {}", t.lifted.code);
+}
+
+#[test]
+fn n1_prova_global_propaga_pelo_fallthrough() {
+    let (p, f, g, h) = prog_fallthrough();
+    let gl = NativeGlobal::compute(&p, &[f, g, h], None, 1);
+    // h lê rdx depois de `call f`; f cai em g, então o rdx de g chega a h: g precisa devolvê-lo
+    assert_eq!(gl.ret[&f] & bit(RDX), bit(RDX));
+    assert_eq!(gl.ret[&g] & bit(RDX), bit(RDX), "necessidade do chamador de f atravessa o fallthrough");
+}
+
+#[test]
+fn n1_switch_com_caso_em_outra_funcao_e_tail() {
+    // f: jmp rax (jump table: caso 0 local → ret em f+2, caso 1 → g) ; g: ret
+    let (f, g) = (TEXT, TEXT + 0x10);
+    let mut c = vec![0xCCu8; 0x100];
+    c[0..3].copy_from_slice(&[0xFF, 0xE0, 0xC3]);
+    c[0x10] = 0xC3;
+    let jt = crate::lift::program::JumpTable { site: f, func: f, table: 0, entries: 2, absolute: true, targets: vec![f + 2, g] };
+    let p = Program::synthetic(TEXT, c, &[(f, "_f0"), (g, "_f10")], vec![jt]);
+    let cfg = crate::lift::cfg::build(&p, f).unwrap();
+    assert_eq!(other_exits(&cfg, f), vec![Dest::Func(g)]);
+    let mut rw = Rw::default();
+    let mut pl = Plan::default();
+    let e = frame_for_test(&cfg, &mut rw, &mut pl).unwrap_err().to_string();
+    assert!(e.contains("N1"), "{e}");
+}
+
+#[test]
+fn n1_musttail_proibido_no_corpo_nativo() {
+    let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(forbidden_in_native(&l(&["rax = rdi;", "[[clang::musttail]] return sc_fn_100001005(ctx);"])), Some("musttail"));
+    assert_eq!(forbidden_in_native(&l(&["[[clang::musttail]] return sc_dispatch_resolve(ctx, rax)(ctx);"])), Some("musttail"));
+    assert_eq!(forbidden_in_native(&l(&["return rax; // [[clang::musttail]] só em comentário"])), None);
+    assert!(NATIVE_FORBIDDEN.contains(&"musttail") && NATIVE_FORBIDDEN.contains(&"sc_dispatch_resolve"));
+}
+
+#[test]
+fn n3_sem_prova_nunca_degrada_para_so_rax() {
+    // NativeGlobal vazio (prova não calculada) e função fora do conjunto: todos os caller-saved
+    assert_eq!(NativeGlobal::default().ret_of(TEXT), CALLER);
+    let (p, f, g, h) = prog_fallthrough();
+    let gl = NativeGlobal::compute(&p, &[g, h], None, 1);
+    assert_eq!(gl.ret_of(f), CALLER, "f fora do conjunto provado");
+    // h: só rax provado (ninguém o chama, endereço tomado por padrão recebe o IND = vazio)
+    assert_eq!(gl.ret_of(h), bit(RAX));
+    // fronteira: h é override (manual) → o que h chama (f) devolve tudo; extra (src/manual) idem
+    let extra: BTreeSet<u64> = [g].into_iter().collect();
+    let gb = NativeGlobal::compute(&p, &[f, g, h], None, 1).with_boundary(&p, &[h], &extra, 1);
+    assert!(gb.boundary.contains(&f) && gb.boundary.contains(&g));
+    assert_eq!(gb.ret_of(f), CALLER);
+    assert_eq!(gb.ret_of(g), CALLER);
+    assert_eq!(gb.cfg_errors, 0);
+}
+
+#[test]
+fn n3_emissao_sem_prova_sincroniza_todos_os_caller_saved_escritos() {
+    // mov ecx, 1 ; mov eax, 2 ; ret — sem prova global: rcx também volta para o ctx
+    let f = TEXT;
+    let p = prog(&[(f, &[0xB9, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3])]);
+    let mut tcx = TypedCtx::new(None, None);
+    tcx.native_sig = true; // native = None → NativeGlobal::default()
+    let t = lift_function_typed(&p, f, &LiftOptions::default(), &tcx).unwrap();
+    assert!(t.native_fallback.is_none(), "{:?}", t.native_fallback);
+    assert!(t.lifted.code.contains("ctx->rcx = "), "N3: rcx precisa voltar ao ctx sem prova:\n{}", t.lifted.code);
+    // com a prova (ninguém lê rcx): só rax
+    let t2 = native(&p, f);
+    assert!(!t2.lifted.code.contains("ctx->rcx = "), "{}", t2.lifted.code);
+}

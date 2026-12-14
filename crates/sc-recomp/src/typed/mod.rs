@@ -18,9 +18,11 @@
 //! 3. Qualquer pré-condição que não fecha (setjmp D6, instrução não suportada, verificação
 //!    estrutural) → a função sai do emissor clássico, byte a byte igual ao `emit` sem `--typed`.
 
+pub mod magic;
 pub mod native;
 pub mod simplify;
 pub mod structure;
+pub mod view;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -57,6 +59,15 @@ pub struct TypedCtx {
     pub native_sig: bool,
     /// Passo 5.2b: prova global (registradores lidos depois do retorno) e nomes nativos.
     pub native: Option<Arc<native::NativeGlobal>>,
+    /// N3: endereços chamados por código fora do conjunto provado (ex.: `sc_fn_<hex>` em `src/manual`,
+    /// borda FFI de crate Rust): tratados como fronteira (devolvem todos os caller-saved).
+    pub ffi_boundary: BTreeSet<u64>,
+    /// Acabamento visual: `self->campo` (`sc::FieldAt`, `struct ScView_<Classe>`) em vez de
+    /// `sc::field_get/field_set(self, off::campo)`.
+    pub field_views: bool,
+    /// Acabamento visual: divisão inteira por constante (idioma `imul` mágico do clang) revertida
+    /// para `x / D` quando a identidade é exata em todo o domínio ([`magic`]).
+    pub magic_div: bool,
 }
 
 const CPP_KEYWORDS: &[&str] = &[
@@ -135,7 +146,7 @@ impl TypedCtx {
                 fields.push(m);
             }
         }
-        TypedCtx { ann, ns, fields, range, alias_regs: true, native_sig: false, native: None }
+        TypedCtx { ann, ns, fields, range, alias_regs: true, native_sig: false, native: None, ffi_boundary: BTreeSet::new(), field_views: true, magic_div: true }
     }
 }
 
@@ -204,6 +215,19 @@ pub struct TypedStats {
     pub native_partial_full: usize,
     pub native_ret_fwd: usize,
     pub native_self_cmp: usize,
+    /// Acabamento visual: divisões por constante revertidas (`x / D`), sem e com sinal, e
+    /// registradores auxiliares do idioma omitidos por estarem mortos (`--native-sig`).
+    pub magic_udiv: usize,
+    pub magic_sdiv: usize,
+    pub magic_urem: usize,
+    pub magic_aux_dead: usize,
+    /// Acabamento visual: funções com `self->campo` (`ScView_<Classe>`), acessos `self->campo`
+    /// (leitura/escrita/`.addr()`) e funções que mantiveram `off::` (forma não coberta).
+    pub view_fns: usize,
+    pub view_reads: usize,
+    pub view_writes: usize,
+    pub view_addrs: usize,
+    pub view_kept_off: usize,
 }
 
 impl TypedStats {
@@ -227,6 +251,15 @@ impl TypedStats {
         self.field_set += o.field_set;
         self.field_off_named += o.field_off_named;
         self.field_off_m0x += o.field_off_m0x;
+        self.magic_udiv += o.magic_udiv;
+        self.magic_sdiv += o.magic_sdiv;
+        self.magic_urem += o.magic_urem;
+        self.magic_aux_dead += o.magic_aux_dead;
+        self.view_fns += o.view_fns;
+        self.view_reads += o.view_reads;
+        self.view_writes += o.view_writes;
+        self.view_addrs += o.view_addrs;
+        self.view_kept_off += o.view_kept_off;
         self.self_fns += o.self_fns;
         self.calls_direct += o.calls_direct;
         self.calls_vcall += o.calls_vcall;
@@ -264,7 +297,18 @@ impl TypedStats {
 }
 
 /// Constantes de offset usadas por uma função: namespace → (classe, nome → offset).
-pub type Offsets = BTreeMap<String, (String, BTreeMap<String, i64>)>;
+/// Uso de um campo num arquivo: offset, largura (bytes; 0 = sem largura escalar) e formas usadas
+/// (`off::campo` no `namespace sc_off::<ns>`, e/ou `self->campo` na `struct ScView_<ns>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldUse {
+    pub off: i64,
+    pub width: u32,
+    pub via_off: bool,
+    pub via_view: bool,
+}
+
+/// namespace → (nome da classe, campo → uso).
+pub type Offsets = BTreeMap<String, (String, BTreeMap<String, FieldUse>)>;
 
 #[derive(Debug, Clone)]
 pub struct TypedFn {
@@ -1508,6 +1552,8 @@ impl<'a> TEm<'a> {
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
         for b in &cfg.blocks {
             let mut stmts = Vec::new();
+            // linhas por instrução (ordem do bloco), para os dobramentos de várias instruções
+            let mut per: Vec<(u64, Vec<String>)> = Vec::with_capacity(b.insns.len());
             let mut exit = Vec::new();
             let mut eh_succs = Vec::new();
             let mut has_call = false;
@@ -1536,6 +1582,7 @@ impl<'a> TEm<'a> {
                         }
                         let t = self.fin1(a, t);
                         self.cc_pending.insert(q, t);
+                        per.push((a, vec![]));
                         continue;
                     }
                 }
@@ -1552,7 +1599,7 @@ impl<'a> TEm<'a> {
                 let last = k + 1 == n;
                 if !last {
                     let s = self.insn_stmts(a)?;
-                    stmts.extend(s);
+                    per.push((a, s));
                     continue;
                 }
                 let ins = &cfg.insns[&a];
@@ -1622,7 +1669,8 @@ impl<'a> TEm<'a> {
                         Term::Exit
                     }
                     Flow::Next | Flow::Call { .. } | Flow::CallIndirect => {
-                        stmts.extend(self.insn_stmts(a)?);
+                        let s = self.insn_stmts(a)?;
+                        per.push((a, s));
                         // mesma queda do clássico (que a escreve depois da instrução, se houver)
                         match cfg.fall.get(&a) {
                             Some(&d) => Term::Goto(self.dest_tgt(d, &idx)?),
@@ -1630,6 +1678,10 @@ impl<'a> TEm<'a> {
                         }
                     }
                 };
+            }
+            self.fold_magic(&mut per);
+            for (_, v) in per {
+                stmts.extend(v);
             }
             // Bloco de saída nunca continua no texto estruturado: a última linha precisa sair da
             // função (return / musttail / [[noreturn]]); senão o clássico cairia no bloco seguinte.
@@ -1650,6 +1702,158 @@ impl<'a> TEm<'a> {
         }
         let landing_pads = cfg.landing_pads.iter().filter_map(|lp| idx.get(lp).copied()).collect();
         Ok(Graph { blocks, entry: idx[&cfg.entry], landing_pads })
+    }
+
+    /// Acabamento visual: `self->campo` ([`view`]). Reescreve as linhas da função (todas ou nada) e
+    /// registra os campos usados (`via_view`); devolve o nome da struct da visão.
+    fn apply_views(&mut self, lines: &mut [String], offsets: &mut Offsets) -> Option<String> {
+        if !self.tcx.field_views {
+            return None;
+        }
+        let si = self.selfi.as_ref()?;
+        let ann = self.tcx.ann.as_ref()?;
+        let class = &ann.classes[si.class];
+        let names = &self.tcx.fields[si.class];
+        let widths: BTreeMap<String, u32> = names
+            .iter()
+            .map(|(o, n)| {
+                let w = class.fields.get(o).map(|f| f.width).unwrap_or(if n == "vptr" { 8 } else { 0 });
+                (n.clone(), w)
+            })
+            .collect();
+        if widths.contains_key("raw_") || !lines.iter().any(|l| l.contains("off::")) {
+            return None;
+        }
+        let mut cand: Vec<String> = lines.to_vec();
+        let Some(u) = view::rewrite(&mut cand, &widths) else {
+            self.st.view_kept_off = 1;
+            return None;
+        };
+        if u.fields.is_empty() {
+            return None;
+        }
+        lines.clone_from_slice(&cand);
+        let ns = self.tcx.ns[si.class].clone();
+        let by_name: BTreeMap<&str, i64> = names.iter().map(|(o, n)| (n.as_str(), *o)).collect();
+        let e = offsets.entry(ns.clone()).or_insert_with(|| (class.name.clone(), BTreeMap::new()));
+        for f in &u.fields {
+            let off = by_name[f.as_str()];
+            let x = e.1.entry(f.clone()).or_insert(FieldUse { off, width: widths[f], via_off: false, via_view: false });
+            x.via_view = true;
+            if !f.starts_with("m_0x") {
+                self.st.field_off_named += 1;
+            } else {
+                self.st.field_off_m0x += 1;
+            }
+        }
+        self.st.view_fns = 1;
+        self.st.view_reads = u.reads;
+        self.st.view_writes = u.writes;
+        self.st.view_addrs = u.addrs;
+        Some(view::struct_name(&ns))
+    }
+
+    /// Campos ainda usados como `off::campo` (forma sem visão) → `namespace off = sc_off::<ns>`.
+    fn collect_off(&mut self, toks: &[simplify::Tok], offsets: &mut Offsets) -> Result<Option<String>> {
+        let Some(si) = self.selfi.as_ref() else { return Ok(None) };
+        let ann = self.tcx.ann.as_ref().unwrap();
+        let class = &ann.classes[si.class];
+        let names: BTreeMap<&str, i64> = self.tcx.fields[si.class].iter().map(|(o, n)| (n.as_str(), *o)).collect();
+        let ns = self.tcx.ns[si.class].clone();
+        let mut any = false;
+        for k in toks {
+            if let simplify::Tok::Ident(n) = k
+                && let Some(f) = n.strip_prefix("off::")
+            {
+                let Some(&o) = names.get(f) else { bail!("off::{f} sem campo") };
+                let w = class.fields.get(&o).map(|x| x.width).unwrap_or(0);
+                let e = offsets.entry(ns.clone()).or_insert_with(|| (class.name.clone(), BTreeMap::new()));
+                e.1.entry(f.to_string()).or_insert(FieldUse { off: o, width: w, via_off: false, via_view: false }).via_off = true;
+                any = true;
+                if !f.starts_with("m_0x") {
+                    self.st.field_off_named += 1;
+                } else {
+                    self.st.field_off_m0x += 1;
+                }
+            }
+        }
+        Ok(any.then_some(ns))
+    }
+
+    /// Acabamento visual: divisão inteira por constante (idioma mágico do clang) → `x / D`, só com
+    /// identidade exata em todo o domínio ([`magic`]). Janela = instruções consecutivas do bloco,
+    /// cada uma com exatamente a linha do idioma e flags mortas; operando com extensão provada pela
+    /// última escrita no bloco. Auxiliares (bit de sinal, `mulhi`) mantêm o valor do original, salvo
+    /// mortos pela liveness por partes do `--native-sig`.
+    fn fold_magic(&mut self, per: &mut [(u64, Vec<String>)]) {
+        if !self.tcx.magic_div || !per.iter().any(|(_, v)| v.iter().any(|l| l.contains("sc_imul_trunc<uint64_t>("))) {
+            return;
+        }
+        let native = self.nat.is_some();
+        let fac = std::cell::RefCell::new(iced_x86::InstructionInfoFactory::new());
+        let single = |v: &[String]| -> Option<String> { if v.len() == 1 && !v[0].contains("//") { Some(v[0].clone()) } else { None } };
+        let mut i = 0;
+        while i < per.len() {
+            let ok = |a: u64| self.cfg.flow[&a] == Flow::Next && self.em.emit_flags(a) == 0 && !self.em.jt_capture.contains_key(&a);
+            let mut w: Vec<String> = Vec::new();
+            for (a, v) in per.iter().skip(i).take(8) {
+                match single(v) {
+                    Some(l) if ok(*a) => w.push(l),
+                    _ => break,
+                }
+            }
+            if w.first().is_none_or(|l| !l.contains("sc_imul_trunc<uint64_t>(")) {
+                i += 1;
+                continue;
+            }
+            let prev = if i > 0 { single(&per[i - 1].1) } else { None };
+            let cfg = self.cfg;
+            let ext = |r: usize| -> Option<magic::Ext> {
+                for (a, _) in per[..i].iter().rev() {
+                    if matches!(cfg.flow[a], Flow::Call { .. } | Flow::CallIndirect) {
+                        // `--native-sig`: callee-saved é local C++ que a chamada não toca (o próprio
+                        // corpo nativo já depende disso); no --typed o registrador é o ctx: sem prova
+                        if native && native::CALLER & native::bit(r) == 0 {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if let Some(e) = magic::write_ext(&mut fac.borrow_mut(), &cfg.insns[a], r) {
+                        return e;
+                    }
+                }
+                None
+            };
+            let name = |r: usize| if native { native::NAMES[r].to_string() } else { format!("ctx->{}", native::NAMES[r]) };
+            let wr: Vec<&str> = w.iter().map(String::as_str).collect();
+            let Some(f) = magic::match_window(&wr, prev.as_deref(), &ext, &name) else {
+                i += 1;
+                continue;
+            };
+            let last_a = per[i + f.len - 1].0;
+            let lout = self.nat.as_ref().map(|p| p.lout_parts.get(&last_a).copied().unwrap_or(!0));
+            let mut lines = Vec::new();
+            for (r, l, result) in f.lines {
+                let dead = lout.is_some_and(|lo| lo & (0xFu64 << (4 * r)) == 0);
+                if dead && !result {
+                    self.st.magic_aux_dead += 1;
+                    continue;
+                }
+                lines.push(l);
+            }
+            per[i].1 = lines;
+            for x in per.iter_mut().skip(i + 1).take(f.len - 1) {
+                x.1.clear();
+            }
+            if f.rem {
+                self.st.magic_urem += 1;
+            } else if f.signed {
+                self.st.magic_sdiv += 1;
+            } else {
+                self.st.magic_udiv += 1;
+            }
+            i += f.len;
+        }
     }
 
     fn switch_term(&mut self, a: u64, idx: &BTreeMap<u64, usize>) -> Result<Term> {
@@ -1763,36 +1967,30 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx, 
     for s in &t.jt_tgt {
         extra.push(format!("uint64_t jt_tgt_{s:x} = 0; // alvo (offset de imagem) da jump table em 0x{s:x}"));
     }
+    let mut offsets = Offsets::new();
+    let view = t.apply_views(&mut lines, &mut offsets);
+    if view.is_some() {
+        body.clear();
+        for l in &lines {
+            body.push_str(l);
+            body.push('\n');
+        }
+    }
     let toks = simplify::tokenize(&body);
     let uses_self = toks.iter().any(|k| matches!(k, simplify::Tok::Ident(n) if n == "self"));
-    let mut offsets = Offsets::new();
+    if let Some(ns) = t.collect_off(&toks, &mut offsets)? {
+        extra.push(format!("namespace off = sc_off::{ns};"));
+    }
     if let Some(si) = &t.selfi {
         let ann = tcx.ann.as_ref().unwrap();
         let class = &ann.classes[si.class];
-        let names: BTreeMap<&str, i64> = tcx.fields[si.class].iter().map(|(o, n)| (n.as_str(), *o)).collect();
-        let mut used: BTreeMap<String, i64> = BTreeMap::new();
-        for k in &toks {
-            if let simplify::Tok::Ident(n) = k
-                && let Some(f) = n.strip_prefix("off::")
-            {
-                let Some(&o) = names.get(f) else { bail!("off::{f} sem campo") };
-                used.insert(f.to_string(), o);
-                if !f.starts_with("m_0x") {
-                    t.st.field_off_named += 1;
-                } else {
-                    t.st.field_off_m0x += 1;
-                }
-            }
-        }
-        if !used.is_empty() {
-            let ns = tcx.ns[si.class].clone();
-            extra.push(format!("namespace off = sc_off::{ns};"));
-            offsets.insert(ns, (class.name.clone(), used));
-        }
         if uses_self {
             t.st.self_fns = 1;
             let f = InsnCx::gpr_field(si.reg).unwrap();
-            extra.push(format!("const uint64_t self = ctx->{f}; // this: {}*", comment(&class.name)));
+            match &view {
+                Some(sn) => extra.push(format!("const {sn} self{{ctx->{f}}}; // this: {}*", comment(&class.name))),
+                None => extra.push(format!("const uint64_t self = ctx->{f}; // this: {}*", comment(&class.name))),
+            }
         }
     } else if uses_self {
         bail!("self sem this provado");
@@ -1891,6 +2089,11 @@ fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<
         o.push_str(cmt);
         *l = o;
     }
+    let mut offsets = Offsets::new();
+    // `self->campo`: o parâmetro `self` vira `pThis` e `self` a visão (`const ScView_<ns> self{pThis};`)
+    let pthis_taken = lines.iter().any(|l| simplify::tokenize(l).iter().any(|k| matches!(k, simplify::Tok::Ident(x) if x == "pThis")))
+        || p.pnames.values().any(|n| n == "pThis");
+    let view = if pthis_taken { None } else { t.apply_views(&mut lines, &mut offsets) };
     let mut body = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
     for l in &lines {
         body.push_str(l);
@@ -1898,11 +2101,9 @@ fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<
     }
     let toks = simplify::tokenize(&body);
     let has = |n: &str| toks.iter().any(|k| matches!(k, simplify::Tok::Ident(x) if x == n));
-    let code_only: String = lines.iter().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
-    for bad in ["sc_push", "sc_pop", "sc::push", "sc::pop", "sc::ret(", "sc::EhSnap", "ctx->rsp", "ctx->rbp", "sc_eh_"] {
-        if code_only.contains(bad) {
-            bail!("sobrou {bad} no corpo nativo");
-        }
+    // N1: guarda explícita (tail call `musttail` nunca dentro de corpo nativo → fica no --typed)
+    if let Some(bad) = native::forbidden_in_native(&lines) {
+        bail!("sobrou {bad} no corpo nativo");
     }
     if has("rsp") || (p.fp && has("rbp")) {
         bail!("sobrou rsp/rbp no corpo nativo");
@@ -1954,32 +2155,17 @@ fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<
     for s in &t.jt_tgt {
         extra.push(format!("uint64_t jt_tgt_{s:x} = 0; // alvo (offset de imagem) da jump table em 0x{s:x}"));
     }
-    let mut offsets = Offsets::new();
+    if let Some(ns) = t.collect_off(&toks, &mut offsets)? {
+        extra.push(format!("namespace off = sc_off::{ns};"));
+    }
     if let Some(si) = &t.selfi {
         let ann = tcx.ann.as_ref().unwrap();
         let class = &ann.classes[si.class];
-        let names: BTreeMap<&str, i64> = tcx.fields[si.class].iter().map(|(o, n)| (n.as_str(), *o)).collect();
-        let mut used: BTreeMap<String, i64> = BTreeMap::new();
-        for k in &toks {
-            if let simplify::Tok::Ident(n) = k
-                && let Some(f) = n.strip_prefix("off::")
-            {
-                let Some(&o) = names.get(f) else { bail!("off::{f} sem campo") };
-                used.insert(f.to_string(), o);
-                if !f.starts_with("m_0x") {
-                    t.st.field_off_named += 1;
-                } else {
-                    t.st.field_off_m0x += 1;
-                }
-            }
-        }
-        if !used.is_empty() {
-            let ns = tcx.ns[si.class].clone();
-            extra.push(format!("namespace off = sc_off::{ns};"));
-            offsets.insert(ns, (class.name.clone(), used));
-        }
         if has("self") {
             t.st.self_fns = 1;
+            if let Some(sn) = &view {
+                extra.push(format!("const {sn} self{{pThis}}; // this: {}*", comment(&class.name)));
+            }
         }
     }
     for n in &xmm {
@@ -2010,6 +2196,7 @@ fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<
         args.push("sp".into());
     }
     for (r, n) in &params {
+        let n = if view.is_some() && n == "self" { "pThis" } else { n.as_str() };
         ps.push(format!("uint64_t {n}"));
         args.push(format!("ctx->{}", NAMES[*r]));
     }
@@ -2112,20 +2299,30 @@ fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<
 
 /// Bloco de `namespace sc_off::<ns> { constexpr uint32_t campo = 0x..; }` de um arquivo.
 pub fn render_offsets(o: &mut String, offs: &Offsets) {
-    if offs.is_empty() {
-        return;
-    }
-    o.push_str("// Offsets de campos por classe (classes.json + metadata/renames.toml), so os usados neste arquivo.\n");
-    for (ns, (class, fields)) in offs {
-        let _ = writeln!(o, "namespace sc_off::{ns} {{ // {}", comment(class));
-        let mut by_off: Vec<(&i64, &String)> = fields.iter().map(|(n, off)| (off, n)).collect();
-        by_off.sort();
-        for (off, n) in by_off {
-            let _ = writeln!(o, "    constexpr uint32_t {n} = 0x{off:x};");
+    let with_off: Vec<_> = offs.iter().filter(|(_, (_, f))| f.values().any(|u| u.via_off)).collect();
+    if !with_off.is_empty() {
+        o.push_str("// Offsets de campos por classe (classes.json + metadata/renames.toml), so os usados neste arquivo.\n");
+        for (ns, (class, fields)) in with_off {
+            let _ = writeln!(o, "namespace sc_off::{ns} {{ // {}", comment(class));
+            let mut by_off: Vec<(&i64, &String)> = fields.iter().filter(|(_, u)| u.via_off).map(|(n, u)| (&u.off, n)).collect();
+            by_off.sort();
+            for (off, n) in by_off {
+                let _ = writeln!(o, "    constexpr uint32_t {n} = 0x{off:x};");
+            }
+            o.push_str("}\n");
         }
-        o.push_str("}\n");
+        o.push('\n');
     }
-    o.push('\n');
+    let with_view: Vec<_> = offs.iter().filter(|(_, (_, f))| f.values().any(|u| u.via_view)).collect();
+    if !with_view.is_empty() {
+        o.push_str("// Visoes de objeto por classe (self->campo: mesma carga/armazenamento TSO de field_get/field_set), so os campos usados neste arquivo.\n");
+        o.push_str("namespace {\n");
+        for (ns, (class, fields)) in with_view {
+            let f: BTreeMap<String, (i64, u32)> = fields.iter().filter(|(_, u)| u.via_view).map(|(n, u)| (n.clone(), (u.off, u.width))).collect();
+            view::render_struct(o, ns, class, &f);
+        }
+        o.push_str("} // namespace\n\n");
+    }
 }
 
 /// Chave de agregação de um motivo de fallback (endereços → `#`, truncado).
@@ -2156,8 +2353,10 @@ pub fn reason_key(why: &str) -> String {
 pub fn merge_offsets(dst: &mut Offsets, src: &Offsets) {
     for (ns, (class, f)) in src {
         let e = dst.entry(ns.clone()).or_insert_with(|| (class.clone(), BTreeMap::new()));
-        for (n, o) in f {
-            e.1.insert(n.clone(), *o);
+        for (n, u) in f {
+            let x = e.1.entry(n.clone()).or_insert(*u);
+            x.via_off |= u.via_off;
+            x.via_view |= u.via_view;
         }
     }
 }

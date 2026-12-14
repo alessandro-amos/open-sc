@@ -97,7 +97,7 @@ pub struct EmitStats {
     /// Fase 5 (Passo 5.2b): motivos de a função estruturada não sair em `--native-sig`.
     pub native_fallback: BTreeMap<String, (usize, u64)>,
     /// Fase 5 (Passo 5.2b): prova global (call sites e registradores lidos depois do retorno).
-    pub native_global: Option<(usize, usize, [usize; 16], u16, usize, usize)>,
+    pub native_global: Option<(usize, usize, [usize; 16], u16, usize, usize, usize)>,
     /// Fase 5 (Passo 5.3): contagens do `--split-by-class`.
     pub split: Option<SplitStats>,
     /// `--file-layout`: funções sem `SO` resolvidas por faixa/classe.
@@ -306,8 +306,12 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let mut native_global = None;
     let tcx_native: Option<Arc<TypedCtx>> = match &opts.typed {
         Some(t) if t.native_sig && t.native.is_none() => {
-            let g = typed::native::NativeGlobal::compute(prog, &todo, opts.annotate.as_deref(), jobs);
-            native_global = Some((g.sites, g.sites_beyond_rax, g.per_reg, g.ind, g.cfg_errors, g.taken.as_ref().map_or(0, |t| t.len())));
+            // N3: a fronteira (código original das funções override + `sc_fn_<hex>` citados fora do
+            // conjunto provado) devolve todos os caller-saved; CFG com erro na prova é fatal
+            let manual: Vec<u64> = ovs.keys().copied().collect();
+            let g = typed::native::NativeGlobal::compute(prog, &todo, opts.annotate.as_deref(), jobs).with_boundary(prog, &manual, &t.ffi_boundary, jobs);
+            ensure!(g.cfg_errors == 0, "--native-sig: {} CFG(s) com erro na prova global de retorno (N3: chamadores perdidos)", g.cfg_errors);
+            native_global = Some((g.sites, g.sites_beyond_rax, g.per_reg, g.ind, g.cfg_errors, g.taken.as_ref().map_or(0, |t| t.len()), g.boundary.len()));
             let mut t2 = (**t).clone();
             t2.native = Some(Arc::new(g));
             Some(Arc::new(t2))

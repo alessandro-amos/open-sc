@@ -152,17 +152,20 @@ fn typed_deterministico_compila_e_nao_muda_o_classico() {
 
     let t = &t1.files[FILE];
     assert!(t.contains("#include \"sc_lift_rt.h\"\n#include \"sc_typed_rt.h\"\n"), "{t}");
-    assert!(t.contains("namespace sc_off::GB_cFoo { // GB::cFoo\n    constexpr uint32_t vptr = 0x0;\n    constexpr uint32_t mnPending = 0x10;\n    constexpr uint32_t mnCount = 0x14;\n}\n"), "{t}");
+    // acabamento visual: struct de visão (self->campo) no lugar do namespace sc_off
+    assert!(t.contains("namespace {\nstruct ScView_GB_cFoo { // GB::cFoo\n    uint64_t raw_;\n    sc::FieldAt<uint64_t, 0x0> vptr;\n    sc::FieldAt<uint32_t, 0x10> mnPending;\n    sc::FieldAt<uint32_t, 0x14> mnCount;\n"), "{t}");
+    assert!(!t.contains("sc_off::") && !t.contains("off::") && !t.contains("sc::field_"), "{t}");
+    assert!(t.contains("    const ScView_GB_cFoo self{rdi}; // this: GB::cFoo*\n"), "{t}");
     assert!(t.contains("// [5.1] assinatura: GB::cFoo::Update()\n"), "{t}");
     // `je` para o epílogo (≤ 8 instruções, sem call) → early return duplicado
-    assert!(t.contains("    if (sc::field_get<uint32_t>(self, off::mnPending) == 0u) {\n        rsp += 0x8ull;\n        sc::pop(ctx, rbx, rbp);\n"), "{t}");
+    assert!(t.contains("    if (self->mnPending == 0u) {\n        rsp += 0x8ull;\n        sc::pop(ctx, rbx, rbp);\n"), "{t}");
     // Passo 5.3: aliases de registradores e push/pop agrupados
     assert!(t.contains("    uint64_t &rax = ctx->rax, &rbx = ctx->rbx, &rsp = ctx->rsp, &rbp = ctx->rbp, &rdi = ctx->rdi; // registradores guest"), "{t}");
     assert!(t.contains("    sc::push(ctx, rbx, rax);\n"), "{t}");
-    assert!(t.contains("    rax = sc::field_get<uint64_t>(self, off::vptr);\n"), "vptr implícito: {t}");
+    assert!(t.contains("    rax = self->vptr;\n"), "vptr implícito: {t}");
     assert!(t.contains("    rcx = static_cast<uint32_t>(rcx) + static_cast<uint32_t>(rax);\n"), "{t}");
     assert!(t.contains("sc::vcall(ctx, rax, 0x18ull, 0x1018ull); // slot +0x18\n"), "{t}");
-    assert!(t.contains("sc::field_set<uint32_t>(self, off::mnCount, static_cast<uint32_t>(rax));\n"), "{t}");
+    assert!(t.contains("self->mnCount = static_cast<uint32_t>(rax);\n"), "{t}");
     assert!(t.contains("    while (static_cast<uint32_t>(rax) < static_cast<uint32_t>(rdi)) {\n"), "{t}");
     // jne + jp: o primeiro dobra (ZF), o segundo lê PF do mesmo ucomiss → flags vivas, nada dobrado
     assert!(t.contains("sc_ucomiss(sc_xf32(ctx->xmm[0], 0), sc_xf32(ctx->xmm[1], 0), ctx->mxcsr)"), "{t}");

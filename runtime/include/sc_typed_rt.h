@@ -24,6 +24,13 @@
  *   rax = sc::vcall(ctx, obj, slot_off, ret, a0, ...) → argumentos; vtbl = sc_load64(obj); ctx->rax = vtbl;
  *                                                    alvo = sc_load64(vtbl + slot_off); push; sc_dispatch; return ctx->rax;
  *                                                    (carga da vtable dobrada: mesma ordem D5 do `mov rax, [obj]; call [rax+slot]`)
+ *   Acabamento visual (`self->campo`): `struct ScView_<Classe>` (namespace anônimo do .cpp) com um
+ *   sc::FieldAt<T, Off> / sc::AddrAt<Off> por campo usado; `self` é a visão do `this` guest:
+ *   self->campo                                     → sc::field_get<T>(self, Off)      (T = largura do campo)
+ *   self->campo = v;                                → sc::field_set<T>(self, Off, v);
+ *   self->campo.get<U>() / .set<U>(v)               → sc::field_get<U> / field_set<U> (largura U ≠ T)
+ *   self->campo.addr()                              → self + Off  (endereço guest do campo)
+ *   (uint64_t)self                                  → endereço guest do objeto (conversão implícita)
  *   sc::jcc_<cc>(rflags)                            → predicado x86 do Jcc sobre um valor RFLAGS exato
  *                                                    (ex.: sc::jcc_ne(sc_ucomiss(a, b, mxcsr)) = ZF == 0,
  *                                                     falso em NaN porque ucomiss não ordenado dá ZF=PF=CF=1)
@@ -80,11 +87,57 @@ SC_ALWAYS_INLINE void field_set(uint64_t base, uint64_t off, std::type_identity_
     set<T>(base + off, v);
 }
 
+/* Acabamento visual: campo `Off` (largura T) do objeto guest em `base`, com a sintaxe de membro.
+ * Cada acesso expande para exatamente sc::field_get/field_set (mesma carga/armazenamento TSO, D5).
+ * Sem estado além da base (8 bytes); sem cópia (um `FieldAt` nunca é carregado "depois": toda
+ * leitura acontece no ponto da expressão, como antes); `operator=` const porque escreve na memória
+ * guest, não no objeto C++. 100% padrão (sem union/type punning): cada membro da visão guarda a
+ * própria cópia da base e o otimizador desfaz a struct (SROA). */
+template <class T, uint32_t Off>
+struct FieldAt {
+    static_assert(std::is_unsigned_v<T> && sizeof(T) <= 8, "sc::FieldAt: uint8..uint64");
+    uint64_t base;
+    SC_ALWAYS_INLINE explicit constexpr FieldAt(uint64_t b) : base(b) {}
+    FieldAt(const FieldAt &) = delete;
+    SC_ALWAYS_INLINE operator T() const { return field_get<T>(base, Off); }
+    template <class U = T>
+    SC_ALWAYS_INLINE U get() const {
+        return field_get<U>(base, Off);
+    }
+    SC_ALWAYS_INLINE void operator=(std::type_identity_t<T> v) const { field_set<T>(base, Off, v); }
+    /* `self->a = self->a`: lê e grava o campo (nunca copia a base) */
+    SC_ALWAYS_INLINE void operator=(const FieldAt &o) const { field_set<T>(base, Off, o.get()); }
+    template <class U>
+    SC_ALWAYS_INLINE void set(std::type_identity_t<U> v) const {
+        field_set<U>(base, Off, v);
+    }
+    SC_ALWAYS_INLINE uint64_t addr() const { return base + Off; }
+};
+
+/* Campo sem largura escalar provada (objeto embutido, vetor, xmm): só endereço e acesso explícito. */
+template <uint32_t Off>
+struct AddrAt {
+    uint64_t base;
+    SC_ALWAYS_INLINE explicit constexpr AddrAt(uint64_t b) : base(b) {}
+    AddrAt(const AddrAt &) = delete;
+    AddrAt &operator=(const AddrAt &) = delete;
+    template <class U>
+    SC_ALWAYS_INLINE U get() const {
+        return field_get<U>(base, Off);
+    }
+    template <class U>
+    SC_ALWAYS_INLINE void set(std::type_identity_t<U> v) const {
+        field_set<U>(base, Off, v);
+    }
+    SC_ALWAYS_INLINE uint64_t addr() const { return base + Off; }
+};
+
 namespace detail {
 /* Passo 5.2b: argumentos inteiros SysV na ordem rdi, rsi, rdx, rcx, r8, r9 (valor de 64 bits do
- * registrador; quem chama passa o valor exato que o original deixava no registrador). */
+ * registrador; quem chama passa o valor exato que o original deixava no registrador).
+ * Por referência: um `self->campo` (sc::FieldAt) é lido aqui, na ordem dos argumentos. */
 template <class... A>
-SC_ALWAYS_INLINE void set_args(CpuCtx *ctx, A... a) {
+SC_ALWAYS_INLINE void set_args(CpuCtx *ctx, const A &...a) {
     static_assert(sizeof...(A) <= 6, "sc::call: no máximo 6 argumentos em registrador");
     const uint64_t v[sizeof...(A) + 1] = {static_cast<uint64_t>(a)..., 0};
     if constexpr (sizeof...(A) > 0) ctx->rdi = v[0];
@@ -101,14 +154,14 @@ SC_ALWAYS_INLINE void set_args(CpuCtx *ctx, A... a) {
  * Passo 5.2b: argumentos opcionais (rdi, rsi, ...) gravados no ctx antes do push; devolve ctx->rax.
  * Sem argumentos: exatamente o helper do 5.2/5.3. */
 template <class... A>
-SC_ALWAYS_INLINE uint64_t call(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, A... args) {
+SC_ALWAYS_INLINE uint64_t call(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, const A &...args) {
     detail::set_args(ctx, args...);
     sc_push64_stack(ctx, sc_img(ctx, ret_off));
     fn(ctx);
     return ctx->rax;
 }
 template <class... A>
-SC_ALWAYS_INLINE uint64_t call_tso(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, A... args) {
+SC_ALWAYS_INLINE uint64_t call_tso(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, const A &...args) {
     detail::set_args(ctx, args...);
     sc_push64(ctx, sc_img(ctx, ret_off));
     fn(ctx);
@@ -116,14 +169,14 @@ SC_ALWAYS_INLINE uint64_t call_tso(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, A...
 }
 /* `call` indireto / import (D4): alvo já calculado (avaliado antes do push, como no x86). */
 template <class... A>
-SC_ALWAYS_INLINE uint64_t icall(CpuCtx *ctx, uint64_t target, uint64_t ret_off, A... args) {
+SC_ALWAYS_INLINE uint64_t icall(CpuCtx *ctx, uint64_t target, uint64_t ret_off, const A &...args) {
     detail::set_args(ctx, args...);
     sc_push64_stack(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
     return ctx->rax;
 }
 template <class... A>
-SC_ALWAYS_INLINE uint64_t icall_tso(CpuCtx *ctx, uint64_t target, uint64_t ret_off, A... args) {
+SC_ALWAYS_INLINE uint64_t icall_tso(CpuCtx *ctx, uint64_t target, uint64_t ret_off, const A &...args) {
     detail::set_args(ctx, args...);
     sc_push64(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
@@ -146,7 +199,7 @@ SC_ALWAYS_INLINE void vcall_tso(CpuCtx *ctx, uint64_t vtbl, uint64_t slot_off, u
  * avaliados antes), carga da vtable, carga do slot, push do retorno. `ctx->rax` = vtable, como o
  * original deixava. Devolve ctx->rax do chamado. (A forma de 4 parâmetros acima recebe a vtable.) */
 template <class... A>
-SC_ALWAYS_INLINE uint64_t vcall(CpuCtx *ctx, uint64_t obj, uint64_t slot_off, uint64_t ret_off, uint64_t a0, A... rest) {
+SC_ALWAYS_INLINE uint64_t vcall(CpuCtx *ctx, uint64_t obj, uint64_t slot_off, uint64_t ret_off, uint64_t a0, const A &...rest) {
     detail::set_args(ctx, a0, rest...);
     const uint64_t vtbl = sc_load64(obj);
     ctx->rax = vtbl;
@@ -156,7 +209,7 @@ SC_ALWAYS_INLINE uint64_t vcall(CpuCtx *ctx, uint64_t obj, uint64_t slot_off, ui
     return ctx->rax;
 }
 template <class... A>
-SC_ALWAYS_INLINE uint64_t vcall_tso(CpuCtx *ctx, uint64_t obj, uint64_t slot_off, uint64_t ret_off, uint64_t a0, A... rest) {
+SC_ALWAYS_INLINE uint64_t vcall_tso(CpuCtx *ctx, uint64_t obj, uint64_t slot_off, uint64_t ret_off, uint64_t a0, const A &...rest) {
     detail::set_args(ctx, a0, rest...);
     const uint64_t vtbl = sc_load64(obj);
     ctx->rax = vtbl;
@@ -169,14 +222,14 @@ SC_ALWAYS_INLINE uint64_t vcall_tso(CpuCtx *ctx, uint64_t obj, uint64_t slot_off
 /* `push r1; push r2; ...` consecutivos (Passo 5.3): os valores (registradores guest, nunca rsp) são
  * lidos na chamada — `push` só altera rsp e a pilha — e empurrados na mesma ordem do x86. */
 template <class... V>
-SC_ALWAYS_INLINE void push(CpuCtx *ctx, V... v) {
-    static_assert((std::is_same_v<V, uint64_t> && ...), "sc::push: uint64_t");
-    (sc_push64_stack(ctx, v), ...);
+SC_ALWAYS_INLINE void push(CpuCtx *ctx, const V &...v) {
+    static_assert((std::is_convertible_v<V, uint64_t> && ...), "sc::push: uint64_t");
+    (sc_push64_stack(ctx, static_cast<uint64_t>(v)), ...);
 }
 template <class... V>
-SC_ALWAYS_INLINE void push_tso(CpuCtx *ctx, V... v) {
-    static_assert((std::is_same_v<V, uint64_t> && ...), "sc::push_tso: uint64_t");
-    (sc_push64(ctx, v), ...);
+SC_ALWAYS_INLINE void push_tso(CpuCtx *ctx, const V &...v) {
+    static_assert((std::is_convertible_v<V, uint64_t> && ...), "sc::push_tso: uint64_t");
+    (sc_push64(ctx, static_cast<uint64_t>(v)), ...);
 }
 /* `pop r1; pop r2; ...` consecutivos: um pop por registrador, da esquerda para a direita (fold de vírgula). */
 template <class... R>
