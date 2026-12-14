@@ -455,6 +455,10 @@ pub fn fetch(client: Option<&Client>, a: &FetchArgs) -> Result<FetchSummary> {
                 let ot = msg.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 s.input_tokens += it;
                 s.output_tokens += ot;
+                if let Some(mi) = &mi {
+                    // Por requisição: a faixa de prompt longo (Haiku 5.5 > 100K) vale por requisição.
+                    s.actual_cost_usd += models::request_cost_usd(mi, it, ot, true);
+                }
                 // migrate-cpp: salva o código quando só field_names/const_names são inválidos.
                 let checked = match check_message(msg, &id) {
                     Err(e) => match (|| -> Result<Parsed> {
@@ -552,9 +556,6 @@ pub fn fetch(client: Option<&Client>, a: &FetchArgs) -> Result<FetchSummary> {
             _ => {}
         }
         s.rows.push(row);
-    }
-    if let Some(mi) = &mi {
-        s.actual_cost_usd = models::cost_usd(mi, s.input_tokens, s.output_tokens, true);
     }
 
     // Comandos agregados → renames.toml (status proposed; divergência → conflict).

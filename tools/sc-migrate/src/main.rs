@@ -77,9 +77,10 @@ enum Cmd {
         recomp_dir: Vec<PathBuf>,
         #[arg(long, value_enum, required_unless_present = "retry_from_verify")]
         mode: Option<Mode>,
-        /// Id do modelo (p.ex. claude-haiku-4-5-20251001, claude-haiku-5-5, claude-sonnet-5-5).
+        /// Id do modelo (claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5, ...). Padrão por modo:
+        /// haiku-commands → claude-haiku-5-5, migrate-cpp → claude-sonnet-5-5.
         /// Na Rodada 2 (--retry-from-verify), padrão = o modelo do JSONL anterior.
-        #[arg(long, required_unless_present = "retry_from_verify")]
+        #[arg(long)]
         model: Option<String>,
         #[arg(long)]
         out: PathBuf,
@@ -282,6 +283,12 @@ enum Cmd {
         /// Só estas classes (repetível).
         #[arg(long = "only-class")]
         only_classes: Vec<String>,
+        /// Pula (conta) renames de classes sem header em vez de abortar.
+        #[arg(long)]
+        skip_missing_class: bool,
+        /// Pula (conta) renames de membros ausentes do header (campo não posicionado) em vez de abortar.
+        #[arg(long)]
+        skip_missing_member: bool,
     },
     /// Compila candidatos em paralelo e gera a tabela de métricas do funil.
     VerifyReport {
@@ -371,7 +378,7 @@ fn run() -> Result<i32> {
                     recomp_files: recomp_file,
                     recomp_dirs: recomp_dir,
                     mode: mode.expect("clap: required"),
-                    model: model.expect("clap: required"),
+                    model: model.unwrap_or_else(|| mode.expect("clap: required").default_model().to_string()),
                     out,
                     max_tokens,
                     effort,
@@ -450,8 +457,17 @@ fn run() -> Result<i32> {
             bulk::aggregate(&a)?;
             Ok(0)
         }
-        Cmd::ApplyHeaderRenames { renames, headers, out, include_proposed, skip_classes, only_classes } => {
-            let a = bulk::HeaderApplyArgs { renames, headers, out, include_proposed, skip_classes: skip_classes.into_iter().collect(), only_classes: only_classes.into_iter().collect() };
+        Cmd::ApplyHeaderRenames { renames, headers, out, include_proposed, skip_classes, only_classes, skip_missing_class, skip_missing_member } => {
+            let a = bulk::HeaderApplyArgs {
+                renames,
+                headers,
+                out,
+                include_proposed,
+                skip_classes: skip_classes.into_iter().collect(),
+                only_classes: only_classes.into_iter().collect(),
+                skip_missing_class,
+                skip_missing_member,
+            };
             bulk::apply_headers(&a)?;
             Ok(0)
         }

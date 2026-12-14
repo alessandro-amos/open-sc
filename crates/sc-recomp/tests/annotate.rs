@@ -185,3 +185,58 @@ fn trace_vcall_so_com_flag_e_compila() {
         assert!(out.status.success(), "{def:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// `--renames`: o campo ganha o nome legível no comentário inline e no banner; só comentários
+/// (strip == sem anotação), D1 com 1 e 4 threads; entradas não aprovadas/sem classe são ignoradas;
+/// vptr nunca é renomeado; sem renames a saída é a mesma de antes.
+#[test]
+fn renames_nome_legivel_so_comentarios() {
+    let (inp, prog, ovs) = inputs();
+    let base = Arc::new(annotations());
+    let mut a = annotations();
+    let toml = r#"
+schema_version = 1
+[[rename]]
+scope = "GB::cFoo"
+from = "m_0x10"
+to = "mpBar"
+status = "approved"
+[[rename]]
+scope = "GB::cFoo"
+from = "m_0x0"
+to = "mpVtableNaoUsar"
+[[rename]]
+scope = "GB::cFoo"
+from = "m_0x10"
+to = "mpOutro"
+status = "proposed"
+[[rename]]
+scope = "GB::cNaoExiste"
+from = "m_0x8"
+to = "mnX"
+[[const_name]]
+scope = "GB::cFoo"
+value = "0x7"
+name = "kSete"
+"#;
+    assert_eq!(a.add_renames(toml).unwrap(), (2, 1, 1));
+    assert!(a.add_renames("[[rename]]\nscope = \"GB::cFoo\"\nfrom = \"m_0x10\"\nto = \"x y\"\n").is_err(), "identificador inválido");
+    let ren = Arc::new(a);
+    let plain = game::generate(&inp, &prog, &ovs, &opts(1, None, false)).unwrap();
+    let old = game::generate(&inp, &prog, &ovs, &opts(1, Some(base), false)).unwrap();
+    let r1 = game::generate(&inp, &prog, &ovs, &opts(1, Some(ren.clone()), false)).unwrap();
+    let r4 = game::generate(&inp, &prog, &ovs, &opts(4, Some(ren), false)).unwrap();
+    assert_eq!(r1.files, r4.files, "D1 com --renames");
+    for (p, t) in &r1.files {
+        assert_eq!(annotate::strip(t), plain.files[p], "{p}: strip(anotado com nomes) ≠ sem anotação");
+    }
+    let t = &r1.files[FILE];
+    assert!(t.contains("// [5.1] classe GB::cFoo (sizeof=0x40) | metodo certain | campos: mpBar (+0x10: GB::cBar*)\n"), "{t}");
+    let via_rbx = t.lines().find(|l| l.contains("0x100001006:")).unwrap();
+    assert!(via_rbx.ends_with("/* this->mpBar (+0x10): GB::cBar* */"), "{via_rbx}");
+    assert!(t.contains("0x100001003: mov rax, [rdi] /* this+0x0: vptr */\n"), "vptr não recebe nome: {t}");
+    assert_eq!(r1.stats.ann.field_named, 2);
+    assert_eq!(old.stats.ann.field_named, 0);
+    // Sem nomes, o texto é o de antes (formato `campos provados acessados`).
+    assert!(old.files[FILE].contains("campos provados acessados: +0x10 GB::cBar*"));
+}

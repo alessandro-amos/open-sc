@@ -11,10 +11,12 @@ fn usage() -> ! {
          \x20 sc-recomp emit [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups out/phase1/fixups.bin]\n\
          \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
          \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
+         \x20                [--renames metadata/renames.toml]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
          \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
          \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
+         \x20                [--renames metadata/renames.toml]\n\
          \x20 sc-recomp lift-coverage [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--forms out/phase0/isa_forms.tsv] [--out-dir out/phase2/lift-coverage]\n\
          \x20                [--clang clang++] [--include runtime/include] [--no-compile] [--all-forms]\n\
@@ -139,6 +141,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let mut opts = sc_recomp::game::EmitOptions::default();
     let mut ann_vcalls: Option<PathBuf> = None;
     let mut ann_classes: Option<PathBuf> = None;
+    let mut ann_renames: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -157,13 +160,22 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             "--trace-vcall" => opts.lift.trace_vcall = true,
             "--annotate" => ann_vcalls = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--classes" => ann_classes = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--renames" => ann_renames = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-h" | "--help" => usage(),
             _ => bail!("argumento desconhecido: {a}"),
         }
     }
     let t0 = std::time::Instant::now();
+    if ann_renames.is_some() && ann_classes.is_none() {
+        bail!("--renames exige --classes");
+    }
     if ann_vcalls.is_some() || ann_classes.is_some() {
-        let a = sc_recomp::annotate::Annotations::load(ann_vcalls.as_deref(), ann_classes.as_deref())?;
+        let mut a = sc_recomp::annotate::Annotations::load(ann_vcalls.as_deref(), ann_classes.as_deref())?;
+        if let Some(p) = &ann_renames {
+            let t = std::fs::read_to_string(p).with_context(|| format!("lendo {}", p.display()))?;
+            let (ok, skipped, missing) = a.add_renames(&t).with_context(|| p.display().to_string())?;
+            println!("Fase 5 --renames {}: {ok} campos nomeados, {skipped} não aprovados ignorados, {missing} sem classe/campo em classes.json", p.display());
+        }
         println!(
             "Fase 5 --annotate: {} vcalls, {} constantes FNV, {} classes, {} métodos, {} assinaturas ({:.2}s)",
             a.vcalls.len(),
@@ -217,7 +229,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     if opts.annotate.is_some() {
         let a = &s.ann;
         println!(
-            "Fase 5 anotações: {} no total | banners {} ({} de classe) | vcall {} (resolvidas {}, candidatos {}, sem candidato {}) | campos this+0x.. {} (tipo C++ provado {}, forma bruta {}) | FNV {}",
+            "Fase 5 anotações: {} no total | banners {} ({} de classe) | vcall {} (resolvidas {}, candidatos {}, sem candidato {}) | campos this+0x.. {} (tipo C++ provado {}, forma bruta {}; com nome legível this->campo {}) | FNV {}",
             a.total(),
             a.banners,
             a.class_banners,
@@ -228,6 +240,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             a.fields(),
             a.field_typed,
             a.field_raw,
+            a.field_named,
             a.fnv
         );
     }
@@ -253,6 +266,7 @@ fn lift_cmd(args: &[String]) -> Result<()> {
     let mut opts = LiftOptions::default();
     let mut ann_vcalls: Option<PathBuf> = None;
     let mut ann_classes: Option<PathBuf> = None;
+    let mut ann_renames: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -276,6 +290,7 @@ fn lift_cmd(args: &[String]) -> Result<()> {
             "--trace-vcall" => opts.trace_vcall = true,
             "--annotate" => ann_vcalls = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--classes" => ann_classes = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--renames" => ann_renames = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-h" | "--help" => usage(),
             _ => bail!("argumento desconhecido: {a}"),
         }
@@ -294,7 +309,11 @@ fn lift_cmd(args: &[String]) -> Result<()> {
     }
     let mut fns = lift::lift_many(&prog, &addrs, transitive, &skip, &opts)?;
     if ann_vcalls.is_some() || ann_classes.is_some() {
-        let ann = sc_recomp::annotate::Annotations::load(ann_vcalls.as_deref(), ann_classes.as_deref())?;
+        let mut ann = sc_recomp::annotate::Annotations::load(ann_vcalls.as_deref(), ann_classes.as_deref())?;
+        if let Some(p) = &ann_renames {
+            let t = std::fs::read_to_string(p).with_context(|| format!("lendo {}", p.display()))?;
+            ann.add_renames(&t).with_context(|| p.display().to_string())?;
+        }
         let mut st = sc_recomp::annotate::AnnStats::default();
         for f in &mut fns {
             let m = inp.funcs.get(&f.addr).map(|x| x.module.clone());

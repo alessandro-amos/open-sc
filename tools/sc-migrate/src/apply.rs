@@ -216,7 +216,13 @@ impl Ctx<'_> {
     /// ocorrência textual é confirmada pelo clangd: `textDocument/definition` no `T` tem de levar à
     /// declaração da classe do escopo.
     fn offsetof_edits(&mut self, scope: &str, from: &str, to: &str, origin: &str, files: &[PathBuf]) -> Result<usize> {
-        let Some(cls) = self.find(scope, &[5, 23]) else { return Ok(0) };
+        if self.find(scope, &[5, 23]).is_none() {
+            return Ok(0);
+        }
+        // Qualquer declaração da classe do escopo vale como alvo (o `find` pode devolver uma forward
+        // declaration `namespace GB { struct cEcoGame; }` de outro header; a `definition` leva à definição).
+        let decls: BTreeSet<(PathBuf, u64)> =
+            self.syms.iter().filter(|s| s.qualified == scope && [5, 23].contains(&s.kind)).map(|s| (s.path.clone(), s.sel.0)).collect();
         let last = scope.rsplit("::").next().unwrap_or(scope).to_string();
         let re = Regex::new(&format!(r"\b(?:__builtin_)?offsetof\s*\(\s*([A-Za-z_][A-Za-z0-9_:]*)\s*,\s*({})\b", regex::escape(from))).unwrap();
         let mut n = 0;
@@ -238,7 +244,11 @@ impl Ctx<'_> {
                 let uri = loc.get("uri").or_else(|| loc.get("targetUri")).and_then(Value::as_str).unwrap_or_default();
                 let line = loc.pointer("/range/start/line").or_else(|| loc.pointer("/targetSelectionRange/start/line")).and_then(Value::as_u64);
                 let dp = uri_to_path(uri).ok().map(|x| x.canonicalize().unwrap_or(x));
-                if dp.as_deref() == Some(cls.path.as_path()) && line == Some(cls.sel.0) {
+                let hit = match (dp, line) {
+                    (Some(dp), Some(line)) => decls.contains(&(dp, line)),
+                    _ => false,
+                };
+                if hit {
                     self.push(p, m.start(), m.end(), to.to_string(), Some(from.to_string()), origin);
                     n += 1;
                 }

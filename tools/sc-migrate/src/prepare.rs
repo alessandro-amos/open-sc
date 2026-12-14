@@ -662,7 +662,9 @@ mod tests {
         std::fs::write(&cpp, FIXTURE).unwrap();
         let types = d.join("classes.json");
         std::fs::write(&types, r#"{"classes":[{"name":"GB::cEcoGameEffect","size":112,"fields":[{"offset":"0x60","size":8,"name":"field_60"}]}]}"#).unwrap();
-        for (mode, model) in [(Mode::HaikuCommands, "claude-haiku-4-5-20251001"), (Mode::MigrateCpp, "claude-sonnet-5-5")] {
+        assert_eq!(Mode::HaikuCommands.default_model(), "claude-haiku-5-5");
+        assert_eq!(Mode::MigrateCpp.default_model(), "claude-sonnet-5-5");
+        for (mode, model) in [(Mode::HaikuCommands, Mode::HaikuCommands.default_model()), (Mode::MigrateCpp, Mode::MigrateCpp.default_model())] {
             let out = d.join(format!("{}.jsonl", mode.tag()));
             let a = PrepareArgs {
                 types: Some(types.clone()),

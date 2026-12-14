@@ -14,6 +14,10 @@
 //!    forma bruta). `this` = `rdi` na entrada (`rsi` com `sret`), propagado por cópias
 //!    `mov r64, r64` num fluxo de dados de interseção sobre o CFG; `call` mata os voláteis;
 //! 4. em cada site de constante FNV recuperada: `/* FNV-1 "loadgame" = 0xf8b1a2af */`.
+//! 5. com `--renames metadata/renames.toml` (entradas `[[rename]]` aprovadas `scope`/`from = "m_0xNN"`/`to`),
+//!    o campo ganha o nome legível: `/* this->mpEcoGame (+0x60): GB::cEcoGame* */` e, no banner,
+//!    `campos: mpDescription (+0x18: GB::cEcoGameDescription*), mbIsRunning (+0x20: uint8_t)`. Sem a
+//!    flag a saída é idêntica byte a byte à de antes.
 //!
 //! Determinismo (D1): entrada em `BTreeMap`, nenhuma dependência de ordem de threads; o texto de
 //! uma função depende só dela e dos dois JSON. O parser JSON é próprio (sem `serde_json` no
@@ -263,6 +267,8 @@ pub struct FieldAnn {
     pub raw: String,
     /// Tipo C++ provado (`"type"` não nulo em `classes.json`).
     pub ty: Option<String>,
+    /// Nome legível aprovado em `metadata/renames.toml` (`--renames`).
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +357,7 @@ impl Annotations {
                         width: f.get("width").and_then(Json::u64).unwrap_or(0) as u32,
                         raw: f.get("raw").and_then(Json::str).unwrap_or("?").to_string(),
                         ty: f.get("type").and_then(Json::str).map(str::to_string),
+                        name: None,
                     },
                 );
             }
@@ -390,6 +397,42 @@ impl Annotations {
         Ok(())
     }
 
+    /// Aplica os `[[rename]]` aprovados de um `renames.toml` (formato de `metadata/renames.toml`):
+    /// `status` ausente ou `"approved"`, `from = "m_0x<hex>"` (ou `field_<hex>`), `to` identificador C++.
+    /// Entradas de classes/offsets que não estão em `classes.json` são só contadas. Precisa das classes
+    /// já carregadas. Devolve (aplicados, ignorados por não-aprovados, sem classe/campo).
+    pub fn add_renames(&mut self, text: &str) -> Result<(usize, usize, usize)> {
+        let t: toml::Table = toml::from_str(text).context("interpretando renames.toml")?;
+        let by_name: BTreeMap<String, usize> = self.classes.iter().enumerate().map(|(i, c)| (c.name.clone(), i)).collect();
+        let (mut ok, mut skipped, mut missing) = (0, 0, 0);
+        let empty = Vec::new();
+        let list = t.get("rename").and_then(toml::Value::as_array).unwrap_or(&empty);
+        for (i, r) in list.iter().enumerate() {
+            let g = |k: &str| r.get(k).and_then(toml::Value::as_str);
+            if g("status").is_some_and(|st| st != "approved") {
+                skipped += 1;
+                continue;
+            }
+            let (Some(scope), Some(from), Some(to)) = (g("scope"), g("from"), g("to")) else {
+                bail!("renames.toml: [[rename]] #{} sem scope/from/to", i + 1);
+            };
+            ensure!(is_ident(to), "renames.toml: {scope}::{from} → {to:?} não é identificador C++ seguro");
+            let hex = from.strip_prefix("m_0x").or_else(|| from.strip_prefix("field_"));
+            let Some(off) = hex.and_then(|h| i64::from_str_radix(h, 16).ok()) else {
+                missing += 1;
+                continue;
+            };
+            match by_name.get(scope).and_then(|&ci| self.classes[ci].fields.get_mut(&off)) {
+                Some(f) => {
+                    f.name = Some(to.to_string());
+                    ok += 1;
+                }
+                None => missing += 1,
+            }
+        }
+        Ok((ok, skipped, missing))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.vcalls.is_empty() && self.consts.is_empty() && self.classes.is_empty()
     }
@@ -411,6 +454,8 @@ pub struct AnnStats {
     /// `/* this+0x..: T */`: tipo C++ provado / só forma bruta.
     pub field_typed: usize,
     pub field_raw: usize,
+    /// Dos `this+0x..`, quantos saíram com nome legível (`this->nome (+0x..)`, `--renames`).
+    pub field_named: usize,
     pub fnv: usize,
 }
 
@@ -423,6 +468,7 @@ impl AnnStats {
         self.vcall_none += o.vcall_none;
         self.field_typed += o.field_typed;
         self.field_raw += o.field_raw;
+        self.field_named += o.field_named;
         self.fnv += o.fnv;
     }
     pub fn vcalls(&self) -> usize {
@@ -447,6 +493,25 @@ const INSN_LINE: &str = "    { // 0x";
 fn clean(s: &str) -> String {
     let t: String = s.chars().map(|c| if c.is_ascii_graphic() && c != '\\' || c == ' ' { c } else { '?' }).collect();
     t.replace("sc_fn_", "sc_fn?")
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|x| x.is_ascii_alphanumeric() || x == '_') && s.len() <= 64
+}
+
+/// Forma bruta como tipo C (banner com nomes): `int/1` → `uint8_t`, `ptr/8` → `void*`, ...
+fn raw_ctype(f: &FieldAnn) -> String {
+    match (f.raw.as_str(), f.width) {
+        ("int", 1) => "uint8_t".into(),
+        ("int", 2) => "uint16_t".into(),
+        ("int", 4) => "uint32_t".into(),
+        ("int", 8) => "uint64_t".into(),
+        ("ptr", 8) => "void*".into(),
+        ("float", 4) => "float".into(),
+        ("float" | "double", 8) => "double".into(),
+        (r, w) => format!("[{}/{w}]", clean(r)),
+    }
 }
 
 fn hexi(v: i64) -> String {
@@ -625,13 +690,21 @@ pub fn annotate_fn(cfg: &FuncCfg, f: &mut LiftedFn, ann: &Annotations, module: O
     let mut inline: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut extra: BTreeMap<u64, String> = BTreeMap::new();
     let mut accessed: BTreeSet<i64> = BTreeSet::new();
+    let mut named: BTreeSet<i64> = BTreeSet::new();
     for (&a, ins) in &cfg.insns {
         if let Some(c) = class
             && let Some(d) = this_access(ins, this_at.get(&a).copied().unwrap_or(0))
             && let Some(fa) = c.fields.get(&d)
         {
             let (t, typed) = field_text(fa, d, c);
-            inline.entry(a).or_default().push(format!("this+{}: {t}", hexi(d)));
+            match &fa.name {
+                Some(n) if t != "vptr" => {
+                    inline.entry(a).or_default().push(format!("this->{} (+{}): {t}", clean(n), hexi(d)));
+                    st.field_named += 1;
+                    named.insert(d);
+                }
+                _ => inline.entry(a).or_default().push(format!("this+{}: {t}", hexi(d))),
+            }
             if typed {
                 st.field_typed += 1;
                 accessed.insert(d);
@@ -672,7 +745,22 @@ pub fn annotate_fn(cfg: &FuncCfg, f: &mut LiftedFn, ann: &Annotations, module: O
         if m.sret {
             l.push_str(" (sret: this em rsi)");
         }
-        if !accessed.is_empty() {
+        if !named.is_empty() {
+            // Com --renames: todos os campos nomeados acessados + os de tipo provado ainda sem nome.
+            let all: BTreeSet<i64> = accessed.union(&named).copied().collect();
+            let fs: Vec<String> = all
+                .iter()
+                .map(|d| {
+                    let f = &c.fields[d];
+                    let t = f.ty.as_deref().map(clean).unwrap_or_else(|| raw_ctype(f));
+                    match &f.name {
+                        Some(n) => format!("{} (+{}: {t})", clean(n), hexi(*d)),
+                        None => format!("+{} {t}", hexi(*d)),
+                    }
+                })
+                .collect();
+            let _ = write!(l, " | campos: {}", fs.join(", "));
+        } else if !accessed.is_empty() {
             let fs: Vec<String> = accessed.iter().map(|d| format!("+{} {}", hexi(*d), clean(c.fields[d].ty.as_deref().unwrap_or("?")))).collect();
             let _ = write!(l, " | campos provados acessados: {}", fs.join(", "));
         }

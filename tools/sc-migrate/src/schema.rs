@@ -31,6 +31,13 @@ impl Mode {
             _ => None,
         }
     }
+    /// Modelo padrão quando `prepare` não recebe `--model`.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Mode::MigrateCpp => "claude-sonnet-5-5",
+            Mode::HaikuCommands => "claude-haiku-5-5",
+        }
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::MigrateCpp => "migrate-cpp",
@@ -188,20 +195,61 @@ pub fn is_cpp_ident(s: &str) -> bool {
         && !(s.starts_with('_') && s.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase()))
 }
 
-/// `GB::cEcoGameEffect`, `EA::COM::RefCountTemplate<int>` ou `(anonymous namespace)`.
+/// `GB::cEcoGameEffect`, `EA::COM::RefCountTemplate<int>`, `(anonymous namespace)` ou templates
+/// aninhados (`EA::AutoRefCount<SP::MessageBasicRC<1>>`, `AkListBare<A, B<A>>::Iterator`): componentes
+/// separados por `::` no nível 0, cada um `(anonymous namespace)` ou identificador com argumentos de
+/// template opcionais balanceados.
 pub fn is_qualified_name(s: &str) -> bool {
     let t = s.trim();
-    if t.is_empty() {
+    if t.is_empty() || t.len() > 512 {
         return false;
     }
-    if t == "(anonymous namespace)" {
-        return true;
+    let b = t.as_bytes();
+    let mut i = 0;
+    loop {
+        if t[i..].starts_with("(anonymous namespace)") {
+            i += "(anonymous namespace)".len();
+        } else {
+            let st = i;
+            if i >= b.len() || !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                return false;
+            }
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if i == st {
+                return false;
+            }
+            if i < b.len() && b[i] == b'<' {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    match b[i] {
+                        b'<' => depth += 1,
+                        b'>' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        c if c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b',' | b' ' | b'\t' | b'(' | b')' | b'*' | b'&' | b'-') => {}
+                        _ => return false,
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return false;
+                }
+            }
+        }
+        if i == b.len() {
+            return true;
+        }
+        if !t[i..].starts_with("::") {
+            return false;
+        }
+        i += 2;
     }
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"^(\(anonymous namespace\)|[A-Za-z_][A-Za-z0-9_]*(<[A-Za-z0-9_:, \t\(\)\*]*>)?)(::([A-Za-z_][A-Za-z0-9_]*(<[A-Za-z0-9_:, \t\(\)\*]*>)?))*$").unwrap()
-    })
-    .is_match(t)
 }
 
 /// Nome de função qualificado ou assinatura demangled (`GB::cEcoGameEffect::SetTransforms(...)`).
@@ -411,6 +459,25 @@ pub fn message_text(msg: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nomes_qualificados_com_templates_aninhados() {
+        for ok in [
+            "GB::cEcoGameEffect",
+            "EA::COM::RefCountTemplate<int>",
+            "(anonymous namespace)",
+            "(anonymous namespace)::cLRUCache",
+            "EA::AutoRefCount<SP::MessageBasicRC<1>>",
+            "AkListBare<CAkMusicSwitchTransition, AkListBareNextItem<CAkMusicSwitchTransition>>::Iterator",
+            "EA::StdC::intrusive_list_iterator<EA::StdC::OSGlobalNode, EA::StdC::OSGlobalNode*, EA::StdC::OSGlobalNode&>",
+            "SP::AtomicPtr<SP::cSafeLinkNode<(anonymous namespace)::cResourceCache::cCacheCommand>>",
+        ] {
+            assert!(is_qualified_name(ok), "{ok}");
+        }
+        for bad in ["", "GB::", "::GB", "GB::c Foo", "A<B", "A<B>>", "A;B", "1abc", "A<B>C"] {
+            assert!(!is_qualified_name(bad), "{bad}");
+        }
+    }
 
     fn hc_ok() -> Value {
         json!({

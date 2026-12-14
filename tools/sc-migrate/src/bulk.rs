@@ -170,8 +170,15 @@ pub fn aggregate(a: &AggregateArgs) -> Result<AggregateSummary> {
                 continue;
             }
             let msg = &v["result"]["message"];
-            it_b += msg.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            ot_b += msg.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let (it_r, ot_r) = (
+                msg.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                msg.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            );
+            it_b += it_r;
+            ot_b += ot_r;
+            if let Some(mi) = &mi {
+                s.cost_usd += crate::models::request_cost_usd(mi, it_r, ot_r, true);
+            }
             let c = match check_message(msg, &id) {
                 Ok(Parsed::Commands(c)) => {
                     s.valid += 1;
@@ -226,9 +233,6 @@ pub fn aggregate(a: &AggregateArgs) -> Result<AggregateSummary> {
         }
         s.input_tokens += it_b;
         s.output_tokens += ot_b;
-        if let Some(mi) = &mi {
-            s.cost_usd += crate::models::cost_usd(mi, it_b, ot_b, true);
-        }
     }
     s.members_with_votes = ren.len();
 
@@ -432,6 +436,12 @@ pub struct HeaderApplyArgs {
     pub skip_classes: BTreeSet<String>,
     /// Se não vazio, só estas classes.
     pub only_classes: BTreeSet<String>,
+    /// Pula (e conta) renames de classes sem header em vez de abortar (o renames.toml também nomeia
+    /// classes que só aparecem nos comentários de `src/recomp/`).
+    pub skip_missing_class: bool,
+    /// Pula (e conta) renames cujo membro não está no header (campo de `classes.json` não posicionado
+    /// no header por sobreposição) em vez de abortar.
+    pub skip_missing_member: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -441,6 +451,8 @@ pub struct HeaderApplySummary {
     pub applied: usize,
     pub already: usize,
     pub skipped_class: usize,
+    pub skipped_no_header: usize,
+    pub skipped_no_member: usize,
     pub files_changed: usize,
     pub replacements: usize,
 }
@@ -475,12 +487,20 @@ pub fn apply_headers(a: &HeaderApplyArgs) -> Result<HeaderApplySummary> {
             continue;
         }
         let Some(hc) = hidx.classes.get(&r.scope) else {
+            if a.skip_missing_class {
+                s.skipped_no_header += 1;
+                continue;
+            }
             bail!("rename {}::{}: classe sem header em {}", r.scope, r.from, a.out.display());
         };
         let from = canonical_member(&r.from);
         if !hc.members.contains(&from) {
             if hc.members.contains(&r.to) {
                 s.already += 1;
+                continue;
+            }
+            if a.skip_missing_member {
+                s.skipped_no_member += 1;
                 continue;
             }
             bail!("rename {}::{} → {}: membro inexistente em {}", r.scope, from, r.to, hc.rel.display());
@@ -546,11 +566,13 @@ pub fn apply_headers(a: &HeaderApplyArgs) -> Result<HeaderApplySummary> {
         s.files_changed += 1;
     }
     println!(
-        "apply-header-renames: {} comandos ({} aplicados, {} já aplicados, {} pulados por classe) → {} arquivos, {} substituições em {}",
+        "apply-header-renames: {} comandos ({} aplicados, {} já aplicados, {} pulados por classe, {} de classes sem header, {} sem membro no header) → {} arquivos, {} substituições em {}",
         s.commands,
         s.applied,
         s.already,
         s.skipped_class,
+        s.skipped_no_header,
+        s.skipped_no_member,
         s.files_changed,
         s.replacements,
         a.out.display()
@@ -625,7 +647,7 @@ mod tests {
         assert_eq!(rf.rename.iter().find(|r| r.from == "m_0x60").unwrap().status, EntryStatus::Approved);
 
         let named = d.join("named");
-        let r = apply_headers(&HeaderApplyArgs { renames: out.clone(), headers: hdir.clone(), out: named.clone(), include_proposed: false, skip_classes: BTreeSet::new(), only_classes: BTreeSet::new() }).unwrap();
+        let r = apply_headers(&HeaderApplyArgs { renames: out.clone(), headers: hdir.clone(), out: named.clone(), include_proposed: false, skip_classes: BTreeSet::new(), only_classes: BTreeSet::new(), skip_missing_class: false, skip_missing_member: false }).unwrap();
         assert_eq!(r.applied, 1);
         let t = std::fs::read_to_string(named.join("GlassBox/GBLib/cEcoGameEffect.h")).unwrap();
         assert!(t.contains("::GB::cEcoGame* mpEcoGame;"));
@@ -633,7 +655,16 @@ mod tests {
         assert!(t.contains("offsetof(cEcoGameEffect, mpEcoGame) == 0x60"));
         assert!(t.contains("void* m_0x0;"), "proposed não aplicado");
         // Idempotente.
-        let r2 = apply_headers(&HeaderApplyArgs { renames: out, headers: named.clone(), out: named, include_proposed: false, skip_classes: BTreeSet::new(), only_classes: BTreeSet::new() }).unwrap();
+        let r2 = apply_headers(&HeaderApplyArgs { renames: out.clone(), headers: named.clone(), out: named.clone(), include_proposed: false, skip_classes: BTreeSet::new(), only_classes: BTreeSet::new(), skip_missing_class: false, skip_missing_member: false }).unwrap();
         assert_eq!((r2.applied, r2.already), (0, 1));
+        // Classe sem header: aborta por padrão; com --skip-missing-class é pulada e contada.
+        let mut t2 = std::fs::read_to_string(&out).unwrap();
+        t2.push_str("\n[[rename]]\nscope = \"GB::cSoNoRecomp\"\nfrom = \"m_0x8\"\nto = \"mnCount\"\nstatus = \"approved\"\n");
+        let out2 = d.join("renames2.toml");
+        std::fs::write(&out2, t2).unwrap();
+        let mk = |skip| HeaderApplyArgs { renames: out2.clone(), headers: named.clone(), out: named.clone(), include_proposed: false, skip_classes: BTreeSet::new(), only_classes: BTreeSet::new(), skip_missing_class: skip, skip_missing_member: false };
+        assert!(apply_headers(&mk(false)).unwrap_err().to_string().contains("classe sem header"));
+        let r3 = apply_headers(&mk(true)).unwrap();
+        assert_eq!((r3.already, r3.skipped_no_header), (1, 1));
     }
 }

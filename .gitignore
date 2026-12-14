@@ -2,3 +2,6 @@
 /out
 /src/recomp
 /build
+
+__pycache__/
+*.pyc

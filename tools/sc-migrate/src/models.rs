@@ -39,6 +39,9 @@ pub struct ModelInfo {
     pub structured_outputs: bool,
     pub max_output_tokens: u32,
     pub tokenizer: Tokenizer,
+    /// Faixa de prompt longo: (limiar de tokens de entrada por requisição, USD/MTok entrada, USD/MTok
+    /// saída) — preço padrão, aplicado à requisição inteira quando a entrada passa do limiar.
+    pub long_context: Option<(u64, f64, f64)>,
     pub note: &'static str,
 }
 
@@ -66,16 +69,26 @@ const fn m(
         structured_outputs: true,
         max_output_tokens,
         tokenizer,
+        long_context: None,
         note,
     }
+}
+
+/// [`m`] com faixa de prompt longo (ver [`ModelInfo::long_context`]).
+const fn with_long(mut mi: ModelInfo, threshold: u64, input: f64, output: f64) -> ModelInfo {
+    mi.long_context = Some((threshold, input, output));
+    mi
 }
 
 use Status::*;
 use Tokenizer::*;
 
 pub const MODELS: &[ModelInfo] = &[
-    m("claude-haiku-5-5", &[], 0.10, 0.50, Active, true, true, 128_000, New,
-      "preço para prompts ≤100K tokens ($0.50/$2.50 acima); effort padrão `medium`"),
+    with_long(
+        m("claude-haiku-5-5", &[], 0.10, 0.50, Active, true, true, 128_000, New,
+          "preço para prompts ≤100K tokens ($0.50/$2.50 acima); effort padrão `medium`"),
+        100_000, 0.50, 2.50,
+    ),
     m("claude-haiku-4-5", &["claude-haiku-4-5-20251001"], 1.00, 5.00, Active, false, false, 64_000, Legacy,
       "sem `effort`; pensamento só com budget_tokens (não usado aqui)"),
     m("claude-sonnet-5-5", &[], 2.00, 10.00, Active, true, true, 128_000, New, "effort padrão `high`"),
@@ -128,6 +141,7 @@ pub fn lookup(id: &str, price_override: Option<(f64, f64)>) -> Result<ModelInfo>
             structured_outputs: true,
             max_output_tokens: 64_000,
             tokenizer: New,
+            long_context: None,
             note: "modelo fora da tabela: preço informado por --price-input/--price-output",
         }),
         (None, None) => bail!(
@@ -142,6 +156,19 @@ pub fn lookup(id: &str, price_override: Option<(f64, f64)>) -> Result<ModelInfo>
 pub fn cost_usd(mi: &ModelInfo, input_tokens: u64, output_tokens: u64, batch: bool) -> f64 {
     let f = if batch { BATCH_DISCOUNT } else { 1.0 };
     (input_tokens as f64 * mi.input_per_mtok + output_tokens as f64 * mi.output_per_mtok) / 1e6 * f
+}
+
+/// Custo em USD de UMA requisição: como [`cost_usd`], mas aplica a faixa de prompt longo
+/// ([`ModelInfo::long_context`]) quando a entrada da requisição passa do limiar. Use-o por resultado
+/// (somando), nunca sobre totais agregados.
+pub fn request_cost_usd(mi: &ModelInfo, input_tokens: u64, output_tokens: u64, batch: bool) -> f64 {
+    match mi.long_context {
+        Some((th, i, o)) if input_tokens > th => {
+            let f = if batch { BATCH_DISCOUNT } else { 1.0 };
+            (input_tokens as f64 * i + output_tokens as f64 * o) / 1e6 * f
+        }
+        _ => cost_usd(mi, input_tokens, output_tokens, batch),
+    }
 }
 
 /// Estimativa heurística de tokens para texto (código C++ levantado + prosa curta). Conservadora:
@@ -178,6 +205,23 @@ mod tests {
         // 1M in + 1M out: padrão $6, batch $3
         assert!((cost_usd(&h, 1_000_000, 1_000_000, false) - 6.0).abs() < 1e-9);
         assert!((cost_usd(&h, 1_000_000, 1_000_000, true) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn modelos_5_5_e_precos_batch() {
+        let h = lookup("claude-haiku-5-5", None).unwrap();
+        assert!(h.effort && h.thinking_default_on && h.structured_outputs);
+        // Batch = 50%: 1M in + 1M out → $0,05 + $0,25.
+        assert!((cost_usd(&h, 1_000_000, 1_000_000, true) - 0.30).abs() < 1e-9);
+        // Faixa >100K por requisição: $0,50/$2,50 padrão → $0,25/$1,25 no lote.
+        assert!((request_cost_usd(&h, 100_000, 1_000, true) - cost_usd(&h, 100_000, 1_000, true)).abs() < 1e-12);
+        assert!((request_cost_usd(&h, 200_000, 2_000, true) - (0.2 * 0.25 + 0.002 * 1.25)).abs() < 1e-9);
+        let s = lookup("claude-sonnet-5-5", None).unwrap();
+        assert!((cost_usd(&s, 1_000_000, 1_000_000, true) - 6.0).abs() < 1e-9);
+        assert!((request_cost_usd(&s, 500_000, 0, true) - 0.5).abs() < 1e-9, "sonnet 5.5 sem faixa longa");
+        let o = lookup("claude-opus-5-5", None).unwrap();
+        assert!((cost_usd(&o, 1_000_000, 1_000_000, true) - 12.0).abs() < 1e-9);
+        assert_eq!(o.tokenizer, New);
     }
 
     #[test]
