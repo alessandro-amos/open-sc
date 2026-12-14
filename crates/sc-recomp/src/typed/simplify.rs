@@ -312,6 +312,24 @@ fn conflicts(r: &Reads, w: &Writes) -> bool {
     w.all || r.fields.iter().any(|f| w.fields.contains(f)) || r.locals.iter().any(|l| w.locals.contains(l))
 }
 
+/// Passo 5.2b (`--native-sig`): o que uma expressão lê (campos do `CpuCtx` e locais).
+pub fn reads_pub(e: &str) -> ReadsOf {
+    ReadsOf(reads(e))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReadsOf(Reads);
+
+/// A linha pode escrever algo que `r` lê?
+pub fn conflicts_pub(r: &ReadsOf, line: &str) -> bool {
+    conflicts(&r.0, &writes(line))
+}
+
+/// (cargas, stores/push, chamada com `ctx`) de uma linha.
+pub fn mem_ops_pub(line: &str) -> (usize, usize, bool) {
+    mem_ops(line)
+}
+
 /// Ocorrências do identificador `name` (como variável) em `line`.
 fn count_ident(line: &str, name: &str) -> usize {
     tokenize(line).iter().filter(|t| matches!(t, Tok::Ident(n) if n == name)).count()
@@ -453,7 +471,7 @@ pub fn infer(e: &str) -> Option<String> {
     if e == "true" || e == "false" || FLAG_LOCALS.contains(&e) {
         return Some("bool".into());
     }
-    if e == "self" {
+    if e == "self" || e == "sp" {
         return Some("uint64_t".into());
     }
     if let Some(f) = e.strip_prefix("ctx->")

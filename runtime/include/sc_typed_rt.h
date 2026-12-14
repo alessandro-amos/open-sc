@@ -1,5 +1,6 @@
 /*
- * sc_typed_rt.h — helpers inline do código emitido por `sc-recomp emit --typed` (Fase 5, Passo 5.2).
+ * sc_typed_rt.h — helpers inline do código emitido por `sc-recomp emit --typed [--native-sig]` (Fase 5,
+ * Passos 5.2, 5.3 e 5.2b).
  *
  * Açúcar sintático puro sobre os helpers do lifter (sc_lift_rt.h): cada função aqui expande para
  * exatamente as mesmas chamadas que o emissor clássico escreveria por extenso, então a semântica
@@ -17,6 +18,12 @@
  *                                                    a = sc_pop64_stack(ctx); b = sc_pop64_stack(ctx); ...   (Passo 5.3)
  *   (variantes *_tso: sc_push64 / sc_pop64)
  *   sc::EhSnap sc_eh; sc_eh.save(ctx) / sc_eh.restore(ctx) → sc_eh_rsp = ctx->rsp; ... / ctx->rsp = sc_eh_rsp; ... (D7, Passo 5.3)
+ *   Passo 5.2b (`--native-sig`), argumentos inteiros SysV opcionais e valor de retorno:
+ *   rax = sc::call(ctx, sc_fn_X, ret, a0, a1, ...)   → ctx->rdi = a0; ctx->rsi = a1; ...; como sc::call; return ctx->rax;
+ *   rax = sc::icall(ctx, alvo, ret, a0, ...)         → idem com sc_dispatch
+ *   rax = sc::vcall(ctx, obj, slot_off, ret, a0, ...) → argumentos; vtbl = sc_load64(obj); ctx->rax = vtbl;
+ *                                                    alvo = sc_load64(vtbl + slot_off); push; sc_dispatch; return ctx->rax;
+ *                                                    (carga da vtable dobrada: mesma ordem D5 do `mov rax, [obj]; call [rax+slot]`)
  *   sc::jcc_<cc>(rflags)                            → predicado x86 do Jcc sobre um valor RFLAGS exato
  *                                                    (ex.: sc::jcc_ne(sc_ucomiss(a, b, mxcsr)) = ZF == 0,
  *                                                     falso em NaN porque ucomiss não ordenado dá ZF=PF=CF=1)
@@ -73,23 +80,54 @@ SC_ALWAYS_INLINE void field_set(uint64_t base, uint64_t off, std::type_identity_
     set<T>(base + off, v);
 }
 
-/* `call` guest (D6): empurra o endereço de retorno guest (offset de imagem) e chama. */
-SC_ALWAYS_INLINE void call(CpuCtx *ctx, FnPtr fn, uint64_t ret_off) {
+namespace detail {
+/* Passo 5.2b: argumentos inteiros SysV na ordem rdi, rsi, rdx, rcx, r8, r9 (valor de 64 bits do
+ * registrador; quem chama passa o valor exato que o original deixava no registrador). */
+template <class... A>
+SC_ALWAYS_INLINE void set_args(CpuCtx *ctx, A... a) {
+    static_assert(sizeof...(A) <= 6, "sc::call: no máximo 6 argumentos em registrador");
+    const uint64_t v[sizeof...(A) + 1] = {static_cast<uint64_t>(a)..., 0};
+    if constexpr (sizeof...(A) > 0) ctx->rdi = v[0];
+    if constexpr (sizeof...(A) > 1) ctx->rsi = v[1];
+    if constexpr (sizeof...(A) > 2) ctx->rdx = v[2];
+    if constexpr (sizeof...(A) > 3) ctx->rcx = v[3];
+    if constexpr (sizeof...(A) > 4) ctx->r8 = v[4];
+    if constexpr (sizeof...(A) > 5) ctx->r9 = v[5];
+    (void)v;
+}
+} // namespace detail
+
+/* `call` guest (D6): empurra o endereço de retorno guest (offset de imagem) e chama.
+ * Passo 5.2b: argumentos opcionais (rdi, rsi, ...) gravados no ctx antes do push; devolve ctx->rax.
+ * Sem argumentos: exatamente o helper do 5.2/5.3. */
+template <class... A>
+SC_ALWAYS_INLINE uint64_t call(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, A... args) {
+    detail::set_args(ctx, args...);
     sc_push64_stack(ctx, sc_img(ctx, ret_off));
     fn(ctx);
+    return ctx->rax;
 }
-SC_ALWAYS_INLINE void call_tso(CpuCtx *ctx, FnPtr fn, uint64_t ret_off) {
+template <class... A>
+SC_ALWAYS_INLINE uint64_t call_tso(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, A... args) {
+    detail::set_args(ctx, args...);
     sc_push64(ctx, sc_img(ctx, ret_off));
     fn(ctx);
+    return ctx->rax;
 }
 /* `call` indireto / import (D4): alvo já calculado (avaliado antes do push, como no x86). */
-SC_ALWAYS_INLINE void icall(CpuCtx *ctx, uint64_t target, uint64_t ret_off) {
+template <class... A>
+SC_ALWAYS_INLINE uint64_t icall(CpuCtx *ctx, uint64_t target, uint64_t ret_off, A... args) {
+    detail::set_args(ctx, args...);
     sc_push64_stack(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
+    return ctx->rax;
 }
-SC_ALWAYS_INLINE void icall_tso(CpuCtx *ctx, uint64_t target, uint64_t ret_off) {
+template <class... A>
+SC_ALWAYS_INLINE uint64_t icall_tso(CpuCtx *ctx, uint64_t target, uint64_t ret_off, A... args) {
+    detail::set_args(ctx, args...);
     sc_push64(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
+    return ctx->rax;
 }
 /* `call qword ptr [vtbl + slot_off]`: a carga do slot acontece antes do push (D5: sc_load64 TSO). */
 SC_ALWAYS_INLINE void vcall(CpuCtx *ctx, uint64_t vtbl, uint64_t slot_off, uint64_t ret_off) {
@@ -101,6 +139,31 @@ SC_ALWAYS_INLINE void vcall_tso(CpuCtx *ctx, uint64_t vtbl, uint64_t slot_off, u
     const uint64_t target = sc_load64(vtbl + slot_off);
     sc_push64(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
+}
+
+/* Passo 5.2b (`--native-sig`), com 1+ argumentos: `mov rax, [obj]; call [rax + slot_off]` com a
+ * carga da vtable dobrada. Ordem das operações de memória do x86 (D5): argumentos (registradores,
+ * avaliados antes), carga da vtable, carga do slot, push do retorno. `ctx->rax` = vtable, como o
+ * original deixava. Devolve ctx->rax do chamado. (A forma de 4 parâmetros acima recebe a vtable.) */
+template <class... A>
+SC_ALWAYS_INLINE uint64_t vcall(CpuCtx *ctx, uint64_t obj, uint64_t slot_off, uint64_t ret_off, uint64_t a0, A... rest) {
+    detail::set_args(ctx, a0, rest...);
+    const uint64_t vtbl = sc_load64(obj);
+    ctx->rax = vtbl;
+    const uint64_t target = sc_load64(vtbl + slot_off);
+    sc_push64_stack(ctx, sc_img(ctx, ret_off));
+    sc_dispatch(ctx, target);
+    return ctx->rax;
+}
+template <class... A>
+SC_ALWAYS_INLINE uint64_t vcall_tso(CpuCtx *ctx, uint64_t obj, uint64_t slot_off, uint64_t ret_off, uint64_t a0, A... rest) {
+    detail::set_args(ctx, a0, rest...);
+    const uint64_t vtbl = sc_load64(obj);
+    ctx->rax = vtbl;
+    const uint64_t target = sc_load64(vtbl + slot_off);
+    sc_push64(ctx, sc_img(ctx, ret_off));
+    sc_dispatch(ctx, target);
+    return ctx->rax;
 }
 
 /* `push r1; push r2; ...` consecutivos (Passo 5.3): os valores (registradores guest, nunca rsp) são

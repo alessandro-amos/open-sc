@@ -107,6 +107,10 @@ pub struct Program {
     pub slots: BTreeMap<u64, SlotTarget>,
     /// LSDA decodificada por início de função (D7).
     pub eh: BTreeMap<u64, FuncEh>,
+    /// Inícios de função cujo endereço está em dados (alvo de rebase) ou em `__mod_init_func`:
+    /// candidatos a chamada indireta (com os `lea [rip+f]` do código, ver `typed::native`).
+    /// `None` (programa sintético): toda função é candidata.
+    pub data_fn_ptrs: Option<std::collections::BTreeSet<u64>>,
 }
 
 impl Program {
@@ -176,6 +180,7 @@ impl Program {
             stubs: BTreeMap::new(),
             slots: BTreeMap::new(),
             eh: BTreeMap::new(),
+            data_fn_ptrs: None,
         }
     }
 
@@ -374,7 +379,22 @@ impl Program {
             eh_map.insert(f, fe);
         }
 
+        // Ponteiros de função em dados: alvo de rebase que é início de função + init_funcs.
+        let mut data_fn_ptrs = std::collections::BTreeSet::new();
+        for (off, _) in stub_map::read_fixup_table(&fx, 1, 16)? {
+            if let Some(b) = read_vm(image_base + off, 8) {
+                let v = u64::from_le_bytes(b.try_into()?);
+                if funcs.contains_key(&v) {
+                    data_fn_ptrs.insert(v);
+                }
+            }
+        }
+        for (off, _) in stub_map::read_fixup_table(&fx, 6, 8)? {
+            data_fn_ptrs.insert(image_base + off);
+        }
+
         Ok(Program {
+            data_fn_ptrs: Some(data_fn_ptrs),
             eh: eh_map,
             image_base,
             text_lo,

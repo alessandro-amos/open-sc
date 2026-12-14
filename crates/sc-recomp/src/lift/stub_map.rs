@@ -47,6 +47,21 @@ pub fn decode_stubs(
     Ok(stubs)
 }
 
+/// Entradas de uma tabela de `fixups.bin`: (primeiro `u64`, índice).
+pub fn read_fixup_table(fx: &[u8], table: usize, entry_size: usize) -> Result<Vec<(u64, usize)>> {
+    let u32_at = |o: usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(fx.get(o..o + 4).context("fixups.bin truncado")?.try_into()?))
+    };
+    let u64_at = |o: usize| -> Result<u64> {
+        Ok(u64::from_le_bytes(fx.get(o..o + 8).context("fixups.bin truncado")?.try_into()?))
+    };
+    ensure!(fx.len() >= 240 && &fx[0..8] == b"SCFX0001", "fixups.bin: magic inválido");
+    let d = 96 + 16 * table;
+    let (toff, count, esz) = (u64_at(d)? as usize, u32_at(d + 8)? as usize, u32_at(d + 12)? as usize);
+    ensure!(esz == entry_size, "fixups.bin: tabela {table} com entrada de {esz} bytes (esperado {entry_size})");
+    (0..count).map(|i| Ok((u64_at(toff + i * esz)?, i))).collect()
+}
+
 /// Lê as tabelas BINDS e LAZY_BINDS de `fixups.bin` (layout em `runtime/include/sc_fixups_format.h`):
 /// devolve (offset de imagem do slot, import_id).
 pub fn read_fixup_binds(fx: &[u8], image_base: u64) -> Result<Vec<(u64, u32)>> {

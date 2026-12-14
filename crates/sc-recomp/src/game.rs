@@ -89,6 +89,10 @@ pub struct EmitStats {
     /// Fase 5 (Passo 5.2): estatísticas do `--typed` e motivos de fallback (motivo → (funções, exemplo)).
     pub typed: TypedStats,
     pub typed_fallback: BTreeMap<String, (usize, u64)>,
+    /// Fase 5 (Passo 5.2b): motivos de a função estruturada não sair em `--native-sig`.
+    pub native_fallback: BTreeMap<String, (usize, u64)>,
+    /// Fase 5 (Passo 5.2b): prova global (call sites e registradores lidos depois do retorno).
+    pub native_global: Option<(usize, usize, [usize; 16], u16, usize, usize)>,
     /// Fase 5 (Passo 5.3): contagens do `--split-by-class`.
     pub split: Option<SplitStats>,
 }
@@ -236,12 +240,25 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     // 1. Levanta todas as funções que não são override, em paralelo (resultado por endereço).
     let t0 = Instant::now();
     let todo: Vec<u64> = inp.funcs.keys().copied().filter(|a| !ovs.contains_key(a)).collect();
-    type Lifted = (LiftedFn, AnnStats, Option<(TypedStats, Option<String>, Offsets)>);
+    // Passo 5.2b: prova global (`--native-sig`) antes do levantamento.
+    let mut native_global = None;
+    let tcx_native: Option<Arc<TypedCtx>> = match &opts.typed {
+        Some(t) if t.native_sig && t.native.is_none() => {
+            let g = typed::native::NativeGlobal::compute(prog, &todo, opts.annotate.as_deref(), jobs);
+            native_global = Some((g.sites, g.sites_beyond_rax, g.per_reg, g.ind, g.cfg_errors, g.taken.as_ref().map_or(0, |t| t.len())));
+            let mut t2 = (**t).clone();
+            t2.native = Some(Arc::new(g));
+            Some(Arc::new(t2))
+        }
+        Some(t) => Some(t.clone()),
+        None => None,
+    };
+    type Lifted = (LiftedFn, AnnStats, Option<(TypedStats, Option<String>, Offsets, Option<String>)>);
     let results = par::map(&todo, jobs, |&a| -> Result<Lifted> {
-        let (mut f, typed_info) = match &opts.typed {
+        let (mut f, typed_info) = match &tcx_native {
             Some(tcx) => {
                 let t = typed::lift_function_typed(prog, a, &opts.lift, tcx)?;
-                (t.lifted, Some((t.stats, t.fallback, t.offsets)))
+                (t.lifted, Some((t.stats, t.fallback, t.offsets, t.native_fallback)))
             }
             None => (lift_function(prog, a, &opts.lift)?, None),
         };
@@ -261,12 +278,16 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let mut typed_fb: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let mut offsets: BTreeMap<u64, Offsets> = BTreeMap::new();
     let mut fb_fns: BTreeMap<u64, String> = BTreeMap::new();
+    let mut native_fb: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for (a, r) in todo.iter().zip(results) {
         match r {
             Ok((f, s, t)) => {
                 ann_st.add(&s);
-                if let Some((ts, fb, offs)) = t {
+                if let Some((ts, fb, offs, nfb)) = t {
                     typed_st.add(&ts);
+                    if let Some(why) = nfb {
+                        native_fb.entry(typed::reason_key(&why)).or_insert((0, *a)).0 += 1;
+                    }
                     if let Some(why) = fb {
                         typed_fb.entry(typed::reason_key(&why)).or_insert((0, *a)).0 += 1;
                         fb_fns.insert(*a, typed::reason_key(&why));
@@ -321,6 +342,8 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
         ann: ann_st,
         typed: typed_st,
         typed_fallback: typed_fb,
+        native_fallback: native_fb,
+        native_global,
         split: split_st,
         ..EmitStats::default()
     };

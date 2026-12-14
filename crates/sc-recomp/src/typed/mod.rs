@@ -18,10 +18,14 @@
 //! 3. Qualquer pré-condição que não fecha (setjmp D6, instrução não suportada, verificação
 //!    estrutural) → a função sai do emissor clássico, byte a byte igual ao `emit` sem `--typed`.
 
+pub mod native;
 pub mod simplify;
 pub mod structure;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod native_tests;
 
 use crate::annotate::{self, Annotations};
 use crate::emit::fn_symbol;
@@ -49,6 +53,10 @@ pub struct TypedCtx {
     pub range: Option<(u64, u64)>,
     /// Passo 5.3: aliases `uint64_t &rax = ctx->rax;` (corpo sem `ctx->` repetido).
     pub alias_regs: bool,
+    /// Passo 5.2b: `--native-sig` (registradores como locais, assinatura nativa + adaptador).
+    pub native_sig: bool,
+    /// Passo 5.2b: prova global (registradores lidos depois do retorno) e nomes nativos.
+    pub native: Option<Arc<native::NativeGlobal>>,
 }
 
 const CPP_KEYWORDS: &[&str] = &[
@@ -127,7 +135,7 @@ impl TypedCtx {
                 fields.push(m);
             }
         }
-        TypedCtx { ann, ns, fields, range, alias_regs: true }
+        TypedCtx { ann, ns, fields, range, alias_regs: true, native_sig: false, native: None }
     }
 }
 
@@ -169,6 +177,33 @@ pub struct TypedStats {
     pub classic_gotos: usize,
     pub classic_lines: usize,
     pub typed_lines: usize,
+    /// Passo 5.2b (`--native-sig`): funções nativas (folha sem `CpuCtx*`, folha com `ctx`, com
+    /// chamadas), as que ficaram no `--typed` normal e detalhes.
+    pub native: usize,
+    pub native_leaf_noctx: usize,
+    pub native_leaf_ctx: usize,
+    pub native_calls: usize,
+    pub native_fallback: usize,
+    pub native_void: usize,
+    pub native_params: usize,
+    pub native_named_params: usize,
+    pub native_frame_ops: usize,
+    pub native_pushpop: usize,
+    pub native_call_sites: usize,
+    pub native_call_args: usize,
+    pub native_inlined_args: usize,
+    pub native_vfold: usize,
+    pub native_syncs: usize,
+    pub native_reloads: usize,
+    pub native_ret_extra: usize,
+    pub native_mixed: usize,
+    pub native_dse: usize,
+    pub native_lines: usize,
+    pub native_frame_mem: usize,
+    pub native_ret_narrow: usize,
+    pub native_partial_full: usize,
+    pub native_ret_fwd: usize,
+    pub native_self_cmp: usize,
 }
 
 impl TypedStats {
@@ -200,6 +235,31 @@ impl TypedStats {
         self.classic_gotos += o.classic_gotos;
         self.classic_lines += o.classic_lines;
         self.typed_lines += o.typed_lines;
+        self.native += o.native;
+        self.native_leaf_noctx += o.native_leaf_noctx;
+        self.native_leaf_ctx += o.native_leaf_ctx;
+        self.native_calls += o.native_calls;
+        self.native_fallback += o.native_fallback;
+        self.native_void += o.native_void;
+        self.native_params += o.native_params;
+        self.native_named_params += o.native_named_params;
+        self.native_frame_ops += o.native_frame_ops;
+        self.native_pushpop += o.native_pushpop;
+        self.native_call_sites += o.native_call_sites;
+        self.native_call_args += o.native_call_args;
+        self.native_inlined_args += o.native_inlined_args;
+        self.native_vfold += o.native_vfold;
+        self.native_syncs += o.native_syncs;
+        self.native_reloads += o.native_reloads;
+        self.native_ret_extra += o.native_ret_extra;
+        self.native_mixed += o.native_mixed;
+        self.native_dse += o.native_dse;
+        self.native_lines += o.native_lines;
+        self.native_frame_mem += o.native_frame_mem;
+        self.native_ret_narrow += o.native_ret_narrow;
+        self.native_partial_full += o.native_partial_full;
+        self.native_ret_fwd += o.native_ret_fwd;
+        self.native_self_cmp += o.native_self_cmp;
     }
 }
 
@@ -213,6 +273,8 @@ pub struct TypedFn {
     pub fallback: Option<String>,
     pub stats: TypedStats,
     pub offsets: Offsets,
+    /// Passo 5.2b: motivo de a função estruturada não ter saído em `--native-sig`.
+    pub native_fallback: Option<String>,
 }
 
 fn count_gotos(code: &str) -> usize {
@@ -225,7 +287,7 @@ pub fn lift_function_typed(prog: &Program, addr: u64, opts: &LiftOptions, tcx: &
     let classic = lemit::lift_cfg(prog, &cfg, opts)?;
     let fallback = |classic: LiftedFn, why: String| {
         let st = TypedStats { fallback: 1, ..Default::default() };
-        Ok(TypedFn { lifted: classic, fallback: Some(why), stats: st, offsets: Offsets::new() })
+        Ok(TypedFn { lifted: classic, fallback: Some(why), stats: st, offsets: Offsets::new(), native_fallback: None })
     };
     if let Some((lo, hi)) = tcx.range
         && !(lo..hi).contains(&addr)
@@ -235,13 +297,28 @@ pub fn lift_function_typed(prog: &Program, addr: u64, opts: &LiftOptions, tcx: &
     if opts.emit_all_defined_flags || !classic.unsupported.is_empty() {
         return fallback(classic, "modo de flags completo / instrução não suportada".into());
     }
-    match typed_cfg(prog, &cfg, opts, tcx) {
+    let mut native_fb = None;
+    if tcx.native_sig {
+        match typed_cfg(prog, &cfg, opts, tcx, true) {
+            Ok((lifted, mut st, offsets)) => {
+                st.typed = 1;
+                st.native = 1;
+                st.classic_gotos = count_gotos(&classic.code);
+                st.classic_lines = classic.code.lines().count();
+                st.typed_lines = lifted.code.lines().count();
+                return Ok(TypedFn { lifted, fallback: None, stats: st, offsets, native_fallback: None });
+            }
+            Err(e) => native_fb = Some(format!("{e:#}")),
+        }
+    }
+    match typed_cfg(prog, &cfg, opts, tcx, false) {
         Ok((lifted, mut st, offsets)) => {
             st.typed = 1;
+            st.native_fallback = usize::from(native_fb.is_some());
             st.classic_gotos = count_gotos(&classic.code);
             st.classic_lines = classic.code.lines().count();
             st.typed_lines = lifted.code.lines().count();
-            Ok(TypedFn { lifted, fallback: None, stats: st, offsets })
+            Ok(TypedFn { lifted, fallback: None, stats: st, offsets, native_fallback: native_fb })
         }
         Err(e) => fallback(classic, format!("{e:#}")),
     }
@@ -269,6 +346,10 @@ struct TEm<'a> {
     cc_pending: BTreeMap<u64, String>,
     jt_tgt: BTreeSet<u64>,
     st: TypedStats,
+    /// Passo 5.2b: plano `--native-sig` (registradores como locais).
+    nat: Option<native::Plan>,
+    /// Passo 5.2b: parâmetro com nome lido (valor da entrada) sem substituição → local inicializado.
+    leftover: native::Regs,
 }
 
 fn cc_name(cc: ConditionCode) -> &'static str {
@@ -682,6 +763,20 @@ impl<'a> TEm<'a> {
         let (rsp, rbp) = self.relax();
         let mut cx = InsnCx::new(self.prog, ins, emit, rsp, rbp);
         cx.ea_override = self.field_override(ins);
+        // `--native-sig`: acesso ao frame (`[rsp+x]`, `[rbp-x]`) → `sp + K` (rsp da entrada)
+        if let Some(p) = &self.nat
+            && let Some(&k) = p.frame_mem.get(&ins.ip())
+        {
+            let mut e = native::sp_expr(k);
+            let ix = ins.memory_index();
+            if ix != Register::None
+                && let Some(f) = InsnCx::gpr_field(ix)
+            {
+                let sc = ins.memory_index_scale();
+                e.push_str(&if sc == 1 { format!(" + ctx->{f}") } else { format!(" + ctx->{f} * {sc}u") });
+            }
+            cx.ea_override = Some(e);
+        }
         cx
     }
 
@@ -897,8 +992,128 @@ impl<'a> TEm<'a> {
         }
     }
 
-    /// Statements de uma instrução de dados (não desvio, não call).
+    /// Statements de uma instrução de dados (não desvio, não call). `--native-sig`: prólogo/
+    /// epílogo e carga de vtable dobrada somem; leituras do valor da entrada → nome do parâmetro;
+    /// `ctx->rax` → local `rax`.
     fn data_stmts(&mut self, a: u64) -> Result<Vec<String>> {
+        if let Some(p) = &self.nat
+            && let Some(&(k, r)) = p.push_store.get(&a)
+        {
+            let v = vec![format!("sc_store64({}, ctx->{});", native::sp_expr(k), native::NAMES[r])];
+            return Ok(self.fin(a, v));
+        }
+        if let Some(p) = &self.nat
+            && (p.frame_ops.contains(&a) || p.vfold_loads.contains(&a) || p.pop_junk.contains_key(&a))
+        {
+            return Ok(vec![]);
+        }
+        let v = self.data_stmts_inner(a)?;
+        Ok(self.fin(a, v))
+    }
+
+    /// `--native-sig`: leituras de registrador com nome de parâmetro ainda com o valor da entrada
+    /// (instrução que não o escreve) → nome do parâmetro; `ctx-><gpr>` → local `<gpr>`.
+    fn fin(&mut self, a: u64, mut v: Vec<String>) -> Vec<String> {
+        let Some(p) = &self.nat else { return v };
+        let ein = p.e_in.get(&a).copied().unwrap_or(0);
+        let w = p.rw.get(&a).map(|x| x.1).unwrap_or(0);
+        let mut left = 0;
+        for (&r, name) in &p.pnames {
+            if ein & native::bit(r) == 0 {
+                continue;
+            }
+            let f = native::NAMES[r];
+            let subst = w & native::bit(r) == 0;
+            for l in v.iter_mut() {
+                let (code, cmt) = match l.find("//") {
+                    Some(k) => l.split_at(k),
+                    None => (l.as_str(), ""),
+                };
+                let spans = ctx_field_spans(code, f);
+                if spans.is_empty() {
+                    continue;
+                }
+                let mut o = String::with_capacity(l.len());
+                let mut last = 0;
+                for (st, en) in spans {
+                    o.push_str(&code[last..st]);
+                    let wr = span_is_write(code, st, en);
+                    if subst && !wr {
+                        o.push_str(name);
+                    } else {
+                        o.push_str(&code[st..en]);
+                        if !wr {
+                            left |= native::bit(r);
+                        }
+                    }
+                    last = en;
+                }
+                o.push_str(&code[last..]);
+                o.push_str(cmt);
+                *l = o;
+            }
+        }
+        self.leftover |= left;
+        alias_regs(&mut v);
+        self.partial_full(a, &mut v);
+        v
+    }
+
+    /// `R = (R & ~0xFFull) | E;` → `R = E;` quando as partes de R não escritas estão mortas depois
+    /// da instrução (liveness por partes): os bits lidos depois são idênticos.
+    fn partial_full(&mut self, a: u64, v: &mut [String]) {
+        let Some(p) = &self.nat else { return };
+        let lo = p.lout_parts.get(&a).copied().unwrap_or(!0);
+        let mut n = 0;
+        for k in 0..v.len() {
+            let t = v[k].trim_start();
+            let ind = v[k].len() - t.len();
+            let Some((lhs, rest)) = t.split_once(" = (") else { continue };
+            let Some(r) = native::NAMES.iter().position(|x| *x == lhs) else { continue };
+            let (mask, wp) = if let Some(e) = rest.strip_prefix(&format!("{lhs} & ~0xFFull) | ")) {
+                (e, 0b0001u64)
+            } else if let Some(e) = rest.strip_prefix(&format!("{lhs} & ~0xFFFFull) | ")) {
+                (e, 0b0011u64)
+            } else {
+                continue;
+            };
+            let Some(e) = mask.strip_suffix(';') else { continue };
+            if !simplify::is_primary(e) || e.contains('{') {
+                continue;
+            }
+            let rest_parts = (0xFu64 & !wp) << (4 * r);
+            if lo & rest_parts != 0 {
+                continue;
+            }
+            if v[k + 1..].iter().any(|l| simplify::tokenize(l).iter().any(|x| matches!(x, simplify::Tok::Ident(q) if q == lhs))) {
+                continue;
+            }
+            v[k] = format!("{}{lhs} = {e};", " ".repeat(ind));
+            n += 1;
+        }
+        self.st.native_partial_full += n;
+    }
+
+    fn fin1(&mut self, a: u64, s: String) -> String {
+        if self.nat.is_none() {
+            return s;
+        }
+        let mut v = self.fin(a, vec![s]);
+        v.pop().unwrap()
+    }
+
+    /// Valor atual de `r` lido no ponto `a` (`--native-sig`): parâmetro se ainda é o da entrada.
+    fn rval(&self, a: u64, r: usize) -> String {
+        let p = self.nat.as_ref().unwrap();
+        if p.e_in.get(&a).copied().unwrap_or(0) & native::bit(r) != 0
+            && let Some(n) = p.pnames.get(&r)
+        {
+            return n.clone();
+        }
+        native::NAMES[r].to_string()
+    }
+
+    fn data_stmts_inner(&mut self, a: u64) -> Result<Vec<String>> {
         if self.folded.contains(&a) {
             if self.pending.is_some() {
                 return Ok(vec![]);
@@ -986,6 +1201,127 @@ impl<'a> TEm<'a> {
 
     fn push_variant(&self) -> &'static str {
         if self.relax().0 { "" } else { "_tso" }
+    }
+
+    /// `--native-sig`: `call` com argumentos posicionais (caller-saved escritos desde o último
+    /// `call` vão para o `ctx`), resultado em `rax` (se vivo) e recarga dos demais caller-saved
+    /// lidos depois.
+    fn native_call(&mut self, a: u64) -> Result<Vec<String>> {
+        use native::{ARGS, CALLER, NAMES, R10, R11, RAX, bit};
+        let ins = &self.cfg.insns[&a];
+        let flow = self.cfg.flow[&a].clone();
+        let ret = self.prog.image_offset(ins.next_ip());
+        let sfx = self.push_variant();
+        let p = self.nat.as_ref().unwrap();
+        let dirty = p.dirty_in.get(&a).copied().unwrap_or(0) & CALLER;
+        let ein = p.e_in.get(&a).copied().unwrap_or(0);
+        let live = p.live_out.get(&a).copied().unwrap_or(0);
+        let fold = p.vfold.get(&a).copied();
+        let filler = |r: usize| -> String {
+            if dirty & bit(r) != 0 {
+                NAMES[r].to_string()
+            } else if ein & p.live_entry & bit(r) != 0 {
+                p.pnames.get(&r).cloned().unwrap_or_else(|| NAMES[r].to_string())
+            } else {
+                format!("ctx->{}", NAMES[r])
+            }
+        };
+        let mut k: Option<usize> = None;
+        for (i, r) in ARGS.iter().enumerate() {
+            if dirty & bit(*r) != 0 {
+                k = Some(i);
+            }
+        }
+        if fold.is_some() && k.is_none() {
+            k = Some(0);
+        }
+        let args: Vec<String> = match k {
+            Some(k) => ARGS[..=k].iter().map(|r| filler(*r)).collect(),
+            None => vec![],
+        };
+        let mut v = Vec::new();
+        for r in [RAX, R10, R11] {
+            if dirty & bit(r) != 0 && !(fold.is_some() && r == RAX) {
+                v.push(format!("ctx->{0} = {0};", NAMES[r]));
+                self.st.native_syncs += 1;
+            }
+        }
+        self.st.native_call_sites += 1;
+        self.st.native_call_args += args.len();
+        let argstr: String = args.iter().map(|x| format!(", {x}")).collect();
+        let call = match flow {
+            Flow::Call { target, .. } => {
+                let f = match target {
+                    Dest::Func(f) => f,
+                    Dest::Stub(s) => match self.em.stub_target(s)? {
+                        StubCall::Func(f) => f,
+                        StubCall::Addr(e) => match e.strip_suffix(" */").and_then(|x| x.split_once(" /* ")) {
+                            Some((img, symb)) if img.starts_with("sc_img(") => {
+                                self.st.calls_indirect += 1;
+                                let line = format!("sc::icall{sfx}(ctx, {img}, 0x{ret:x}ull{argstr}); // {symb}");
+                                return Ok(self.native_call_tail(a, v, line, live, &flow));
+                            }
+                            _ => bail!("stub sem alvo estático"),
+                        },
+                    },
+                    Dest::Local(_) => bail!("call local"),
+                };
+                self.em.callees.insert(f);
+                self.st.calls_direct += 1;
+                format!("sc::call{sfx}(ctx, {}, 0x{ret:x}ull{argstr}); // {}", fn_symbol(f), self.callee_name(f))
+            }
+            Flow::CallIndirect => {
+                if self.em.opts.trace_vcall {
+                    bail!("--trace-vcall");
+                }
+                if let Some((_, o, disp)) = fold {
+                    let obj = self.rval(a, o);
+                    let obj = if disp == 0 { obj } else { format!("{obj} + 0x{disp:x}ull") };
+                    let slot = ins.memory_displacement64();
+                    self.st.calls_vcall += 1;
+                    self.st.native_vfold += 1;
+                    format!("sc::vcall{sfx}(ctx, {obj}, 0x{slot:x}ull, 0x{ret:x}ull{argstr}); // {}", self.vcall_comment(a, slot))
+                } else {
+                    let mut cx = self.cx(ins, 0);
+                    let t = self.em.indirect_target(&mut cx)?;
+                    let Some(t) = subst_ea(&cx.out, &t) else { bail!("alvo indireto com temporários") };
+                    let (t, g, _) = simplify::field_sugar(&simplify::cleanup(&t));
+                    self.st.field_get += g;
+                    let vform = ins.op_kind(0) == OpKind::Memory && !ins.is_ip_rel_memory_operand() && ins.memory_index() == Register::None;
+                    if let Some((img, symb)) = t.strip_suffix(" */").and_then(|x| x.split_once(" /* "))
+                        && img.starts_with("sc_img(")
+                    {
+                        self.st.calls_indirect += 1;
+                        format!("sc::icall{sfx}(ctx, {img}, 0x{ret:x}ull{argstr}); // {symb}")
+                    } else {
+                        let t = self.fin1(a, t);
+                        let cmt = if vform {
+                            self.st.calls_vcall += 1;
+                            format!(" // {}", self.vcall_comment(a, ins.memory_displacement64()))
+                        } else {
+                            self.st.calls_indirect += 1;
+                            String::new()
+                        };
+                        format!("sc::icall{sfx}(ctx, {t}, 0x{ret:x}ull{argstr});{cmt}")
+                    }
+                }
+            }
+            _ => bail!("native_call em instrução que não é call"),
+        };
+        Ok(self.native_call_tail(a, v, call, live, &flow))
+    }
+
+    fn native_call_tail(&mut self, a: u64, mut v: Vec<String>, call: String, live: native::Regs, flow: &Flow) -> Vec<String> {
+        use native::{CALLER, NAMES, RAX, bit};
+        v.push(if live & bit(RAX) != 0 { format!("rax = {call}") } else { call });
+        for r in native::regs_iter(live & CALLER & !bit(RAX)) {
+            v.push(format!("{0} = ctx->{0};", NAMES[r]));
+            self.st.native_reloads += 1;
+        }
+        if matches!(flow, Flow::Call { returns: false, .. }) {
+            v.push(format!("sc_trap_noreturn(ctx, 0x{a:x}ull);"));
+        }
+        v
     }
 
     /// Statements de um `call` (direto, import, indireto/vcall), com `try`/`catch` D7.
@@ -1102,6 +1438,7 @@ impl<'a> TEm<'a> {
 
     fn insn_stmts(&mut self, a: u64) -> Result<Vec<String>> {
         match self.cfg.flow[&a] {
+            Flow::Call { .. } | Flow::CallIndirect if self.nat.is_some() => self.native_call(a),
             Flow::Call { .. } | Flow::CallIndirect => self.call_stmts(a),
             _ => self.data_stmts(a),
         }
@@ -1197,6 +1534,7 @@ impl<'a> TEm<'a> {
                         } else {
                             self.st.folded_setcc += 1;
                         }
+                        let t = self.fin1(a, t);
                         self.cc_pending.insert(q, t);
                         continue;
                     }
@@ -1206,7 +1544,7 @@ impl<'a> TEm<'a> {
                     && let Some(&next) = b.insns.get(k + 1)
                     && let Flow::Jcc { cc, .. } = cfg.flow[&next]
                 {
-                    self.pending = self.fold_cond(a, cc, true);
+                    self.pending = self.fold_cond(a, cc, true).map(|(t, f)| (self.fin1(a, t), self.fin1(a, f)));
                     if self.pending.is_none() {
                         self.folded.remove(&a);
                     }
@@ -1229,7 +1567,7 @@ impl<'a> TEm<'a> {
                                 // aplicado: `!(zf || sf != of)` → `!zf && sf == of`), mesmas flags
                                 let nf = cx.cond(inverse_cc(cc))?;
                                 self.em.flags_used |= cx.flags_read;
-                                (c, nf)
+                                (self.fin1(a, c), self.fin1(a, nf))
                             }
                         };
                         let taken = self.dest_tgt(target, &idx)?;
@@ -1239,6 +1577,23 @@ impl<'a> TEm<'a> {
                     }
                     Flow::Jmp { target } => Term::Goto(self.dest_tgt(target, &idx)?),
                     Flow::Switch => self.switch_term(a, &idx)?,
+                    Flow::Ret if self.nat.is_some() => {
+                        let p = self.nat.as_ref().unwrap();
+                        let (extra, rr) = (p.ret_sync.get(&a).copied().unwrap_or(0), p.returns_rax);
+                        for r in native::regs_iter(extra) {
+                            exit.push(format!("ctx->{} = {};", native::NAMES[r], self.rval(a, r)));
+                        }
+                        let (ty, _) = native::ret_ty(p);
+                        let rv = self.rval(a, native::RAX);
+                        exit.push(if !rr {
+                            "return;".to_string()
+                        } else if ty == "uint64_t" {
+                            format!("return {rv};")
+                        } else {
+                            format!("return static_cast<{ty}>({rv});")
+                        });
+                        Term::Exit
+                    }
                     Flow::Ret => {
                         let extra = if ins.op_count() == 1 { ins.immediate(0) as u16 as u64 } else { 0 };
                         exit.push(if extra == 0 { "return sc::ret(ctx);".to_string() } else { format!("return sc::ret(ctx, {});", 8 + extra) });
@@ -1288,6 +1643,9 @@ impl<'a> TEm<'a> {
             let (g, sv) = group_pushpop(&mut stmts);
             self.st.pushpop_groups += g;
             self.st.pushpop_lines_saved += sv;
+            if self.nat.is_some() {
+                self.st.native_inlined_args += native::inline_call_args(&mut stmts);
+            }
             blocks.push(BlockInfo { start: b.start, stmts, exit, term, ninsns: n, has_call, eh_succs });
         }
         let landing_pads = cfg.landing_pads.iter().filter_map(|lp| idx.get(lp).copied()).collect();
@@ -1319,17 +1677,33 @@ impl<'a> TEm<'a> {
         for (k, d) in cases {
             cs.push((k, self.dest_tgt(d, idx)?));
         }
+        let sel = self.fin1(a, sel);
+        let prelude = self.fin(a, prelude);
         let default = format!("sc_trap_invalid_switch(ctx, 0x{a:x}ull, {sel});");
         Ok(Term::Switch { prelude, sel, cases: cs, default })
     }
 }
 
-fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) -> Result<(LiftedFn, TypedStats, Offsets)> {
+fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx, native_mode: bool) -> Result<(LiftedFn, TypedStats, Offsets)> {
     let (em, has_setjmp) = lemit::setup_emitter(prog, cfg, opts)?;
     if has_setjmp {
         bail!("setjmp (D6)");
     }
-    let mut t = TEm { em, prog, cfg, tcx, selfi: None, folded: BTreeSet::new(), pending: None, cc_fold: BTreeMap::new(), cc_pending: BTreeMap::new(), jt_tgt: BTreeSet::new(), st: TypedStats::default() };
+    let mut t = TEm {
+        em,
+        prog,
+        cfg,
+        tcx,
+        selfi: None,
+        folded: BTreeSet::new(),
+        pending: None,
+        cc_fold: BTreeMap::new(),
+        cc_pending: BTreeMap::new(),
+        jt_tgt: BTreeSet::new(),
+        st: TypedStats::default(),
+        nat: None,
+        leftover: 0,
+    };
     if let Some(ann) = &tcx.ann
         && let Some(m) = ann.methods.get(&cfg.entry)
         && (m.kind == "certain" || m.kind == "inferred")
@@ -1337,6 +1711,15 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) 
     {
         let reg = if m.sret { Register::RSI } else { Register::RDI };
         t.selfi = Some(SelfInfo { class: m.class, reg, this_at: annotate::this_regs(cfg, reg) });
+    }
+    if native_mode {
+        let self_reg = t.selfi.as_ref().and_then(|s| native::idx(s.reg));
+        let pnames = native::param_names(tcx.ann.as_deref(), cfg.entry, self_reg);
+        let dflt = native::NativeGlobal::default();
+        let glob = tcx.native.as_deref().unwrap_or(&dflt);
+        let em = &t.em;
+        let plan = native::plan(prog, cfg, &|a| em.emit_flags(a), glob, pnames)?;
+        t.nat = Some(plan);
     }
     t.compute_folds();
     let graph = t.build_graph()?;
@@ -1363,6 +1746,9 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) 
     }
     if eh_struct && lines.iter().any(|l| lemit::EH_REGS.iter().any(|r| l.contains(&format!("sc_eh_{r}")))) {
         bail!("snapshot D7 sc_eh_* fora do formato esperado");
+    }
+    if t.nat.is_some() {
+        return native_finish(t, lines, eh_struct);
     }
     // Passo 5.3: `ctx->rax` → `rax` (referência `uint64_t &rax = ctx->rax;` declarada no topo)
     let mut regs: Vec<&'static str> = if tcx.alias_regs { alias_regs(&mut lines) } else { vec![] };
@@ -1457,6 +1843,268 @@ fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) 
         let _ = writeln!(head, "// [5.1] assinatura: {}", comment(sig));
     }
     let code = head + &code;
+    let st = t.st;
+    let lifted = lemit::finish(t.em, code, entry_live);
+    Ok((lifted, st, offsets))
+}
+
+/// Passo 5.2b: montagem da função nativa (`static`) + adaptador `extern "C" sc_fn_<hex>`.
+fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<(LiftedFn, TypedStats, Offsets)> {
+    use native::{NAMES, PARAM_ORDER, RSP, bit};
+    if eh_struct {
+        bail!("D7 (snapshot)");
+    }
+    let tcx = t.tcx;
+    let cfg = t.cfg;
+    let p = t.nat.take().unwrap();
+    let gpr: Vec<&str> = NAMES.iter().copied().filter(|n| *n != "rsp").collect();
+    t.st.native_ret_fwd += native::forward_returns(&mut lines);
+    let removed = native::dse(&mut lines, &gpr);
+    t.st.native_dse += removed.len();
+    t.st.native_self_cmp += native::fold_self_compare(&mut lines);
+    // `ctx->xmm[N]` → `xmmN` (referência ao mesmo campo do `CpuCtx`)
+    let mut xmm = BTreeSet::new();
+    for l in lines.iter_mut() {
+        if !l.contains("ctx->xmm[") {
+            continue;
+        }
+        let (code, cmt) = match l.find("//") {
+            Some(k) => l.split_at(k),
+            None => (l.as_str(), ""),
+        };
+        let mut o = String::with_capacity(code.len());
+        let mut rest = code;
+        while let Some(k) = rest.find("ctx->xmm[") {
+            let after = &rest[k + 9..];
+            let n: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !n.is_empty() && after[n.len()..].starts_with(']') {
+                o.push_str(&rest[..k]);
+                o.push_str(&format!("xmm{n}"));
+                xmm.insert(n.parse::<u32>().unwrap_or(0));
+                rest = &after[n.len() + 1..];
+            } else {
+                o.push_str(&rest[..k + 9]);
+                rest = after;
+            }
+        }
+        o.push_str(rest);
+        o.push_str(cmt);
+        *l = o;
+    }
+    let mut body = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+    for l in &lines {
+        body.push_str(l);
+        body.push('\n');
+    }
+    let toks = simplify::tokenize(&body);
+    let has = |n: &str| toks.iter().any(|k| matches!(k, simplify::Tok::Ident(x) if x == n));
+    let code_only: String = lines.iter().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+    for bad in ["sc_push", "sc_pop", "sc::push", "sc::pop", "sc::ret(", "sc::EhSnap", "ctx->rsp", "ctx->rbp", "sc_eh_"] {
+        if code_only.contains(bad) {
+            bail!("sobrou {bad} no corpo nativo");
+        }
+    }
+    if has("rsp") || (p.fp && has("rbp")) {
+        bail!("sobrou rsp/rbp no corpo nativo");
+    }
+    let self_reg = t.selfi.as_ref().and_then(|s| native::idx(s.reg));
+    if has("self") && self_reg.is_none() {
+        bail!("self sem this provado");
+    }
+    let need_init_set = (p.mixed | t.leftover) & p.live_entry;
+    let mut params: Vec<(usize, String)> = Vec::new();
+    let mut zero: Vec<&str> = Vec::new();
+    let mut init: Vec<String> = Vec::new();
+    for &r in PARAM_ORDER.iter() {
+        let n = NAMES[r];
+        let local_used = has(n);
+        let live = p.live_entry & bit(r) != 0;
+        match p.pnames.get(&r) {
+            Some(pn) => {
+                let need_init = live && local_used && need_init_set & bit(r) != 0;
+                if has(pn) || need_init {
+                    params.push((r, pn.clone()));
+                }
+                if local_used {
+                    if need_init {
+                        init.push(format!("uint64_t {n} = {pn}; // {n} começa com o valor do parâmetro"));
+                        t.st.native_mixed += 1;
+                    } else {
+                        zero.push(n);
+                    }
+                }
+            }
+            None => {
+                if local_used {
+                    if live {
+                        params.push((r, n.to_string()));
+                    } else {
+                        zero.push(n);
+                    }
+                }
+            }
+        }
+    }
+    if has("rbp") && !params.iter().any(|x| x.0 == native::RBP) && !zero.contains(&"rbp") {
+        zero.push("rbp");
+    }
+    let _ = RSP;
+    // Declarações: jump tables, offsets, xmm, locais.
+    let mut extra = Vec::new();
+    for s in &t.jt_tgt {
+        extra.push(format!("uint64_t jt_tgt_{s:x} = 0; // alvo (offset de imagem) da jump table em 0x{s:x}"));
+    }
+    let mut offsets = Offsets::new();
+    if let Some(si) = &t.selfi {
+        let ann = tcx.ann.as_ref().unwrap();
+        let class = &ann.classes[si.class];
+        let names: BTreeMap<&str, i64> = tcx.fields[si.class].iter().map(|(o, n)| (n.as_str(), *o)).collect();
+        let mut used: BTreeMap<String, i64> = BTreeMap::new();
+        for k in &toks {
+            if let simplify::Tok::Ident(n) = k
+                && let Some(f) = n.strip_prefix("off::")
+            {
+                let Some(&o) = names.get(f) else { bail!("off::{f} sem campo") };
+                used.insert(f.to_string(), o);
+                if !f.starts_with("m_0x") {
+                    t.st.field_off_named += 1;
+                } else {
+                    t.st.field_off_m0x += 1;
+                }
+            }
+        }
+        if !used.is_empty() {
+            let ns = tcx.ns[si.class].clone();
+            extra.push(format!("namespace off = sc_off::{ns};"));
+            offsets.insert(ns, (class.name.clone(), used));
+        }
+        if has("self") {
+            t.st.self_fns = 1;
+        }
+    }
+    for n in &xmm {
+        extra.push(format!("ScXmm &xmm{n} = ctx->xmm[{n}];"));
+    }
+    if !zero.is_empty() {
+        let d: Vec<String> = zero.iter().map(|r| format!("{r} = 0")).collect();
+        extra.push(format!("uint64_t {}; // registradores guest como locais C++", d.join(", ")));
+    }
+    extra.extend(init);
+    let (code, entry_live) = lemit::render_fn(&t.em, false, &extra, &body)?;
+    let sym = fn_symbol(cfg.entry);
+    let sig_old = format!("extern \"C\" void {sym}(CpuCtx *ctx) {{\n");
+    let Some(k) = code.find(&sig_old) else { bail!("assinatura clássica fora do formato") };
+    let after = &code[k + sig_old.len()..];
+    let uses_ctx = simplify::tokenize(after).iter().any(|x| matches!(x, simplify::Tok::Ident(n) if n == "ctx"));
+    let name = tcx.native.as_ref().and_then(|g| g.names.get(&cfg.entry).cloned()).unwrap_or_else(|| format!("fn_{:x}", cfg.entry));
+    let (ret_ty, ret_mask) = native::ret_ty(&p);
+    let uses_sp = simplify::tokenize(after).iter().any(|x| matches!(x, simplify::Tok::Ident(n) if n == "sp"));
+    let mut ps: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    if uses_ctx {
+        ps.push("CpuCtx *ctx".into());
+        args.push("ctx".into());
+    }
+    if uses_sp {
+        ps.push("uint64_t sp".into());
+        args.push("sp".into());
+    }
+    for (r, n) in &params {
+        ps.push(format!("uint64_t {n}"));
+        args.push(format!("ctx->{}", NAMES[*r]));
+    }
+    let sig_new = format!("static {ret_ty} {name}({}) {{\n", ps.join(", "));
+    let mut out = String::with_capacity(code.len() + 256);
+    out.push_str(&code[..k]);
+    out.push_str(&sig_new);
+    out.push_str(after);
+    // adaptador de borda (mesmo símbolo do clássico)
+    let call = format!("{name}({})", args.join(", "));
+    let _ = writeln!(out, "extern \"C\" void {sym}(CpuCtx *ctx) {{");
+    let d = if p.has_calls { p.depth } else { 0 };
+    if uses_sp {
+        out.push_str("    const uint64_t sp = ctx->rsp; // rsp da entrada (frame: sp - K; endereço de retorno em sp)\n");
+    }
+    if d != 0 {
+        let _ = writeln!(out, "    ctx->rsp -= 0x{d:x}; // frame do original (prólogo eliminado): os chamados veem o mesmo rsp");
+    }
+    if p.returns_rax && ret_mask != !0 {
+        let keep = !ret_mask;
+        if ret_ty == "uint64_t" {
+            let _ = writeln!(out, "    ctx->rax = (ctx->rax & 0x{keep:x}ull) | ({call} & 0x{ret_mask:x}ull); // demais bits de rax: os da entrada");
+        } else {
+            let _ = writeln!(out, "    ctx->rax = (ctx->rax & ~0x{ret_mask:X}ull) | {call}; // demais bits de rax: os da entrada");
+        }
+    } else if p.returns_rax {
+        let _ = writeln!(out, "    ctx->rax = {call};");
+    } else {
+        let _ = writeln!(out, "    {call};");
+    }
+    if d != 0 {
+        let _ = writeln!(out, "    ctx->rsp += 0x{:x}; // frame + ret", d + 8);
+    } else {
+        out.push_str("    ctx->rsp += 8; // ret\n");
+    }
+    out.push_str("}\n");
+
+    // estatísticas
+    let s = &mut t.st;
+    if p.has_calls {
+        s.native_calls = 1;
+    } else if uses_ctx {
+        s.native_leaf_ctx = 1;
+    } else {
+        s.native_leaf_noctx = 1;
+    }
+    s.native_void = usize::from(!p.returns_rax);
+    s.native_params = params.len();
+    s.native_named_params = params.iter().filter(|(r, n)| n != NAMES[*r]).count();
+    let rets = cfg.flow.iter().filter(|(a, f)| matches!(f, Flow::Ret) && p.frame_ops.contains(a)).count();
+    s.native_frame_ops = p.frame_ops.len() - rets;
+    s.native_pushpop = p.pushes + p.pop_restore.len() + p.pop_junk.len();
+    let synced: native::Regs = p.ret_sync.values().fold(0, |a, x| a | x);
+    s.native_ret_extra = usize::from(synced != 0);
+    s.native_lines = out.lines().count();
+    s.native_frame_mem = usize::from(uses_sp);
+    s.native_ret_narrow = usize::from(p.returns_rax && ret_mask != !0);
+    let kind = if p.has_calls {
+        format!("com chamadas (frame 0x{d:x} no adaptador)")
+    } else if uses_ctx {
+        "folha (CpuCtx só para imagem/xmm/flags)".to_string()
+    } else {
+        "folha sem CpuCtx".to_string()
+    };
+    let mut head = String::new();
+    let _ = writeln!(
+        head,
+        "// [5.2b] --native-sig: {kind} | {} parâmetro(s) | prólogo/epílogo eliminados: {} instruções ({} push/pop) | retorno: {}{}",
+        params.len(),
+        s.native_frame_ops,
+        s.native_pushpop,
+        if p.returns_rax { if ret_mask == !0 { "rax".to_string() } else { format!("{ret_ty} em rax (resto preservado)") } } else { "void".to_string() },
+        if synced != 0 { format!(" + ctx->{}", native::names_of(synced)) } else { String::new() }
+    );
+    let _ = writeln!(
+        head,
+        "// [5.2] --typed: {} if ({} else, {} early return), {} for, {} while, {} do-while, {} switch, {} goto | {} cmp/test + {} ucomis dobrados{} | campos: {} get, {} set",
+        s.st.ifs,
+        s.st.elses,
+        s.st.early_returns,
+        s.st.fors,
+        s.st.whiles,
+        s.st.do_whiles,
+        s.st.switches,
+        s.st.gotos,
+        s.folded_int,
+        s.folded_fp,
+        if s.folded_setcc + s.folded_cmov > 0 { format!(" (+{} setcc, {} cmov)", s.folded_setcc, s.folded_cmov) } else { String::new() },
+        s.field_get,
+        s.field_set
+    );
+    if let Some(sig) = tcx.ann.as_ref().and_then(|a| a.sigs.get(&cfg.entry)) {
+        let _ = writeln!(head, "// [5.1] assinatura: {}", comment(sig));
+    }
+    let code = head + &out;
     let st = t.st;
     let lifted = lemit::finish(t.em, code, entry_live);
     Ok((lifted, st, offsets))
