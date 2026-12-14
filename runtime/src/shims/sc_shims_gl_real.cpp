@@ -1044,6 +1044,9 @@ bool sc_gl_real_create_window(const ScGlWindowConfig &cfg, ScGlWindow *out, std:
         return false;
     }
     *out = ScGlWindow{};
+    /* Desliga macOS Fullscreen Spaces para permitir fullscreen Direct-to-Display (bypass do
+     * WindowServer → mais FPS, troca instantânea e sem conflito com o botão verde do macOS). */
+    SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
     if (!SDL_WasInit(SDL_INIT_VIDEO) && !SDL_InitSubSystem(SDL_INIT_VIDEO)) return fail("SDL_InitSubSystem(VIDEO)");
     SDL_GL_ResetAttributes();
     if (cfg.core_profile) {

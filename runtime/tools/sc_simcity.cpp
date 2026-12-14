@@ -100,7 +100,8 @@ struct Options {
     std::string data_dir = "/Applications/SimCity.app/Contents/Resources/SimCityData";
     std::string user_data_dir = SC_SIMCITY_REPO_ROOT "/out/phase4/userdata";
     int width = 1280, height = 720;
-    bool hidden = false, silent_audio = false, no_audio = false, vsync = false, high_dpi = false;
+    bool hidden = false, silent_audio = false, no_audio = false, vsync = false;
+    int high_dpi = -1; /* -1 = auto (ativo em janela interativa; desligado em --hidden/--deterministic) */
     bool no_overlay = false, overlay_hidden = false, verbose = false, quiet = false, gl_check = false;
     std::string city;
     uint64_t max_frames = 0;
@@ -224,7 +225,8 @@ bool parse(int argc, char **argv, Options *o) {
         else if (a == "--silent-audio") o->silent_audio = true;
         else if (a == "--no-audio") o->no_audio = true;
         else if (a == "--vsync") o->vsync = true;
-        else if (a == "--high-dpi") o->high_dpi = true;
+        else if (a == "--high-dpi") o->high_dpi = 1;
+        else if (a == "--no-high-dpi") o->high_dpi = 0;
         else if (a == "--no-overlay") o->no_overlay = true;
         else if (a == "--overlay-hidden") o->overlay_hidden = true;
         else if (a == "--no-ultralight") o->no_ultralight = true;
@@ -489,7 +491,7 @@ int main(int argc, char **argv) {
     mc.height = o.height;
     mc.hidden = o.hidden;
     mc.vsync = o.vsync;
-    mc.high_dpi = o.high_dpi;
+    mc.high_dpi = (o.high_dpi >= 0) ? (o.high_dpi != 0) : (!o.hidden && !o.deterministic);
     mc.overlay = !o.no_overlay;
     mc.overlay_visible = !o.overlay_hidden;
 #if defined(SC_HAVE_ULTRALIGHT)
