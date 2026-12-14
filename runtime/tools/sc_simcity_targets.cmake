@@ -52,7 +52,7 @@ target_compile_options(sc_manual_window PRIVATE ${SC_SIMCITY_COPTS})
 target_link_libraries(sc_manual_window PUBLIC sc_runtime sc_shims_gl_real sc_ui_overlay)
 
 # ---- Ultralight 1.4 (opcional; só sc_simcity) ----
-option(SC_WITH_ULTRALIGHT "sc_simcity: UI HTML original via Ultralight (se o SDK existir)" ON)
+option(SC_WITH_ULTRALIGHT "Enable proprietary Ultralight HTML UI backend (SDK proprietário, opcional; padrão OFF)" OFF)
 set(SC_ULTRALIGHT_SDK "" CACHE PATH "SDK do Ultralight 1.4 arm64 (include/, bin/, resources/)")
 set(_sc_ul_sdk "")
 if(SC_WITH_ULTRALIGHT)

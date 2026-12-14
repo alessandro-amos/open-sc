@@ -100,6 +100,30 @@ sc_add_eh_setjmp_variant(test_eh_setjmp_ubsan
   COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
   LOPTS -fsanitize=undefined)
 
+# ---- Fase 5 (auditoria P0-6/P1-6): fronteira FFI (sc_ffi_catch_guest), corpus SCSHREC1 e shadow
+# execution (sc_shadow). Normal e UBSan, recompilando o runtime inteiro com as flags.
+add_library(sc_shadow STATIC src/sc_shadow.cpp)
+target_include_directories(sc_shadow PUBLIC include)
+target_link_libraries(sc_shadow PUBLIC sc_runtime)
+target_compile_options(sc_shadow PRIVATE ${SC_CXX_FLAGS} -Wpedantic)
+function(sc_add_shadow_variant name)
+  cmake_parse_arguments(V "" "" "COPTS;LOPTS" ${ARGN})
+  add_executable(${name} tests/test_shadow.cpp src/sc_shadow.cpp ${SC_RT_ALL_SOURCES})
+  target_include_directories(${name} PRIVATE include src)
+  target_compile_options(${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${SC_CXX_FLAGS};${V_COPTS}>")
+  set_source_files_properties(tests/test_shadow.cpp src/sc_shadow.cpp TARGET_DIRECTORY ${name} PROPERTIES COMPILE_OPTIONS -Wpedantic)
+  target_link_options(${name} PRIVATE ${V_LOPTS})
+  target_compile_definitions(${name} PRIVATE
+    SC_TEST_BINARY_PATH="${SC_BINARY_PATH}"
+    SC_TEST_FIXUPS_PATH="${SC_FIXUPS_PATH}")
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES LABELS shadow TIMEOUT 300)
+endfunction()
+sc_add_shadow_variant(test_shadow COPTS -O2 -DSC_TSO=1)
+sc_add_shadow_variant(test_shadow_ubsan
+  COPTS -O1 -fsanitize=undefined -fno-sanitize-recover=all -DSC_TSO=1
+  LOPTS -fsanitize=undefined)
+
 # ---- Fase 3, Etapa 3: shims do sistema (libSystem.B.dylib, libc++.1.dylib, imports de dado, D9) ----
 # Mesmo fonte em arm64 (sc-runtime) e x86_64 (sc-oracle). Os .cpp de shims compilam com -Wpedantic.
 set(SC_SHIMS_SOURCES
@@ -326,9 +350,45 @@ elseif(SC_POC20_X86_64)
   set_tests_properties(sc_rcp_rsqrt_verify_runtime PROPERTIES LABELS rcp_rsqrt TIMEOUT 7200)
 endif()
 
+# ---- Fase 5 (verificação): cobertura de funções SEM TSan (SC_COV=ON; P2-1 da auditoria adversária) --------
+#   cmake -S runtime -B out/build-cov -DCMAKE_OSX_ARCHITECTURES=arm64 -DSC_COV=ON
+#   cmake --build out/build-cov --target sc_headless sc_simcity
+#   SC_COV_OUT=cov.txt out/build-cov/sc_headless --stage ecogame …   →   runtime/tools/sc_cov_report.py
+# A variante recompila src/recomp inteiro como o alvo `sc_recomp_game` (os .cmake de sc_headless/sc_simcity
+# preferem esse alvo à libsc_recomp_game.a de out/phase3/recomp-build), com as flags do código gerado (D2) +
+# -fsanitize-coverage=func,trace-pc-guard,pc-table (um guard na entrada de cada função) e
+# -fno-inline-functions (as nativas `static` do --native-sig não são `inline`: cada função guest mantém o
+# próprio guard; os helpers `inline` do runtime continuam inline). sc_cov.cpp (sem cobertura) faz a contagem.
+add_library(sc_cov STATIC src/sc_cov.cpp)
+target_include_directories(sc_cov PUBLIC include)
+target_compile_options(sc_cov PRIVATE -O2 ${SC_CXX_FLAGS})
+option(SC_COV "Variante de cobertura de funções (src/recomp com -fsanitize-coverage, sem TSan)" OFF)
+if(SC_COV)
+  if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+    message(FATAL_ERROR "SC_COV=ON só faz sentido no build arm64 (código levantado)")
+  endif()
+  file(GLOB_RECURSE SC_COV_RECOMP_SOURCES CONFIGURE_DEPENDS "${SC_REPO_ROOT}/src/recomp/*.cpp")
+  list(LENGTH SC_COV_RECOMP_SOURCES _sc_cov_n)
+  message(STATUS "SC_COV: ${_sc_cov_n} fontes de src/recomp instrumentadas")
+  add_library(sc_recomp_game STATIC ${SC_COV_RECOMP_SOURCES})
+  target_include_directories(sc_recomp_game PRIVATE include)
+  target_compile_options(sc_recomp_game PRIVATE -O2 -g0 -DSC_TSO=1 -Wpedantic ${SC_CXX_FLAGS}
+    -fsanitize-coverage=func,trace-pc-guard,pc-table -fno-inline-functions)
+endif()
+
 include(tools/sc_headless_targets.cmake)
 include(tools/sc_gl_real_targets.cmake)
 include(tools/sc_audio_sdl3_targets.cmake)
 include(tools/sc_ui_overlay_targets.cmake)
 include(tools/sc_simcity_targets.cmake)
 include(tools/sc_diff_fn_targets.cmake)
+
+if(SC_COV)
+  # pc → símbolo → objeto: o link map (-Wl,-map) é o que runtime/tools/sc_cov_report.py usa.
+  foreach(_t sc_headless sc_simcity)
+    if(TARGET ${_t})
+      target_link_libraries(${_t} PRIVATE sc_cov)
+      target_link_options(${_t} PRIVATE "-Wl,-map,${CMAKE_BINARY_DIR}/${_t}.map")
+    endif()
+  endforeach()
+endif()

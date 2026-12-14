@@ -1,7 +1,11 @@
 // sc_diff_fn.cpp — Fase 5: harness diferencial por função (ver runtime/include/sc_diff_fn.h).
 #include "sc_diff_fn.h"
 
+#include <mach-o/fat.h>
+#include <mach-o/loader.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -62,7 +66,183 @@ uint64_t &gpr_arg(CpuCtx &c, unsigned i) {
 ScDiffEnv *g_env = nullptr;
 ScCallRecorder *g_rec = nullptr;
 
+/* ---- H1: tratador de SIGBUS/SIGSEGV do vigia de __DATA (encadeia os anteriores) ---- */
+ScImageWatch *g_watch = nullptr;
+struct sigaction g_old_bus, g_old_segv;
+bool g_handlers_installed = false;
+
+void watch_handler(int sig, siginfo_t *si, void *uc) {
+    if (g_watch && si && g_watch->on_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+    const struct sigaction &old = sig == SIGBUS ? g_old_bus : g_old_segv;
+    if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) {
+        old.sa_sigaction(sig, si, uc);
+        return;
+    }
+    if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) {
+        old.sa_handler(sig);
+        return;
+    }
+    /* sem tratador anterior: ação padrão na re-execução da instrução */
+    struct sigaction dfl;
+    std::memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);
+}
+
+bool install_watch_handlers(std::string *err) {
+    if (g_handlers_installed) return true;
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = watch_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    if (sigaction(SIGBUS, &sa, &g_old_bus) != 0 || sigaction(SIGSEGV, &sa, &g_old_segv) != 0)
+        return set_err(err, "sigaction(SIGBUS/SIGSEGV) falhou");
+    g_handlers_installed = true;
+    return true;
+}
+
+void uninstall_watch_handlers() {
+    if (!g_handlers_installed) return;
+    sigaction(SIGBUS, &g_old_bus, nullptr);
+    sigaction(SIGSEGV, &g_old_segv, nullptr);
+    g_handlers_installed = false;
+}
+
+/* Seções graváveis (segmentos com initprot & VM_PROT_WRITE) do Mach-O x86_64 (fino ou fat). */
+bool read_writable_sections(const char *path, std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> *secs,
+                            uint64_t *seg_lo, uint64_t *seg_hi) {
+    FILE *f = std::fopen(path, "rb");
+    if (!f) return false;
+    std::vector<uint8_t> buf(1 << 16);
+    const size_t n = std::fread(buf.data(), 1, buf.size(), f);
+    uint64_t off = 0;
+    uint32_t magic = 0;
+    if (n >= 8) std::memcpy(&magic, buf.data(), 4);
+    if (magic == FAT_CIGAM || magic == FAT_MAGIC) { /* fat: procura a fatia x86_64 (big-endian) */
+        auto be32 = [&](size_t o) { return uint32_t(buf[o]) << 24 | uint32_t(buf[o + 1]) << 16 | uint32_t(buf[o + 2]) << 8 | buf[o + 3]; };
+        const uint32_t na = be32(4);
+        for (uint32_t i = 0; i < na && 8 + 20 * (i + 1) <= n; ++i)
+            if (be32(8 + 20 * i) == uint32_t(CPU_TYPE_X86_64)) off = be32(8 + 20 * i + 8);
+        if (!off) {
+            std::fclose(f);
+            return false;
+        }
+        std::fseek(f, long(off), SEEK_SET);
+        const size_t m = std::fread(buf.data(), 1, buf.size(), f);
+        buf.resize(m);
+    } else {
+        buf.resize(n);
+    }
+    std::fclose(f);
+    if (buf.size() < sizeof(mach_header_64)) return false;
+    mach_header_64 h;
+    std::memcpy(&h, buf.data(), sizeof h);
+    if (h.magic != MH_MAGIC_64) return false;
+    size_t p = sizeof h;
+    bool found = false;
+    for (uint32_t c = 0; c < h.ncmds && p + sizeof(load_command) <= buf.size(); ++c) {
+        load_command lc;
+        std::memcpy(&lc, buf.data() + p, sizeof lc);
+        if (lc.cmdsize < sizeof lc || p + lc.cmdsize > buf.size()) return false;
+        if (lc.cmd == LC_SEGMENT_64) {
+            segment_command_64 sg;
+            std::memcpy(&sg, buf.data() + p, sizeof sg);
+            if ((sg.initprot & VM_PROT_WRITE) && sg.vmsize) {
+                if (!found) {
+                    *seg_lo = sg.vmaddr;
+                    *seg_hi = sg.vmaddr + sg.vmsize;
+                    found = true;
+                }
+                for (uint32_t k = 0; k < sg.nsects; ++k) {
+                    section_64 se;
+                    const size_t so = p + sizeof sg + k * sizeof se;
+                    if (so + sizeof se > buf.size()) break;
+                    std::memcpy(&se, buf.data() + so, sizeof se);
+                    char nm[17] = {};
+                    std::memcpy(nm, se.sectname, 16);
+                    secs->push_back({nm, {se.addr, se.addr + se.size}});
+                }
+            }
+        }
+        p += lc.cmdsize;
+    }
+    return found;
+}
+
 } // namespace
+
+/* ================================================================================================
+ * H1: ScImageWatch
+ * ================================================================================================ */
+
+bool ScImageWatch::init(uint64_t lo, uint64_t hi, std::string *err) {
+    const uint64_t pg = uint64_t(::getpagesize());
+    const uint64_t a = (lo + pg - 1) & ~(pg - 1), b = hi & ~(pg - 1); /* só páginas inteiras da faixa */
+    if (b <= a) return set_err(err, "ScImageWatch: faixa vazia");
+    lo_ = a;
+    hi_ = b;
+    page_ = pg;
+    npages_ = size_t((b - a) / pg);
+    mark_.assign(npages_, 0);
+    dirty_list_.assign(npages_, 0);
+    ndirty_ = 0;
+    armed_ = false;
+    return true;
+}
+
+void ScImageWatch::arm() {
+    for (size_t i = 0; i < ndirty_; ++i) mark_[dirty_list_[i]] = 0;
+    ndirty_ = 0;
+    if (::mprotect(reinterpret_cast<void *>(lo_), hi_ - lo_, PROT_READ) != 0) {
+        std::fprintf(stderr, "sc_diff_fn: mprotect(PROT_READ) de __DATA falhou\n");
+        std::abort();
+    }
+    armed_ = true;
+}
+
+void ScImageWatch::disarm() {
+    armed_ = false;
+    if (::mprotect(reinterpret_cast<void *>(lo_), hi_ - lo_, PROT_READ | PROT_WRITE) != 0) {
+        std::fprintf(stderr, "sc_diff_fn: mprotect(PROT_READ|PROT_WRITE) de __DATA falhou\n");
+        std::abort();
+    }
+}
+
+bool ScImageWatch::on_fault(uint64_t addr) {
+    if (!armed_ || addr < lo_ || addr >= hi_) return false;
+    const size_t p = size_t((addr - lo_) / page_);
+    if (!mark_[p]) {
+        mark_[p] = 1;
+        const size_t k = ndirty_;
+        dirty_list_[k] = uint32_t(p);
+        ndirty_ = k + 1;
+    }
+    ::mprotect(reinterpret_cast<void *>(page_addr(uint32_t(p))), page_, PROT_READ | PROT_WRITE);
+    return true;
+}
+
+const char *sc_alloc_kind_name(ScAllocKind k) {
+    switch (k) {
+    case ScAllocKind::Malloc: return "malloc";
+    case ScAllocKind::Calloc: return "calloc";
+    case ScAllocKind::Realloc: return "realloc";
+    case ScAllocKind::Free: return "free";
+    case ScAllocKind::BadFree: return "free(inválido)";
+    }
+    return "?";
+}
+
+const char *sc_xmm_policy_name(ScXmmPolicy p) {
+    switch (p) {
+    case ScXmmPolicy::Unspecified: return "não declarada";
+    case ScXmmPolicy::Scratch: return "Scratch";
+    case ScXmmPolicy::Masked: return "Masked";
+    case ScXmmPolicy::Strict: return "Strict";
+    }
+    return "?";
+}
 
 /* ================================================================================================
  * ScDiffArena
@@ -721,14 +901,21 @@ void ret_shim(CpuCtx *c, uint64_t rax) {
     c->rax = rax;
     c->rsp += 8;
 }
-uint64_t guest_alloc(ScDiffArena &a, uint64_t n, uint8_t fill) {
+uint64_t guest_alloc(ScDiffArena &a, uint64_t n, uint8_t fill, ScAllocKind kind = ScAllocKind::Malloc, int64_t old_block = -1) {
     const uint64_t p = a.alloc(n, 16, nullptr, true);
     ScDiffEnv::SideState &st = active_state();
+    ScAllocEvent ev;
+    ev.kind = kind;
+    ev.size = n;
+    ev.old_block = old_block;
     if (!p) {
         ++st.alloc_failures;
+        st.allocs.push_back(ev);
         return 0;
     }
     ++st.mallocs;
+    ev.block = int64_t(a.block_count()) - 1;
+    st.allocs.push_back(ev);
     std::memset(reinterpret_cast<void *>(p), fill, n);
     return p;
 }
@@ -743,15 +930,25 @@ void d_calloc(CpuCtx *c) {
     if (!a) return g_orig_calloc(c);
     uint64_t n = 0;
     if (__builtin_mul_overflow(c->rdi, c->rsi, &n)) return ret_shim(c, 0);
-    ret_shim(c, guest_alloc(*a, n, 0));
+    ret_shim(c, guest_alloc(*a, n, 0, ScAllocKind::Calloc));
 }
 void d_free(CpuCtx *c) {
     ScDiffArena *a = active_arena();
     const uint64_t p = c->rdi;
     if (!a || (p && !a->contains(p))) return g_orig_free(c);
     if (p) {
-        if (a->free_block(p)) ++active_state().frees;
-        else ++active_state().alloc_failures; /* free inválido/duplo: conta como violação de heap */
+        const int64_t bi = a->block_at(p);
+        ScAllocEvent ev;
+        ev.block = bi;
+        if (bi >= 0) ev.size = a->block(size_t(bi)).size;
+        if (a->free_block(p)) {
+            ++active_state().frees;
+            ev.kind = ScAllocKind::Free;
+        } else {
+            ++active_state().alloc_failures; /* free inválido/duplo: conta como violação de heap */
+            ev.kind = ScAllocKind::BadFree;
+        }
+        active_state().allocs.push_back(ev);
     }
     ret_shim(c, 0);
 }
@@ -759,14 +956,18 @@ void d_realloc(CpuCtx *c) {
     ScDiffArena *a = active_arena();
     const uint64_t p = c->rdi, n = c->rsi;
     if (!a || (p && !a->contains(p))) return g_orig_realloc(c);
-    if (!p) return ret_shim(c, guest_alloc(*a, n, ScDiffArena::kGuestMallocByte));
+    if (!p) return ret_shim(c, guest_alloc(*a, n, ScDiffArena::kGuestMallocByte, ScAllocKind::Realloc));
     const int64_t bi = a->block_at(p);
     if (bi < 0) {
         ++active_state().alloc_failures;
+        ScAllocEvent ev;
+        ev.kind = ScAllocKind::BadFree;
+        ev.size = n;
+        active_state().allocs.push_back(ev);
         return ret_shim(c, 0);
     }
     const uint64_t old = a->block(size_t(bi)).size;
-    const uint64_t q = guest_alloc(*a, n, ScDiffArena::kGuestMallocByte);
+    const uint64_t q = guest_alloc(*a, n, ScDiffArena::kGuestMallocByte, ScAllocKind::Realloc, bi);
     if (q) {
         std::memcpy(reinterpret_cast<void *>(q), reinterpret_cast<const void *>(p), std::min(old, n));
         a->free_block(p);
@@ -908,6 +1109,27 @@ std::unique_ptr<ScDiffEnv> ScDiffEnv::create(const ScDiffEnvOptions &o, std::str
             e->rt_->register_import(r.name, r.fn, &ignore); /* import ausente no binário: nada a desviar */
         }
     }
+    /* H1: seções graváveis da imagem (Mach-O) e vigia de escrita por página */
+    {
+        std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> secs;
+        uint64_t glo = 0, ghi = 0;
+        uint64_t lo, hi;
+        if (read_writable_sections(o.binary_path, &secs, &glo, &ghi)) {
+            for (auto &sc : secs) e->sections_.push_back({sc.first, e->loader_->guest_to_host(sc.second.first), e->loader_->guest_to_host(sc.second.second)});
+            lo = e->loader_->guest_to_host(glo);
+            hi = e->loader_->guest_to_host(ghi);
+        } else { /* fallback: tudo depois do __TEXT até o fim da imagem */
+            lo = e->loader_->text_segment_end_host();
+            hi = e->loader_->image_end_host();
+        }
+        lo = std::max(lo, e->loader_->text_segment_end_host());
+        hi = std::min(hi, e->loader_->image_end_host());
+        if (o.image_write_watch) {
+            if (!e->watch_.init(lo, hi, &m)) return set_err(err, m), nullptr;
+            if (!install_watch_handlers(&m)) return set_err(err, m), nullptr;
+            g_watch = &e->watch_;
+        }
+    }
     sc_shims_bind_thread(&e->bind_ctx_, e->stack_.get());
     g_env = e.get();
     g_rec = e->rec_.get();
@@ -915,10 +1137,21 @@ std::unique_ptr<ScDiffEnv> ScDiffEnv::create(const ScDiffEnvOptions &o, std::str
 }
 
 ScDiffEnv::~ScDiffEnv() {
+    if (watch_.ready() && watch_.armed()) watch_.disarm();
+    if (g_watch == &watch_) {
+        g_watch = nullptr;
+        uninstall_watch_handlers();
+    }
     if (g_env == this) {
         g_env = nullptr;
         g_rec = nullptr;
     }
+}
+
+std::string ScDiffEnv::describe_image(uint64_t a) const {
+    for (const ScImageSection &s : sections_)
+        if (a >= s.lo && a < s.hi) return s.name + fmt("+0x%" PRIx64 " (guest 0x%" PRIx64 ")", a - s.lo, loader_->host_to_guest(a));
+    return fmt("imagem+0x%" PRIx64 " (guest 0x%" PRIx64 ")", a - loader_->base_host(), loader_->host_to_guest(a));
 }
 
 uint64_t ScDiffEnv::image_base() const { return loader_->base_host(); }
@@ -1030,9 +1263,10 @@ void ScDiffBuilder::seed_global(uint64_t guest, const void *p, size_t n) {
 std::string ScDiffReport::summary() const {
     std::string s = fmt("%s: %" PRIu64 " execuções pareadas, %" PRIu64 " divergências", name.c_str(), cases_run, divergences);
     s += fmt(" [entrada=%" PRIu64 " abi=%" PRIu64 " ret=%" PRIu64 " grafo=%" PRIu64 " chamadas=%" PRIu64 " heap=%" PRIu64
-             " determinismo=%" PRIu64 "/%" PRIu64 "]",
+             " __DATA=%" PRIu64 " alloc=%" PRIu64 " determinismo=%" PRIu64 "/%" PRIu64 "]",
              input_mismatches, abi_violations, ret_mismatches, graph_mismatches, call_mismatches, heap_violations,
-             determinism_failures, determinism_checked);
+             image_mismatches, alloc_mismatches, determinism_failures, determinism_checked);
+    s += fmt(" páginas__DATA=%" PRIu64 " eventos_alloc=%" PRIu64, image_pages_dirty, alloc_events);
     s += fmt(" nós=%" PRIu64 " ponteiros=%" PRIu64 " chamadas=%" PRIu64 " %.2fs", nodes_compared, pointers_compared,
              calls_compared, seconds);
     if (first_divergent_case >= 0)
@@ -1044,7 +1278,40 @@ namespace {
 
 struct GlobalsState {
     std::vector<std::vector<uint8_t>> baseline; /* bytes originais de cada global vigiado */
+    /* H1 */
+    bool image = false;                       /* vigia + restauração de __DATA entre os lados (sempre que houver vigia) */
+    bool image_compare = false;               /* comparação A×B das páginas escritas (ScDiffCase::compare_image_data) */
+    std::vector<uint8_t> image_baseline;      /* cópia de [watch.lo, watch.hi) no início da suite/caso */
+    std::vector<std::pair<uint64_t, uint64_t>> image_skip; /* faixas host fora da comparação (ordenadas) */
+    std::string spec_error;                   /* "" = spec válida */
+    uint64_t xmm_mask[8][2] = {};             /* máscaras efetivas (Masked/Strict) */
+    ScXmmPolicy xmm = ScXmmPolicy::Unspecified;
 };
+
+/* Valida a spec (política xmm obrigatória) e calcula as máscaras efetivas. */
+void resolve_xmm(const ScDiffCase &spec, GlobalsState &g) {
+    bool any = false;
+    for (int i = 0; i < 8; ++i)
+        for (int l = 0; l < 2; ++l) {
+            uint64_t m = spec.ret.xmm_mask[i][l];
+            if (i == 0) m |= spec.ret.xmm0_mask[l];
+            if (i == 1) m |= spec.ret.xmm1_mask[l];
+            g.xmm_mask[i][l] = m;
+            any |= m != 0;
+        }
+    g.xmm = spec.ret.xmm;
+    if (g.xmm == ScXmmPolicy::Unspecified) {
+        if (any) g.xmm = ScXmmPolicy::Masked; /* máscara explícita = declarada */
+        else
+            g.spec_error = std::string("spec '") + spec.name +
+                           "' incompleta: declare ret.xmm (Scratch = retorno/efeito não-float, Masked + máscaras, ou Strict) — "
+                           "xmm0..xmm7 nunca são ignorados em silêncio";
+    }
+    if (g.xmm == ScXmmPolicy::Masked && !any)
+        g.spec_error = std::string("spec '") + spec.name + "': ret.xmm = Masked sem nenhuma máscara não nula";
+    if (g.xmm == ScXmmPolicy::Strict)
+        for (auto &m : g.xmm_mask) m[0] = m[1] = ~0ull;
+}
 
 GlobalsState capture_baseline(ScDiffEnv &env, const ScDiffCase &spec) {
     GlobalsState g;
@@ -1052,12 +1319,29 @@ GlobalsState capture_baseline(ScDiffEnv &env, const ScDiffCase &spec) {
         const auto *p = reinterpret_cast<const uint8_t *>(env.img(w.guest));
         g.baseline.emplace_back(p, p + w.size);
     }
+    resolve_xmm(spec, g);
+    ScImageWatch &iw = env.image_watch();
+    g.image = iw.ready();
+    g.image_compare = g.image && spec.compare_image_data;
+    if (g.image) {
+        const auto *p = reinterpret_cast<const uint8_t *>(iw.lo());
+        g.image_baseline.assign(p, p + (iw.hi() - iw.lo()));
+        for (const ScWatchedGlobal &w : spec.globals) g.image_skip.push_back({env.img(w.guest), env.img(w.guest) + w.size});
+        for (const ScImageRange &r : spec.image_ignore) g.image_skip.push_back({env.img(r.guest), env.img(r.guest) + r.size});
+        std::sort(g.image_skip.begin(), g.image_skip.end());
+    }
     return g;
 }
 
 void restore_globals(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g) {
     for (size_t i = 0; i < spec.globals.size(); ++i)
         std::memcpy(reinterpret_cast<void *>(env.img(spec.globals[i].guest)), g.baseline[i].data(), g.baseline[i].size());
+}
+
+/* Volta a imagem inteira à linha de base (fim de suite / caso avulso). */
+void restore_image(ScDiffEnv &env, const GlobalsState &g) {
+    if (!g.image) return;
+    std::memcpy(reinterpret_cast<void *>(env.image_watch().lo()), g.image_baseline.data(), g.image_baseline.size());
 }
 
 void apply_seeds(ScDiffEnv &env, const ScDiffBuilder &b) {
@@ -1125,6 +1409,11 @@ std::vector<std::vector<uint8_t>> input_globals(ScDiffEnv &env, const ScDiffCase
 struct SideRun {
     CpuCtx out;
     std::vector<std::vector<uint8_t>> globals;
+    /* H1: páginas de __DATA escritas pelo lado (índices ordenados) + bytes pós-execução de cada uma */
+    std::vector<uint32_t> pages;
+    std::vector<uint8_t> page_bytes;
+    /* H2 */
+    std::vector<ScAllocEvent> allocs;
 };
 
 void exec_side(ScDiffEnv &env, const ScDiffCase &spec, int side, const CpuCtx &in, const ScDiffBuilder &b,
@@ -1139,11 +1428,29 @@ void exec_side(ScDiffEnv &env, const ScDiffCase &spec, int side, const CpuCtx &i
     env.set_active_side(side, seed);
     env.recorder().begin(side);
     r.out = in;
+    ScImageWatch &iw = env.image_watch();
+    if (gs.image) iw.arm();
     if (side == kScSideA) env.call(r.out, spec.recomp_fn, spec.recomp_fn ? 0 : env.img(spec.recomp_guest));
     else env.call(r.out, spec.migrated_fn);
+    if (gs.image) iw.disarm();
     env.recorder().end();
     env.set_active_side(-1);
     r.globals = capture_globals(env, spec);
+    r.allocs = env.side_state(side).allocs;
+    r.pages.clear();
+    r.page_bytes.clear();
+    if (gs.image) {
+        /* H1: guarda as páginas escritas e devolve-as à linha de base: o próximo lado vê a mesma imagem */
+        r.pages.assign(iw.dirty(), iw.dirty() + iw.dirty_count());
+        std::sort(r.pages.begin(), r.pages.end());
+        const uint64_t pg = iw.page_size();
+        r.page_bytes.resize(r.pages.size() * pg);
+        for (size_t k = 0; k < r.pages.size(); ++k) {
+            const uint64_t a = iw.page_addr(r.pages[k]);
+            std::memcpy(r.page_bytes.data() + k * pg, reinterpret_cast<const void *>(a), pg);
+            std::memcpy(reinterpret_cast<void *>(a), gs.image_baseline.data() + (a - iw.lo()), pg);
+        }
+    }
 }
 
 bool same_calls_raw(const std::vector<ScSpyCall> &a, const std::vector<ScSpyCall> &b) {
@@ -1156,8 +1463,128 @@ bool same_calls_raw(const std::vector<ScSpyCall> &a, const std::vector<ScSpyCall
     return true;
 }
 
+bool same_allocs(const std::vector<ScAllocEvent> &a, const std::vector<ScAllocEvent> &b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].kind != b[i].kind || a[i].size != b[i].size || a[i].block != b[i].block || a[i].old_block != b[i].old_block) return false;
+    return true;
+}
+
 bool same_ctx(const CpuCtx &a, const CpuCtx &b) {
     return std::memcmp(&a.rax, &b.rax, 16 * 8) == 0 && std::memcmp(a.xmm, b.xmm, sizeof a.xmm) == 0 && a.mxcsr == b.mxcsr;
+}
+
+std::string alloc_str(const ScAllocEvent &e) {
+    std::string s = sc_alloc_kind_name(e.kind);
+    if (e.kind == ScAllocKind::Free || e.kind == ScAllocKind::BadFree) return s + fmt("(blk#%" PRId64 ", %" PRIu64 " B)", e.block, e.size);
+    s += fmt("(%" PRIu64 ")", e.size);
+    if (e.kind == ScAllocKind::Realloc && e.old_block >= 0) s += fmt("[de blk#%" PRId64 "]", e.old_block);
+    return s + (e.block >= 0 ? fmt("→blk#%" PRId64, e.block) : std::string("→falhou"));
+}
+
+/* H2: sequência de eventos + saldo de blocos guest vivos. Devolve false se divergiu. */
+bool compare_allocs(ScDiffEnv &env, const SideRun &ra, const SideRun &rb, const std::function<void(const std::string &)> &note) {
+    bool ok = true;
+    const auto &a = ra.allocs, &b = rb.allocs;
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const ScAllocEvent &x = a[i], &y = b[i];
+        if (x.kind != y.kind || x.size != y.size || x.block != y.block || x.old_block != y.old_block) {
+            note(fmt("heap: evento de alocação #%zu difere: A %s vs B %s", i, alloc_str(x).c_str(), alloc_str(y).c_str()));
+            ok = false;
+            break;
+        }
+    }
+    if (a.size() != b.size()) {
+        const auto &longer = a.size() > b.size() ? a : b;
+        note(fmt("heap: A fez %zu eventos de alocação, B fez %zu (1º sobrando em %c: %s)", a.size(), b.size(), a.size() > b.size() ? 'A' : 'B',
+                 alloc_str(longer[n]).c_str()));
+        ok = false;
+    }
+    uint64_t live[2] = {0, 0}, bytes[2] = {0, 0};
+    for (int s = 0; s < 2; ++s) {
+        const ScDiffArena &ar = env.arena(s);
+        for (size_t i = 0; i < ar.block_count(); ++i)
+            if (ar.block(i).guest && !ar.block(i).freed) {
+                ++live[s];
+                bytes[s] += ar.block(i).size;
+            }
+    }
+    if (live[0] != live[1] || bytes[0] != bytes[1]) {
+        note(fmt("heap: blocos guest vivos ao fim A=%" PRIu64 " (%" PRIu64 " B) vs B=%" PRIu64 " (%" PRIu64 " B) — vazamento ou alocação extra",
+                 live[0], bytes[0], live[1], bytes[1]));
+        ok = false;
+    }
+    return ok;
+}
+
+/* H1: compara as páginas escritas por A ∪ B. Ponteiros (arena/pilha/imagem) passam pela bijeção do
+ * matcher `m`; o resto, byte a byte. Divergências vão para `d`. */
+void compare_image(ScDiffEnv &env, const GlobalsState &gs, const SideRun &ra, const SideRun &rb, const ScGraphSpace &sa,
+                   const ScGraphSpace &sb, ScGraphMatcher &m, ScGraphDiff &d, uint32_t max_diags) {
+    const ScImageWatch &iw = env.image_watch();
+    const uint64_t pg = iw.page_size();
+    auto fail = [&](const std::string &msg) {
+        d.equal = false;
+        ++d.mismatches;
+        if (d.diags.size() < max_diags) d.diags.push_back(msg);
+    };
+    auto find = [](const std::vector<uint32_t> &v, uint32_t p) -> int64_t {
+        const auto it = std::lower_bound(v.begin(), v.end(), p);
+        return (it != v.end() && *it == p) ? int64_t(it - v.begin()) : -1;
+    };
+    auto skipped = [&](uint64_t a) {
+        for (const auto &r : gs.image_skip)
+            if (a >= r.first && a < r.second) return true;
+        return false;
+    };
+    std::vector<uint32_t> all = ra.pages;
+    all.insert(all.end(), rb.pages.begin(), rb.pages.end());
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+    uint64_t raw_bytes = 0, first = 0;
+    uint8_t fa = 0, fb = 0, fbase = 0;
+    for (uint32_t p : all) {
+        const uint64_t page = iw.page_addr(p);
+        const uint8_t *base = gs.image_baseline.data() + (page - iw.lo());
+        const int64_t ia = find(ra.pages, p), ib = find(rb.pages, p);
+        const uint8_t *pa = ia >= 0 ? ra.page_bytes.data() + size_t(ia) * pg : base;
+        const uint8_t *pb = ib >= 0 ? rb.page_bytes.data() + size_t(ib) * pg : base;
+        if (std::memcmp(pa, pb, pg) == 0) continue;
+        for (uint64_t o = 0; o < pg; o += 8) {
+            if (std::memcmp(pa + o, pb + o, 8) == 0) continue;
+            uint64_t va, vb;
+            std::memcpy(&va, pa + o, 8);
+            std::memcpy(&vb, pb + o, 8);
+            const uint64_t addr = page + o;
+            bool any_skip = false, all_skip = true;
+            for (uint64_t k = 0; k < 8; ++k) {
+                const bool sk = skipped(addr + k);
+                any_skip |= sk;
+                all_skip &= sk;
+            }
+            if (all_skip) continue;
+            if (!any_skip && (sc_ptr_class_is_pointer(sc_diff_classify(sa, va).cls) || sc_ptr_class_is_pointer(sc_diff_classify(sb, vb).cls))) {
+                m.match_value(va, vb, "imagem " + env.describe_image(addr));
+                continue;
+            }
+            for (uint64_t k = 0; k < 8; ++k) {
+                if (pa[o + k] == pb[o + k] || skipped(addr + k)) continue;
+                if (!raw_bytes) {
+                    first = addr + k;
+                    fa = pa[o + k];
+                    fb = pb[o + k];
+                    fbase = base[o + k];
+                }
+                ++raw_bytes;
+            }
+        }
+    }
+    if (raw_bytes) {
+        const char *who = fa == fbase ? " — escrita só no lado B" : fb == fbase ? " — escrita só no lado A" : "";
+        fail(fmt("imagem %s: byte mismatch 0x%02x vs 0x%02x (base 0x%02x%s; %" PRIu64 " bytes diferentes em __DATA)",
+                 env.describe_image(first).c_str(), fa, fb, fbase, who, raw_bytes));
+    }
 }
 
 bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &gs, uint32_t idx, uint32_t mxcsr,
@@ -1211,7 +1638,8 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
         exec_side(env, spec, kScSideA, in[0], ba, gs, seed, ra2);
         const ScDiffArena::Snapshot post2 = env.arena(kScSideA).snapshot();
         bool same = same_ctx(ra.out, ra2.out) && post1.bytes == post2.bytes && post1.blocks.size() == post2.blocks.size() &&
-                    same_calls_raw(calls1, env.recorder().calls(kScSideA)) && ra.globals == ra2.globals;
+                    same_calls_raw(calls1, env.recorder().calls(kScSideA)) && ra.globals == ra2.globals &&
+                    ra.pages == ra2.pages && ra.page_bytes == ra2.page_bytes && same_allocs(ra.allocs, ra2.allocs);
         if (rep) ++rep->determinism_checked;
         if (!same) {
             if (rep) ++rep->determinism_failures;
@@ -1221,8 +1649,34 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
 
     /* ---- lado B (candidato) ---- */
     exec_side(env, spec, kScSideB, in[1], bb, gs, seed, rb);
-    if (spec.mutate_b) spec.mutate_b(idx, rb.out, env);
+    if (spec.mutate_b) {
+        /* o gancho de mutação roda "dentro" de B: escritas dele em __DATA também são vigiadas */
+        ScImageWatch &iw = env.image_watch();
+        if (gs.image) {
+            for (size_t k = 0; k < rb.pages.size(); ++k) /* re-aplica o pós-B das páginas já sujas */
+                std::memcpy(reinterpret_cast<void *>(iw.page_addr(rb.pages[k])), rb.page_bytes.data() + k * iw.page_size(), iw.page_size());
+            iw.arm();
+        }
+        spec.mutate_b(idx, rb.out, env);
+        if (gs.image) {
+            iw.disarm();
+            std::vector<uint32_t> extra(iw.dirty(), iw.dirty() + iw.dirty_count());
+            const uint64_t pg = iw.page_size();
+            for (uint32_t p : extra) {
+                const auto it = std::lower_bound(rb.pages.begin(), rb.pages.end(), p);
+                const size_t k = size_t(it - rb.pages.begin());
+                if (it == rb.pages.end() || *it != p) {
+                    rb.pages.insert(it, p);
+                    rb.page_bytes.insert(rb.page_bytes.begin() + ptrdiff_t(k * pg), pg, 0);
+                }
+                std::memcpy(rb.page_bytes.data() + k * pg, reinterpret_cast<const void *>(iw.page_addr(p)), pg);
+            }
+            for (uint32_t p : rb.pages) /* imagem de volta à linha de base */
+                std::memcpy(reinterpret_cast<void *>(iw.page_addr(p)), gs.image_baseline.data() + (iw.page_addr(p) - iw.lo()), pg);
+        }
+    }
     restore_globals(env, spec, gs);
+    if (rep) rep->image_pages_dirty += ra.pages.size() + rb.pages.size();
 
     /* ---- ABI ---- */
     static constexpr const char *kCs[] = {"rbx", "rbp", "r12", "r13", "r14", "r15"};
@@ -1243,7 +1697,7 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
         if (bad && rep) ++rep->abi_violations;
     }
 
-    /* ---- retorno escalar e MXCSR ---- */
+    /* ---- retorno escalar, xmm (política obrigatória) e MXCSR ---- */
     bool ret_bad = false;
     const ScDiffRetSpec &R = spec.ret;
     if (R.rax == ScRetKind::Scalar && (ra.out.rax & R.rax_mask) != (rb.out.rax & R.rax_mask)) {
@@ -1255,16 +1709,15 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
         note(fmt("ret rdx: 0x%" PRIx64 " vs 0x%" PRIx64, ra.out.rdx & R.rdx_mask, rb.out.rdx & R.rdx_mask));
         ret_bad = true;
     }
-    const struct {
-        const char *n;
-        const ScXmm &a, &b;
-        const uint64_t *m;
-    } xs[] = {{"xmm0", ra.out.xmm[0], rb.out.xmm[0], R.xmm0_mask}, {"xmm1", ra.out.xmm[1], rb.out.xmm[1], R.xmm1_mask}};
-    for (const auto &x : xs)
-        for (int l = 0; l < 2; ++l)
-            if ((x.a.u64[l] & x.m[l]) != (x.b.u64[l] & x.m[l])) {
-                note(fmt("ret %s[lane64 %d]: 0x%016" PRIx64 " vs 0x%016" PRIx64, x.n, l, x.a.u64[l] & x.m[l], x.b.u64[l] & x.m[l]));
-                ret_bad = true;
+    if (gs.xmm != ScXmmPolicy::Scratch)
+        for (int x = 0; x < 8; ++x)
+            for (int l = 0; l < 2; ++l) {
+                const uint64_t mk = gs.xmm_mask[x][l];
+                if ((ra.out.xmm[x].u64[l] & mk) != (rb.out.xmm[x].u64[l] & mk)) {
+                    note(fmt("ret xmm%d[lane64 %d]: 0x%016" PRIx64 " vs 0x%016" PRIx64 " (política %s)", x, l, ra.out.xmm[x].u64[l] & mk,
+                             rb.out.xmm[x].u64[l] & mk, sc_xmm_policy_name(gs.xmm)));
+                    ret_bad = true;
+                }
             }
     if ((ra.out.mxcsr & spec.mxcsr_mask) != (rb.out.mxcsr & spec.mxcsr_mask)) {
         note(fmt("MXCSR: 0x%04X vs 0x%04X", ra.out.mxcsr, rb.out.mxcsr));
@@ -1272,7 +1725,7 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
     }
     if (ret_bad && rep) ++rep->ret_mismatches;
 
-    /* ---- grafo alcançável (+ ret ponteiro, globais) e chamadas interceptadas ---- */
+    /* ---- grafo alcançável (+ ret ponteiro, globais), __DATA (H1) e chamadas interceptadas ---- */
     {
         ScObjectGraph A = side_graph(env, spec, 0, in[0], ba, &ra.out, ra.globals);
         ScObjectGraph B = side_graph(env, spec, 1, in[1], bb, &rb.out, rb.globals);
@@ -1284,6 +1737,12 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
         m.run();
         const uint64_t graph_mm = d.mismatches;
         if (graph_mm && rep) ++rep->graph_mismatches;
+        if (gs.image_compare) {
+            const uint64_t before = d.mismatches;
+            compare_image(env, gs, ra, rb, A.space, B.space, m, d, spec.max_diags);
+            m.run(); /* blocos de arena alcançados por ponteiros guardados em __DATA */
+            if (d.mismatches != before && rep) ++rep->image_mismatches;
+        }
         if (spec.compare_calls) {
             const uint64_t before = d.mismatches;
             sc_diff_compare_calls(env.recorder(), m, &d, A.space, B.space);
@@ -1297,7 +1756,7 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
         for (const std::string &s : d.diags) note(s);
     }
 
-    /* ---- heap: red zones e frees inválidos ---- */
+    /* ---- heap: red zones, frees inválidos, sequência de alocação e saldo (H2) ---- */
     bool heap_bad = false;
     for (int s = 0; s < 2; ++s) {
         const std::string rz = env.arena(s).check_red_zones();
@@ -1311,19 +1770,33 @@ bool run_case_impl(ScDiffEnv &env, const ScDiffCase &spec, const GlobalsState &g
         }
     }
     if (heap_bad && rep) ++rep->heap_violations;
+    if (spec.compare_alloc_sequence) {
+        if (rep) rep->alloc_events += ra.allocs.size();
+        if (!compare_allocs(env, ra, rb, note) && rep) ++rep->alloc_mismatches;
+    }
     return ok;
+}
+
+bool spec_incomplete(const ScDiffCase &spec, ScDiffEnv *env) {
+    return !env || !spec.build || !spec.migrated_fn || (!spec.recomp_fn && !spec.recomp_guest);
 }
 
 } // namespace
 
 bool sc_diff_run_case(const ScDiffCase &spec, uint32_t case_index, uint32_t mxcsr, std::vector<std::string> *diags, ScDiffReport *rep) {
     ScDiffEnv *env = spec.env ? spec.env : ScDiffEnv::current();
-    if (!env || !spec.build || !spec.migrated_fn || (!spec.recomp_fn && !spec.recomp_guest)) {
+    if (spec_incomplete(spec, env)) {
         if (diags) diags->push_back("sc_diff_run_case: especificação incompleta (env/build/recomp/migrated)");
         return false;
     }
     const GlobalsState gs = capture_baseline(*env, spec);
-    return run_case_impl(*env, spec, gs, case_index, mxcsr, diags, rep);
+    if (!gs.spec_error.empty()) {
+        if (diags) diags->push_back(gs.spec_error);
+        return false;
+    }
+    const bool ok = run_case_impl(*env, spec, gs, case_index, mxcsr, diags, rep);
+    restore_image(*env, gs);
+    return ok;
 }
 
 bool sc_diff_run_suite(const ScDiffCase &spec, ScDiffReport *out) {
@@ -1332,12 +1805,17 @@ bool sc_diff_run_suite(const ScDiffCase &spec, ScDiffReport *out) {
     r = ScDiffReport{};
     r.name = spec.name;
     ScDiffEnv *env = spec.env ? spec.env : ScDiffEnv::current();
-    if (!env || !spec.build || !spec.migrated_fn || (!spec.recomp_fn && !spec.recomp_guest)) {
+    if (spec_incomplete(spec, env)) {
         r.diags.push_back("sc_diff_run_suite: especificação incompleta (env/build/recomp/migrated)");
         r.divergences = 1;
         return false;
     }
     const GlobalsState gs = capture_baseline(*env, spec);
+    if (!gs.spec_error.empty()) {
+        r.diags.push_back(gs.spec_error);
+        r.divergences = 1;
+        return false;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::string> diags;
     bool stop = false;
@@ -1359,6 +1837,7 @@ bool sc_diff_run_suite(const ScDiffCase &spec, ScDiffReport *out) {
         if (stop) break;
     }
     restore_globals(*env, spec, gs);
+    restore_image(*env, gs);
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r.ok();
 }

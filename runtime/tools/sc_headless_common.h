@@ -16,6 +16,21 @@
  *               [--city <x.egb|ref-city.save>]
  *               [--ticks 1000] [--checkpoint-every 100] [--mxcsr 0x1F80|0x9F80] [--deterministic]
  *               [--out-dir <dir>] [--max-records N] [--arena-mb 2048] [--skip-setup-resources] [--verbose] [--quiet]
+ *               [--script-actions] [--checkpoint-prefix checkpoint] [--tick-offset 0]
+ *
+ * Verificação da Fase 5 (desligadas por padrão; sem elas a saída é idêntica à da Fase 3):
+ *   --script-actions     C2: nos ticks absolutos 50/150/300/500 o estágio ecogame exercita a API do
+ *                        GB::cEcoGame com chamadas reais (RefFromUnitSlot vt+0x110, SlotFromUnitRef,
+ *                        UnitIsValid/UnitFromSlot, CreateUnit(int, cSPTransform const&, unsigned),
+ *                        DestroyUnit(cSlotRef const&) vt+0xf8), escolhendo unidades de forma 100%
+ *                        determinística a partir do estado do jogo (igual nos dois lados).
+ *   --checkpoint-prefix  nome dos saves e dos fatos (<prefixo>_NNNNNN.egb / <prefixo>.NNNNNN).
+ *   --tick-offset N      os rótulos de checkpoint e os ticks das ações usam tick + N (C4: roundtrip
+ *                        LoadGame(checkpoint_000500) + 500 ticks → <prefixo>_001000).
+ *   --clock-at-start NS  diagnóstico do C4 (--deterministic): antes do 1º tick, avança o relógio
+ *                        determinístico dos shims até NS (o valor `clock_ns=` que a rodada contínua grava
+ *                        no stderr em cada checkpoint), para separar "estado fora do save" de "estado
+ *                        derivado do relógio do processo".
  *
  * Os estágios não são cumulativos além do init: `dbpf` = init + varredura do pacote; `ecogame` =
  * init + boot GlassBox (o pacote é aberto pelo próprio SP::SetupResources).
@@ -41,6 +56,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "sc_cpu_ctx.h"
@@ -48,6 +64,9 @@
 #include "sc_loader.h"
 #include "sc_runtime.h"
 #include "sc_shims.h"
+
+/* Cobertura (variante SC_COV=ON): definição forte em runtime/src/sc_cov.cpp; aqui a fraca vazia. */
+extern "C" __attribute__((weak, noinline)) void sc_cov_dump(void) {}
 
 namespace schh {
 
@@ -113,6 +132,17 @@ inline constexpr uint64_t kGbCreateEcoGame = 0x1003c1920;      /* GB::CreateEcoG
 inline constexpr uint64_t kEcoGameWriteInternal = 0x1003ba330; /* GB::cEcoGame::WriteInternal(EA::IO::IStream*) */
 inline constexpr uint64_t kFileStreamCtor = 0x1001e0b00;       /* EA::IO::FileStream::FileStream(char const*) C1 */
 inline constexpr uint64_t kFileStreamSize = 0xB8;
+/* §3b API de unidades do GB::cEcoGame (C2, --script-actions; endereços de out/phase1/symbols.sqlite) */
+inline constexpr uint64_t kEgCreateUnitIdx = 0x1003a6cf0;   /* CreateUnit(int tipo, cSPTransform const&, unsigned) → int slot */
+inline constexpr uint64_t kEgCreateUnitId = 0x1003a6c50;    /* vt+0xf0 CreateUnit(unsigned id, …) (só conferido na vtable) */
+inline constexpr uint64_t kEgDestroyUnitRef = 0x1003a6d50;  /* vt+0xf8 DestroyUnit(cSlotRef const&) */
+inline constexpr uint64_t kEgRefFromUnitSlot = 0x1003c1dc0; /* vt+0x110 RefFromUnitSlot(int) const → cSlotRef (8 B em rax) */
+inline constexpr uint64_t kEgSlotFromUnitRef = 0x1003c1e10; /* SlotFromUnitRef(cSlotRef const&) const → int */
+inline constexpr uint64_t kEgUnitIsValid = 0x1003c21a0;     /* UnitIsValid(int) const → bool */
+inline constexpr uint64_t kEgUnitFromSlot = 0x1003c21f0;    /* UnitFromSlot(int) const → cEcoUnit* (0x4a0 B) */
+inline constexpr uint64_t kEcoUnitTypeOff = 0x0;            /* cEcoUnit::mnUnitID (índice do tipo em mpScripts) */
+inline constexpr uint64_t kEcoUnitTransformOff = 0x30;      /* cEcoUnit::mTransform (cSPTransform, 0x38 B) */
+inline constexpr uint64_t kSPTransformSize = 0x38;
 } // namespace ga
 
 /* Offsets de vtable (a partir do vptr). */
@@ -137,7 +167,8 @@ inline constexpr uint64_t kMsgSetup = 0x28;
 inline constexpr uint64_t kAsyncAddRef = 0x00;
 /* GB::cEcoGame (0x100f625f0) */
 inline constexpr uint64_t kEgRelease = 0x08, kEgInitCore = 0x30, kEgLoadGame = 0x48, kEgUpdateBySimTicks = 0xb0,
-                          kEgSimTicks = 0xd0, kEgNumUnitSlots = 0x240, kEgNumValidUnitSlots = 0x248, kEgNumZoneSlots = 0x2a0, kEgNumMaps = 0x228;
+                          kEgSimTicks = 0xd0, kEgNumUnitSlots = 0x240, kEgNumValidUnitSlots = 0x248, kEgNumZoneSlots = 0x2a0, kEgNumMaps = 0x228,
+                          kEgCreateUnitId = 0xf0, kEgDestroyUnitRef = 0xf8, kEgRefFromUnitSlot = 0x110;
 } // namespace vt
 
 /* EA::IO: AccessFlags / CreationDisposition / ShareFlags. */
@@ -278,6 +309,10 @@ struct Options {
     uint32_t mxcsr = 0x1F80;
     uint32_t max_records = 0; /* dbpf: 0 = todas as chaves */
     uint32_t arena_mb = kArenaMbDefault;
+    uint32_t tick_offset = 0;              /* --tick-offset: rótulo = tick + offset */
+    uint64_t clock_at_start = 0;           /* --clock-at-start: diagnóstico do C4 (0 = não mexe) */
+    std::string checkpoint_prefix = "checkpoint";
+    bool script_actions = false;           /* C2 (--script-actions) */
     bool deterministic = false;
     bool skip_setup_resources = false;
     bool verbose = false;
@@ -291,7 +326,8 @@ inline void usage(const char *tool) {
                  "        [--data-dir SimCityData] [--user-data-dir SimCityUserData] [--package x.package]\n"
                  "        [--city x.egb|ref-city.save]\n"
                  "        [--ticks N=1000] [--checkpoint-every K=100] [--mxcsr 0x1F80|0x9F80] [--deterministic]\n"
-                 "        [--out-dir dir] [--max-records N] [--arena-mb MB=2048] [--skip-setup-resources] [--verbose] [--quiet]\n",
+                 "        [--out-dir dir] [--max-records N] [--arena-mb MB=2048] [--skip-setup-resources] [--verbose] [--quiet]\n"
+                 "        [--script-actions] [--checkpoint-prefix NAME=checkpoint] [--tick-offset N=0]\n",
                  tool);
 }
 
@@ -361,6 +397,25 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
             if (!next_u32(&o->ticks)) return false;
         } else if (a == "--checkpoint-every") {
             if (!next_u32(&o->checkpoint_every)) return false;
+        } else if (a == "--clock-at-start") {
+            std::string v;
+            if (!next(&v)) return false;
+            char *end = nullptr;
+            o->clock_at_start = std::strtoull(v.c_str(), &end, 0);
+            if (!end || *end) {
+                *err = "--clock-at-start: número inválido '" + v + "'";
+                return false;
+            }
+        } else if (a == "--tick-offset") {
+            if (!next_u32(&o->tick_offset)) return false;
+        } else if (a == "--checkpoint-prefix") {
+            if (!next(&o->checkpoint_prefix)) return false;
+            if (o->checkpoint_prefix.empty() || o->checkpoint_prefix.find('/') != std::string::npos) {
+                *err = "--checkpoint-prefix inválido (vazio ou com '/')";
+                return false;
+            }
+        } else if (a == "--script-actions" && !has_eq) {
+            o->script_actions = true;
         } else if (a == "--max-records") {
             if (!next_u32(&o->max_records)) return false;
         } else if (a == "--arena-mb") {
@@ -925,7 +980,9 @@ inline void close_filestream(State &st, uint64_t fs) {
 inline void checkpoint(State &st, uint64_t game, uint32_t tick) {
     const uint32_t simticks = static_cast<uint32_t>(vcall(st, game, vt::kEgSimTicks, {}, "cEcoGame::SimTicks"));
     const std::string dir = checkpoint_dir(st);
-    const std::string path = dir + fmt("/checkpoint_%06u.egb", tick);
+    const std::string &pfx = st.opt.checkpoint_prefix;
+    tick += st.opt.tick_offset; /* rótulo absoluto (C4) */
+    const std::string path = dir + "/" + pfx + fmt("_%06u.egb", tick);
     set_progress("checkpoint tick %u → %s", tick, path.c_str());
     const uint64_t fs = open_filestream(st, path, kAccessWrite, kCDCreateAlways, kShareRead);
     if (!fs) die(st, "FileStream::Open(escrita) falhou: " + path);
@@ -938,8 +995,110 @@ inline void checkpoint(State &st, uint64_t game, uint32_t tick) {
     if (!file_sha256(path, &hex, &size)) die(st, "não consegui ler " + path);
     st.checkpoints.push_back({fmt("%u", tick), fmt("%u", simticks), fmt("%" PRIu64, size), hex,
                               st.opt.out_dir.empty() ? std::string("-") : path});
-    fact(st, fmt("checkpoint.%06u", tick), fmt("simticks=%u bytes=%" PRIu64 " sha256=%s", simticks, size, hex.c_str()));
+    fact(st, pfx + fmt(".%06u", tick), fmt("simticks=%u bytes=%" PRIu64 " sha256=%s", simticks, size, hex.c_str()));
     if (st.opt.out_dir.empty()) ::unlink(path.c_str());
+    if (st.opt.deterministic) log(st, "%s clock_ns=%" PRIu64, (pfx + fmt(".%06u", tick)).c_str(), sc_shims_det_clock_peek());
+}
+
+/* ---- C2: ações determinísticas sobre a API de unidades do GB::cEcoGame (--script-actions) ------- */
+inline constexpr uint32_t kScriptTicks[] = {50, 150, 300, 500};
+
+struct ScriptState {
+    uint64_t xform = 0, ref = 0;       /* buffers guest (cSPTransform, cSlotRef) */
+    std::vector<uint64_t> created_refs; /* cSlotRef (8 B) das unidades criadas, em ordem */
+    uint32_t actions = 0, created = 0, destroyed = 0, ref_checks = 0;
+};
+
+inline void script_setup(State &st, uint64_t game, ScriptState &ss) {
+    for (auto [a, n] : std::initializer_list<std::pair<uint64_t, const char *>>{
+             {ga::kEgCreateUnitIdx, "cEcoGame::CreateUnit(int)"},
+             {ga::kEgDestroyUnitRef, "cEcoGame::DestroyUnit(cSlotRef const&)"},
+             {ga::kEgRefFromUnitSlot, "cEcoGame::RefFromUnitSlot"},
+             {ga::kEgSlotFromUnitRef, "cEcoGame::SlotFromUnitRef"},
+             {ga::kEgUnitIsValid, "cEcoGame::UnitIsValid"},
+             {ga::kEgUnitFromSlot, "cEcoGame::UnitFromSlot"}})
+        check_entry(st, a, n);
+    /* as chamadas virtuais usadas são as mesmas já provadas no sc_diff_fn (slots 30/31/34) */
+    const uint64_t vptr = gload<uint64_t>(game);
+    for (auto [off, fn, n] : std::initializer_list<std::tuple<uint64_t, uint64_t, const char *>>{
+             {vt::kEgCreateUnitId, ga::kEgCreateUnitId, "CreateUnit(unsigned)"},
+             {vt::kEgDestroyUnitRef, ga::kEgDestroyUnitRef, "DestroyUnit(cSlotRef const&)"},
+             {vt::kEgRefFromUnitSlot, ga::kEgRefFromUnitSlot, "RefFromUnitSlot"}})
+        if (gload<uint64_t>(vptr + off) != st.host(fn))
+            die(st, fmt("vtable de cEcoGame: vt+0x%" PRIx64 " não é %s (0x%" PRIx64 ")", off, n, fn));
+    ss.xform = galloc(st, 0x40);
+    ss.ref = galloc(st, 16);
+    fact(st, "script.enabled", fmt("ticks=50,150,300,500 vt: CreateUnit=0x%" PRIx64 " DestroyUnit=0x%" PRIx64 " RefFromUnitSlot=0x%" PRIx64,
+                                   vt::kEgCreateUnitId, vt::kEgDestroyUnitRef, vt::kEgRefFromUnitSlot));
+}
+
+/* Uma rodada de ações no tick absoluto `tick`. Tudo é escolhido a partir do estado do jogo (slots
+ * válidos em ordem), então os dois lados (arm64 e oráculo) fazem exatamente as mesmas chamadas; o
+ * resultado de cada chamada entra nos fatos determinísticos (comparados linha a linha). */
+inline void script_actions(State &st, uint64_t game, uint32_t tick, ScriptState &ss) {
+    set_progress("script-actions tick %u", tick);
+    const uint32_t nslots = uint32_t(vcall(st, game, vt::kEgNumUnitSlots, {}, "cEcoGame::NumUnitSlots"));
+    std::vector<uint32_t> valid;
+    for (uint32_t i = 0; i < nslots; ++i)
+        if (call_guest_addr(st, ga::kEgUnitIsValid, {game, i}, "cEcoGame::UnitIsValid") & 0xFF) valid.push_back(i);
+    const size_t nv = valid.size();
+    std::string out = fmt("slots=%u valid=%zu", nslots, nv);
+    if (nv == 0) {
+        fact(st, fmt("script.%06u", tick), out + " (sem unidades: nada a fazer)");
+        return;
+    }
+    /* 1. consultas: RefFromUnitSlot (virtual) → SlotFromUnitRef tem de devolver o mesmo slot */
+    uint32_t ok = 0, nq = 0;
+    uint64_t refmix = 0;
+    for (size_t j = 0; j < 8 && j < nv; ++j) {
+        const uint32_t s = valid[(j * nv) / 8];
+        const uint64_t r = vcall(st, game, vt::kEgRefFromUnitSlot, {s}, "cEcoGame::RefFromUnitSlot");
+        gstore<uint64_t>(ss.ref, r);
+        const int32_t back = int32_t(call_guest_addr(st, ga::kEgSlotFromUnitRef, {game, ss.ref}, "cEcoGame::SlotFromUnitRef"));
+        ok += back == int32_t(s) ? 1 : 0;
+        ++nq;
+        refmix = refmix * 0x100000001B3ull ^ r;
+    }
+    ss.ref_checks += nq;
+    out += fmt(" refs_ok=%u/%u refmix=%016" PRIx64, ok, nq, refmix);
+    /* 2. CreateUnit(tipo, transform) copiando tipo e transform de 3 unidades existentes */
+    out += " create=[";
+    for (uint32_t j = 0; j < 3; ++j) {
+        const uint32_t s = valid[(size_t(ss.actions) * 7919u + j * (nv / 3 + 1)) % nv];
+        const uint64_t unit = call_guest_addr(st, ga::kEgUnitFromSlot, {game, s}, "cEcoGame::UnitFromSlot");
+        if (!unit) die(st, fmt("UnitFromSlot(%u) devolveu 0 para slot válido", s));
+        const int32_t type = gload<int32_t>(unit + ga::kEcoUnitTypeOff);
+        std::memcpy(gptr(ss.xform), gptr(unit + ga::kEcoUnitTransformOff), ga::kSPTransformSize);
+        const int32_t slot = int32_t(call_guest_addr(st, ga::kEgCreateUnitIdx, {game, uint32_t(type), ss.xform, 0},
+                                                     "cEcoGame::CreateUnit(int, cSPTransform const&, unsigned)"));
+        out += fmt("%s%u:t%d→%d", j ? "," : "", s, type, slot);
+        if (slot >= 0) {
+            ++ss.created;
+            ss.created_refs.push_back(vcall(st, game, vt::kEgRefFromUnitSlot, {uint32_t(slot)}, "cEcoGame::RefFromUnitSlot"));
+        }
+    }
+    out += "]";
+    /* 3. DestroyUnit(cSlotRef const&) (virtual): a criada mais antiga ainda viva + 1 unidade original */
+    out += " destroy=[";
+    std::vector<uint64_t> victims;
+    if (!ss.created_refs.empty()) {
+        victims.push_back(ss.created_refs.front());
+        ss.created_refs.erase(ss.created_refs.begin());
+    }
+    const uint32_t orig = valid[(size_t(ss.actions) * 104729u + nv / 2) % nv];
+    victims.push_back(vcall(st, game, vt::kEgRefFromUnitSlot, {orig}, "cEcoGame::RefFromUnitSlot"));
+    for (size_t k = 0; k < victims.size(); ++k) {
+        gstore<uint64_t>(ss.ref, victims[k]);
+        const int32_t s = int32_t(call_guest_addr(st, ga::kEgSlotFromUnitRef, {game, ss.ref}, "cEcoGame::SlotFromUnitRef"));
+        vcall(st, game, vt::kEgDestroyUnitRef, {ss.ref}, "cEcoGame::DestroyUnit(cSlotRef const&)");
+        const bool still = s >= 0 && (call_guest_addr(st, ga::kEgUnitIsValid, {game, uint32_t(s)}, "cEcoGame::UnitIsValid") & 0xFF);
+        out += fmt("%s%d%s", k ? "," : "", s, still ? ":vivo" : ":ok");
+        ++ss.destroyed;
+    }
+    out += "]";
+    out += fmt(" valid_after=%u", uint32_t(vcall(st, game, vt::kEgNumValidUnitSlots, {}, "cEcoGame::NumValidUnitSlots")));
+    ++ss.actions;
+    fact(st, fmt("script.%06u", tick), out);
 }
 
 inline void stage_ecogame(State &st) {
@@ -1096,7 +1255,14 @@ inline void stage_ecogame(State &st) {
     perf(st, "ecogame_load_ms", ms_since(t0));
 
     /* 14. ticks com MXCSR do gate (0x1F80 / 0x9F80) e checkpoints a cada K ticks (tick 0 = pós-carga). */
+    ScriptState ss;
+    if (o.script_actions) script_setup(st, game, ss);
     checkpoint(st, game, 0);
+    if (o.clock_at_start && o.deterministic) {
+        const uint64_t now = sc_shims_det_clock_peek();
+        if (o.clock_at_start > now) sc_shims_det_advance_clock(o.clock_at_start - now);
+        log(st, "clock_at_start: %" PRIu64 " → %" PRIu64, now, sc_shims_det_clock_peek());
+    }
     /* Tempo só de UpdateBySimTicks (os checkpoints — WriteInternal + gzip + SHA-256 — ficam à parte). */
     double tick_ms = 0, ckpt_ms = 0;
     for (uint32_t t = 1; t <= o.ticks; ++t) {
@@ -1105,6 +1271,9 @@ inline void stage_ecogame(State &st) {
         vcall(st, game, vt::kEgUpdateBySimTicks, {1}, "cEcoGame::UpdateBySimTicks(1)");
         tick_ms += ms_since(t1);
         if (o.deterministic) sc_shims_det_advance_clock(kTickClockNs);
+        if (o.script_actions)
+            for (uint32_t at : kScriptTicks)
+                if (t + o.tick_offset == at) script_actions(st, game, at, ss);
         if ((o.checkpoint_every && t % o.checkpoint_every == 0) || t == o.ticks) {
             const auto t2 = std::chrono::steady_clock::now();
             checkpoint(st, game, t);
@@ -1112,6 +1281,8 @@ inline void stage_ecogame(State &st) {
         }
     }
     fact(st, "ecogame.ticks", fmt("%u", o.ticks));
+    if (o.script_actions)
+        fact(st, "script.total", fmt("actions=%u created=%u destroyed=%u ref_checks=%u", ss.actions, ss.created, ss.destroyed, ss.ref_checks));
     fact(st, "ecogame.final.simticks", fmt("%u", uint32_t(vcall(st, game, vt::kEgSimTicks, {}, "cEcoGame::SimTicks"))));
     /* MXCSR da thread do tick depois dos N ticks: só os bits de controle (6..15) — as flags de exceção
      * (0..5) são acumuladas pelo hardware no oráculo e não são modeladas no runtime (sc_fp.h). Prova que o
@@ -1209,6 +1380,7 @@ inline int run_main(int argc, char **argv, const Backend &be) {
     }
     fact(*st, "result", "ok");
     std::fflush(stdout);
+    sc_cov_dump(); /* variante SC_COV=ON (runtime/src/sc_cov.cpp); no build normal é o fraco vazio */
     /* Sem destrutores: threads guest (jobs) podem continuar vivas; os atexit guest não rodam. */
     std::_Exit(0);
 }

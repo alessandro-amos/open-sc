@@ -76,6 +76,24 @@ constexpr uint64_t kMain = 0x100005680;           /* _main(int, char**) */
 constexpr uint64_t kOperatorNew = 0x100005bc0;    /* __Znwm */
 constexpr uint64_t kOperatorDelete = 0x100001c70; /* __ZdlPv */
 
+/* --deterministic (D9): os mesmos hints do sc_headless (honrados ou erro). */
+constexpr uint64_t kDetImageHint = 0x8000000000ull;
+constexpr uint64_t kDetArenaHint = 0x8100000000ull;
+constexpr uint64_t kDetArenaSize = 2048ull << 20;
+constexpr uint64_t kDetStackHint = 0x8200000000ull;
+constexpr uint64_t kDetFrameNs = 16666667ull; /* 1/60 s por troca de buffer */
+
+/* Shim real de _CGLFlushDrawable (gl_real) embrulhado: avança o relógio determinístico 1 frame e
+ * repassa. Fica entre o jogo e o shim, então o relógio guest é função do nº de frames do jogo, não
+ * do tempo de parede do host. */
+ScFn g_det_real_flush = nullptr;
+uint64_t g_det_flushes = 0;
+void s_det_CGLFlushDrawable(CpuCtx *ctx) {
+    ++g_det_flushes;
+    sc_shims_det_advance_clock(kDetFrameNs);
+    g_det_real_flush(ctx);
+}
+
 struct Options {
     std::string bin = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
     std::string fixups = SC_SIMCITY_REPO_ROOT "/out/phase1/fixups.bin";
@@ -100,6 +118,15 @@ struct Options {
     /* UI HTML original via Ultralight (só com SC_HAVE_ULTRALIGHT): ligada por padrão; o overlay ImGui
      * começa fechado (F1 abre) a menos que --imgui. */
     bool no_ultralight = false, imgui = false;
+    /* D9 (auditoria P1-4): imagem/arena/pilha em endereços fixos, 1 CPU, RNG fixo e relógio guest
+     * determinístico que avança exatamente 1/60 s a cada troca de buffer do jogo (+ o passo por
+     * leitura dos shims). Desligado por padrão. */
+    bool deterministic = false;
+    /* Passo do relógio determinístico POR LEITURA. 0 (padrão): o tempo guest só anda na troca de
+     * buffer — leituras de outras threads guest (carregamento, áudio) não perturbam o relógio da
+     * thread principal. Com 1000 (padrão dos shims) o nº de leituras concorrentes vaza para o
+     * relógio e 2 execuções divergem (medido: 15–253 pixels ±1 no frame 30). */
+    double det_clock_step_ns = 0;
 #if defined(SC_HAVE_ULTRALIGHT)
     std::string ultralight_sdk = SC_ULTRALIGHT_SDK_DIR;
 #else
@@ -117,7 +144,10 @@ void usage() {
                  "                [--user-data-dir DIR] [--width W] [--height H] [--hidden] [--vsync] [--high-dpi]\n"
                  "                [--silent-audio | --no-audio] [--no-overlay] [--overlay-hidden]\n"
                  "                [--city <egb|save>] [--max-frames N] [--benchmark-seconds S]\n"
-                 "                [--screenshot out.ppm] [--screenshot-frame N] [--cpus N] [--stack-mb N]\n"
+                 "                [--screenshot|--dump-frame out.ppm] [--screenshot-frame N] [--cpus N] [--stack-mb N]\n"
+                 "                [--deterministic]  (D9: imagem 0x8000000000, arena 0x8100000000 2 GB, pilha 0x8200000000,\n"
+                 "                                    1 CPU, RNG fixo, relógio +1/60 s por troca de buffer do jogo)\n"
+                 "                [--det-clock-step-ns N]  (passo do relógio determinístico por leitura; padrão 0)\n"
                  "                [--flythrough-seconds S] [--flythrough-settle S] [--flythrough-dir DIR]\n"
                  "                [--flythrough-slow-ms MS] [--flythrough-load-timeout S] [--flythrough-segment-shots]\n"
                  "                [--no-png] [--framerate-cap 0|1|2|keep] [--game-vsync 0|1|keep]\n"
@@ -146,7 +176,7 @@ bool parse(int argc, char **argv, Options *o) {
         else if (a == "--data-dir") { if (!val(&o->data_dir)) return false; }
         else if (a == "--user-data-dir") { if (!val(&o->user_data_dir)) return false; }
         else if (a == "--city") { if (!val(&o->city)) return false; }
-        else if (a == "--screenshot") { if (!val(&o->screenshot)) return false; }
+        else if (a == "--screenshot" || a == "--dump-frame") { if (!val(&o->screenshot)) return false; }
         else if (a == "--flythrough-dir") { if (!val(&o->flythrough_dir)) return false; }
         else if ((a == "--framerate-cap" || a == "--game-vsync") && i + 1 < argc && std::string(argv[i + 1]) == "keep") {
             (a == "--framerate-cap" ? o->framerate_cap : o->game_vsync) = -1;
@@ -155,7 +185,7 @@ bool parse(int argc, char **argv, Options *o) {
         else if (a == "--width" || a == "--height" || a == "--max-frames" || a == "--screenshot-frame" || a == "--cpus" ||
                  a == "--stack-mb" || a == "--benchmark-seconds" || a == "--flythrough-seconds" || a == "--flythrough-settle" ||
                  a == "--flythrough-slow-ms" || a == "--flythrough-load-timeout" || a == "--framerate-cap" ||
-                 a == "--game-vsync") {
+                 a == "--game-vsync" || a == "--det-clock-step-ns") {
             if (!val(&v)) return false;
             char *end = nullptr;
             const double d = std::strtod(v.c_str(), &end);
@@ -169,6 +199,7 @@ bool parse(int argc, char **argv, Options *o) {
             else if (a == "--screenshot-frame") o->screenshot_frame = uint64_t(d);
             else if (a == "--cpus") o->cpus = uint32_t(d);
             else if (a == "--stack-mb") o->stack_mb = uint32_t(d);
+            else if (a == "--det-clock-step-ns") o->det_clock_step_ns = d;
             else if (a == "--flythrough-seconds") o->flythrough_seconds = d;
             else if (a == "--flythrough-settle") o->flythrough_settle = d;
             else if (a == "--flythrough-slow-ms") o->flythrough_slow_ms = d;
@@ -194,6 +225,7 @@ bool parse(int argc, char **argv, Options *o) {
         else if (a == "--no-overlay") o->no_overlay = true;
         else if (a == "--overlay-hidden") o->overlay_hidden = true;
         else if (a == "--no-ultralight") o->no_ultralight = true;
+        else if (a == "--deterministic") o->deterministic = true;
         else if (a == "--imgui") o->imgui = true;
         else if (a == "--ultralight-sdk") { if (!val(&o->ultralight_sdk)) return false; }
         else if (a == "--ultralight-log-dir") { if (!val(&o->ultralight_log_dir)) return false; }
@@ -486,8 +518,14 @@ int main(int argc, char **argv) {
 
     /* ---- shims + imagem ---- */
     ScShimConfig cfg;
-    cfg.deterministic = false;
-    cfg.cpu_count = o.cpus;
+    cfg.deterministic = o.deterministic;
+    cfg.cpu_count = o.deterministic ? 1 : o.cpus;
+    if (o.deterministic) {
+        if (o.cpus != 1) std::fprintf(stderr, "sc_simcity: --deterministic força --cpus 1 (pedido %u)\n", o.cpus);
+        cfg.arena_hint = kDetArenaHint;
+        cfg.arena_size = kDetArenaSize;
+        cfg.clock_step_ns = uint64_t(o.det_clock_step_ns);
+    }
     cfg.executable_path = shadow_exe.c_str();
     cfg.quiet = !o.verbose;
     std::string err;
@@ -498,10 +536,12 @@ int main(int argc, char **argv) {
     lo.binary_path = o.bin.c_str();
     lo.fixups_path = o.fixups.c_str();
     lo.oracle_mode = false;
+    lo.mmap_hint = o.deterministic ? kDetImageHint : 0;
     lo.data_resolver = sc_make_data_resolver(cfg);
     set_progress("ScLoader::load");
     std::unique_ptr<ScLoader> loader = ScLoader::load(lo, &err);
     if (!loader) die("ScLoader::load: " + err);
+    if (o.deterministic && loader->base_host() != kDetImageHint) die("--deterministic: hint da imagem não honrado (D9)");
 
     const ScDispatchTables tables = sc_generated_dispatch_tables();
     const std::string terr = loader->check_dispatch_tables(tables);
@@ -512,6 +552,13 @@ int main(int argc, char **argv) {
     set_progress("shims");
     if (!sc_register_all_headless_shims(*rt, cfg, &err)) die("sc_register_all_headless_shims: " + err);
     if (!sc_register_gl_real_shims(*rt, &err)) die("sc_register_gl_real_shims: " + err);
+    if (o.deterministic) {
+        for (uint32_t slot = 0; slot < rt->import_slot_count(); ++slot)
+            if (rt->import_slot_name(slot) == "_CGLFlushDrawable") g_det_real_flush = rt->import_shim(slot);
+        if (!g_det_real_flush) die("--deterministic: shim de _CGLFlushDrawable não encontrado");
+        if (!rt->register_import("_CGLFlushDrawable", s_det_CGLFlushDrawable, &err))
+            die("--deterministic: _CGLFlushDrawable: " + err);
+    }
     ScGlRealOptions glo;
     glo.check_errors = o.gl_check;
     glo.quiet = !o.verbose;
@@ -553,7 +600,8 @@ int main(int argc, char **argv) {
                  loader->base_host(), loader->slide(), loader->stats().imports, loader->stats().init_funcs);
 
     set_progress("pilha guest");
-    std::unique_ptr<ScVirtualStack> stack = ScVirtualStack::create(size_t(o.stack_mb) << 20, 0, &err);
+    std::unique_ptr<ScVirtualStack> stack =
+        ScVirtualStack::create(size_t(o.stack_mb) << 20, o.deterministic ? kDetStackHint : 0, &err);
     if (!stack) die("pilha guest: " + err);
     CpuCtx ctx{};
     ctx.rsp = stack->top() - 512;
@@ -607,6 +655,12 @@ int main(int argc, char **argv) {
     const ScManualSdl3Stats s = sc_manual_sdl3_stats();
     const ScGlStats gs = sc_gl_real_stats();
     std::printf("simcity.main_rc=%d\n", rc);
+    if (o.deterministic)
+        std::printf("deterministic=sim (imagem 0x%" PRIx64 ", arena 0x%" PRIx64 ", pilha hint 0x%" PRIx64
+                    ", 1 CPU) det_flushes=%" PRIu64 " det_clock_ns=%" PRIu64 "\n",
+                    loader->base_host(), kDetArenaHint, kDetStackHint, g_det_flushes, sc_shims_det_clock_peek());
+    else
+        std::printf("deterministic=não\n");
     std::printf("simcity.main_ms=%.0f\n", main_ms);
     std::printf("simcity.total_ms=%.0f\n", ms_since(t_start));
     std::printf("canvas.initialized=%d window=%d overlay=%d\n", s.canvas_initialized, s.window_created, s.overlay_initialized);

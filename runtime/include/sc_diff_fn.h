@@ -46,6 +46,21 @@
  *                  globais vigiados, red zones e log de chamadas. Nos primeiros casos o oráculo
  *                  roda DUAS vezes a partir do mesmo snapshot (prova de determinismo do lado A).
  *
+ *   Fortaleza (auditoria adversária pré-Rust, P0-3/P1-6):
+ *   H1  __DATA inteiro (= __data/__bss/__common/… da imagem mapeada) é vigiado por página: antes de cada
+ *       lado as páginas graváveis da imagem ficam PROT_READ; a 1ª escrita (SIGBUS/SIGSEGV) marca a página
+ *       suja e a libera. Depois de A, as páginas sujas são salvas e RESTAURADAS da linha de base; B roda
+ *       sobre a mesma imagem que A viu; as páginas sujas de A ∪ B são comparadas byte a byte (palavras de
+ *       8 B que são ponteiros para arena/pilha passam pela mesma bijeção do grafo) e restauradas. Faixas
+ *       voláteis podem ser ignoradas (ScDiffCase::image_ignore). Custo: ~4 mprotect por caso + 1 falta por
+ *       página escrita — sem copiar os 3 MB de __DATA.
+ *   H2  a sequência de malloc/calloc/realloc/free de cada lado (tipo, tamanho, bloco) é gravada e
+ *       comparada evento a evento, junto com o saldo de blocos guest vivos (pega vazamento / alocação
+ *       extra que o grafo alcançável não vê).
+ *   xmm o retorno em xmm é OBRIGATORIAMENTE declarado (ScDiffRetSpec::xmm): Scratch (retorno inteiro,
+ *       xmm voláteis), Masked (xmm0..xmm7 com máscara) ou Strict (xmm0..xmm7 completos). Spec sem
+ *       declaração é recusada — nunca mais "retorno float não comparado" em silêncio.
+ *
  * Endereços são host (= guest + slide, D3). Não é thread-safe: um ScDiffEnv por processo (ele
  * instala o runtime em g_sc_dispatch).
  */
@@ -327,6 +342,62 @@ struct ScDiffEnvOptions {
     uint32_t lifted_count = 0;
     /* Desvia malloc/RNG/relógio para estado por lado durante as execuções (D9). */
     bool route_controlled_imports = true;
+    /* H1: instala o vigia de escrita de __DATA (SIGBUS/SIGSEGV encadeados aos tratadores anteriores). */
+    bool image_write_watch = true;
+};
+
+/* ---- H1: vigia de escrita das páginas graváveis da imagem ---------------------------------------- */
+
+/* Seção gravável da imagem (do Mach-O): diagnóstico "__bss+0x1234". */
+struct ScImageSection {
+    std::string name;
+    uint64_t lo = 0, hi = 0; /* host */
+};
+
+/* Páginas de [lo, hi) (host, alinhadas à página do host) sob proteção de escrita entre arm() e
+ * disarm(); cada página escrita é registrada uma vez e liberada. Um por processo (o do ScDiffEnv). */
+class ScImageWatch {
+public:
+    bool init(uint64_t lo, uint64_t hi, std::string *err);
+    bool ready() const { return lo_ != 0; }
+    uint64_t lo() const { return lo_; }
+    uint64_t hi() const { return hi_; }
+    uint64_t page_size() const { return page_; }
+    size_t pages() const { return npages_; }
+    void arm();    /* limpa as marcas e protege tudo */
+    void disarm(); /* desprotege tudo */
+    bool armed() const { return armed_; }
+    /* páginas escritas desde o último arm() (índices, em ordem de 1ª escrita) */
+    const uint32_t *dirty() const { return dirty_list_.data(); }
+    size_t dirty_count() const { return ndirty_; }
+    uint64_t page_addr(uint32_t i) const { return lo_ + uint64_t(i) * page_; }
+    /* chamado pelo tratador de sinal: true se a falta era nossa (página liberada) */
+    bool on_fault(uint64_t addr);
+
+private:
+    uint64_t lo_ = 0, hi_ = 0, page_ = 0;
+    size_t npages_ = 0;
+    std::vector<uint8_t> mark_;
+    std::vector<uint32_t> dirty_list_;
+    volatile size_t ndirty_ = 0;
+    volatile bool armed_ = false;
+};
+
+/* Faixa da imagem a ignorar na comparação H1 (guest = endereço original 0x1000xxxxx). */
+struct ScImageRange {
+    const char *name = nullptr;
+    uint64_t guest = 0;
+    uint64_t size = 0;
+};
+
+/* H2: um evento do alocador guest de um lado. */
+enum class ScAllocKind : uint8_t { Malloc, Calloc, Realloc, Free, BadFree };
+const char *sc_alloc_kind_name(ScAllocKind k);
+struct ScAllocEvent {
+    ScAllocKind kind = ScAllocKind::Malloc;
+    uint64_t size = 0;   /* tamanho pedido (free: tamanho do bloco liberado) */
+    int64_t block = -1;  /* bloco da arena criado (malloc/calloc/realloc) ou liberado (free); -1 = falhou */
+    int64_t old_block = -1; /* realloc: bloco antigo */
 };
 
 class ScDiffEnv {
@@ -365,8 +436,15 @@ public:
         uint64_t rng = 0;
         uint64_t clock_ns = 0;
         uint64_t mallocs = 0, frees = 0, alloc_failures = 0;
+        std::vector<ScAllocEvent> allocs; /* H2: sequência completa do lado */
     };
     SideState &side_state(int side) { return st_[side & 1]; }
+
+    /* H1 */
+    ScImageWatch &image_watch() { return watch_; }
+    const std::vector<ScImageSection> &image_sections() const { return sections_; }
+    /* "__bss+0x1234" (ou "imagem+0x…" fora das seções conhecidas) */
+    std::string describe_image(uint64_t host_addr) const;
 
 private:
     ScDiffEnv() = default;
@@ -382,6 +460,8 @@ private:
     SideState st_[2];
     int active_ = -1;
     CpuCtx bind_ctx_{};
+    ScImageWatch watch_;
+    std::vector<ScImageSection> sections_;
 };
 
 /* ---- PRNG e gerador de casos ----------------------------------------------------------------------- */
@@ -463,12 +543,23 @@ private:
 
 enum class ScRetKind : uint8_t { None, Scalar, Pointer, Auto };
 
+/* Política de comparação dos xmm na saída (obrigatória). */
+enum class ScXmmPolicy : uint8_t {
+    Unspecified, /* spec recusada (a menos que xmm0_mask/xmm1_mask/xmm_mask tenham algum bit: = Masked) */
+    Scratch,     /* retorno/efeito não-float DECLARADO: xmm0..xmm15 são voláteis e não são comparados */
+    Masked,      /* xmm0..xmm7 comparados com as máscaras (pelo menos uma não nula) */
+    Strict,      /* xmm0..xmm7 comparados nos 128 bits */
+};
+const char *sc_xmm_policy_name(ScXmmPolicy p);
+
 struct ScDiffRetSpec {
     ScRetKind rax = ScRetKind::Auto;
     uint64_t rax_mask = ~0ull; /* bool: 0xFF; int32: 0xFFFFFFFF */
     uint64_t rdx_mask = 0;     /* 2º registrador de retorno (0 = não compara) */
-    uint64_t xmm0_mask[2] = {0, 0}; /* bits comparados (lane baixa, lane alta) */
+    ScXmmPolicy xmm = ScXmmPolicy::Unspecified;
+    uint64_t xmm0_mask[2] = {0, 0}; /* bits comparados (lane baixa, lane alta) — atalhos de xmm_mask[0/1] */
     uint64_t xmm1_mask[2] = {0, 0};
+    uint64_t xmm_mask[8][2] = {};   /* Masked: máscara por registrador xmm0..xmm7 */
 };
 inline constexpr uint64_t kScMaskF32 = 0xFFFFFFFFull;
 inline constexpr uint64_t kScMaskF64 = ~0ull;
@@ -506,6 +597,13 @@ struct ScDiffCase {
     uint32_t determinism_checks = 16; /* primeiros N casos: oráculo 2× do mesmo snapshot */
     uint32_t max_diags = 8;
     uint32_t stop_after = 0; /* parar após N casos divergentes (0 = rodar tudo) */
+    /* H1: compara as escritas em __DATA (páginas vigiadas) entre A e B; os `globals` declarados acima
+     * são comparados pelo grafo e ficam fora desta comparação. A restauração de __DATA entre os lados
+     * (e depois de cada caso) acontece sempre, mesmo com a comparação desligada. */
+    bool compare_image_data = true;
+    std::vector<ScImageRange> image_ignore; /* faixas voláteis (ex.: estado interno de um alocador) */
+    /* H2: compara a sequência de eventos do alocador guest e o saldo de blocos vivos. */
+    bool compare_alloc_sequence = true;
     /* Gancho de teste do próprio harness: altera o resultado de B após a execução. */
     std::function<void(uint32_t case_index, CpuCtx &ctx_b, ScDiffEnv &env)> mutate_b;
 };
@@ -520,6 +618,10 @@ struct ScDiffReport {
     uint64_t graph_mismatches = 0;
     uint64_t call_mismatches = 0;
     uint64_t heap_violations = 0;
+    uint64_t image_mismatches = 0;  /* H1: casos com escrita em __DATA divergente */
+    uint64_t alloc_mismatches = 0;  /* H2: casos com sequência de alocação / saldo divergente */
+    uint64_t image_pages_dirty = 0; /* H1: páginas de __DATA escritas (soma dos lados, todos os casos) */
+    uint64_t alloc_events = 0;      /* H2: eventos de alocação comparados (lado A) */
     uint64_t determinism_failures = 0;
     uint64_t determinism_checked = 0;
     uint64_t nodes_compared = 0;

@@ -16,6 +16,11 @@
 // 4. Heap por lado: função estilo-levantada que chama o import _malloc pelo dispatch (D4) vs C++
 //    migrado; os blocos novos nascem em arenas diferentes e são casados pela bijeção (retorno
 //    ponteiro + lista) → 0 divergências; tamanho/estado errados → acusados.
+// 5. Fortaleza (auditoria adversária P0-3/P1-6): H1 (__DATA vigiado por página, restaurado entre A e B,
+//    ponteiros para a arena guardados em global casados pela bijeção), H2 (sequência malloc/free +
+//    saldo de blocos vivos) e política xmm obrigatória. Positivos com 0 divergências e 3 mutações
+//    DETECTADAS: (a) escrita silenciosa num global de __bss, (b) alocação extra/vazamento de heap,
+//    (c) 1 ulp em xmm0 — cada uma também rodada com a checagem desligada para provar que o furo era real.
 #include "sc_diff_fn.h"
 
 #include <cinttypes>
@@ -418,6 +423,7 @@ void build_fnv(ScDiffBuilder &b) {
 ScDiffCase region_case(ScFn migrated) {
     ScDiffCase c;
     c.name = "GB::RegionIsValid";
+    c.ret.xmm = ScXmmPolicy::Scratch; /* retorno inteiro: xmm voláteis, declarado */
     c.recomp_fn = &sc_fn_100396230;
     c.migrated_fn = migrated;
     c.build = build_region_is_valid;
@@ -432,6 +438,7 @@ ScDiffCase region_case(ScFn migrated) {
 ScDiffCase fnv_case(ScFn migrated) {
     ScDiffCase c;
     c.name = "EA::StdC::FNV1_String8";
+    c.ret.xmm = ScXmmPolicy::Scratch; /* retorno inteiro: xmm voláteis, declarado */
     c.recomp_fn = &sc_fn_1001b5990;
     c.migrated_fn = migrated;
     c.build = build_fnv;
@@ -668,6 +675,7 @@ template <FxBug Bug> void SetIntParamsWrapper(CpuCtx *c) {
 ScDiffCase fx_case(ScFn migrated) {
     ScDiffCase c;
     c.name = "GB::cEcoGameEffect::SetIntParams";
+    c.ret.xmm = ScXmmPolicy::Scratch; /* retorno inteiro: xmm voláteis, declarado */
     c.recomp_fn = &sc_fn_100920440;
     c.migrated_fn = migrated;
     c.build = build_set_int_params;
@@ -796,6 +804,7 @@ void build_push_front(ScDiffBuilder &b) {
 ScDiffCase push_case(ScFn migrated) {
     ScDiffCase c;
     c.name = "push_front (malloc guest por lado)";
+    c.ret.xmm = ScXmmPolicy::Scratch; /* retorno inteiro: xmm voláteis, declarado */
     c.recomp_fn = &push_front_liftedish;
     c.migrated_fn = migrated;
     c.build = build_push_front;
@@ -847,6 +856,212 @@ void test_guest_heap(ScDiffEnv &env) {
     }
 }
 
+/* =================================================================================================
+ * Teste 5 — H1 (__DATA), H2 (sequência do alocador) e política xmm obrigatória
+ * ================================================================================================= */
+
+constexpr uint64_t kCounterGuest = 0x101200000ull; /* __common: contador + ponteiro guardado (H1 positivo) */
+constexpr uint64_t kSilentGuest = 0x100fbc100ull;  /* __bss: alvo da escrita silenciosa (mutação a) */
+constexpr uint64_t kImageBaseGuest = 0x100000000ull;
+
+uint64_t gimg(const CpuCtx *c, uint64_t guest) { return reinterpret_cast<uint64_t>(c->image_base_host) + (guest - kImageBaseGuest); }
+
+/* Estilo levantado: uint32 bump(uint32 v) { g_count += v; g_last = malloc(16); g_last->v = v; return g_count; }
+ * (g_count/g_last em __common; malloc pelo slot do import + dispatch D4). */
+void bump_liftedish(CpuCtx *c) {
+    const uint64_t g = gimg(c, kCounterGuest);
+    const uint32_t v = uint32_t(c->rsi);
+    const uint32_t cnt = load<uint32_t>(g) + v;
+    store<uint32_t>(g, cnt);
+    c->rdi = 16;
+    sc_push64(c, kScGuestReturnSentinel);
+    sc_dispatch(c, g_malloc_slot);
+    const uint64_t n = c->rax;
+    store<uint64_t>(n, v);
+    store<uint64_t>(n + 8, cnt);
+    store<uint64_t>(g + 8, n); /* ponteiro para a arena guardado num global */
+    c->rax = cnt;
+    c->rsp += 8;
+}
+/* Bug 1: escrita silenciosa em __bss; Bug 2: malloc(16) extra descartado (vazamento); Bug 3: ++ em vez de += v. */
+template <int Bug> void bump_migrated(CpuCtx *c) {
+    const uint64_t g = gimg(c, kCounterGuest);
+    const uint32_t v = uint32_t(c->rsi);
+    const uint32_t cnt = load<uint32_t>(g) + (Bug == 3 ? 1u : v);
+    store<uint32_t>(g, cnt);
+    c->rdi = 16;
+    sc_call_guest(c, g_malloc_slot);
+    const uint64_t n = c->rax;
+    store<uint64_t>(n, v);
+    store<uint64_t>(n + 8, cnt);
+    store<uint64_t>(g + 8, n);
+    if constexpr (Bug == 1) store<uint8_t>(gimg(c, kSilentGuest), 1);
+    if constexpr (Bug == 2) {
+        c->rdi = 16;
+        sc_call_guest(c, g_malloc_slot); /* bloco nunca guardado: o grafo alcançável não o vê */
+    }
+    scdiff::ret(c, cnt);
+}
+
+void build_bump(ScDiffBuilder &b) { b.arg32(1, b.rng().below(1000)); }
+
+ScDiffCase bump_case(ScFn migrated) {
+    ScDiffCase c;
+    c.name = "bump (global __common + malloc guardado)";
+    c.recomp_fn = &bump_liftedish;
+    c.migrated_fn = migrated;
+    c.build = build_bump;
+    c.int_args = 0;
+    c.ret.rax = ScRetKind::Scalar;
+    c.ret.rax_mask = 0xFFFFFFFFull;
+    c.ret.xmm = ScXmmPolicy::Scratch;
+    c.cases = 2000;
+    c.seed = 0xB0B0ull;
+    return c;
+}
+
+/* Estilo levantado: float lerp(float a, float b, float t) = a + t*(b - a), xmm0..xmm2 → xmm0 (lane 0),
+ * com xmm3 de rascunho (como o código compilado faria). */
+float f32(const ScXmm &x) {
+    float f;
+    std::memcpy(&f, &x.u32[0], 4);
+    return f;
+}
+void set_f32(ScXmm &x, float f) { std::memcpy(&x.u32[0], &f, 4); }
+void lerp_liftedish(CpuCtx *c) {
+    const float a = f32(c->xmm[0]), b = f32(c->xmm[1]), t = f32(c->xmm[2]);
+    const float d = b - a;
+    set_f32(c->xmm[3], d);
+    set_f32(c->xmm[0], a + t * d);
+    c->rsp += 8;
+}
+/* Bug 1: 1 ulp a mais no resultado quando t > 0,5. */
+template <int Bug> void lerp_migrated(CpuCtx *c) {
+    const float a = f32(c->xmm[0]), b = f32(c->xmm[1]), t = f32(c->xmm[2]);
+    float r = a + t * (b - a);
+    if (Bug == 1 && t > 0.5f) {
+        uint32_t u;
+        std::memcpy(&u, &r, 4);
+        ++u;
+        std::memcpy(&r, &u, 4);
+    }
+    set_f32(c->xmm[0], r);
+    scdiff::ret(c, c->rax);
+}
+void build_lerp(ScDiffBuilder &b) {
+    ScDiffRng &r = b.rng();
+    auto f = [&](float lo, float hi) { return lo + (hi - lo) * float(r.below(1u << 24)) / float(1u << 24); };
+    float a = f(-1000, 1000), bb = f(-1000, 1000), t = f(0, 1);
+    if (b.edge()) {
+        static const float kEdge[][3] = {{0, 0, 0}, {1, 2, 0.5f}, {-0.0f, 0.0f, 1}, {1e-40f, 2e-40f, 0.75f}, {3.4e38f, -3.4e38f, 0.6f}};
+        const auto &e = kEdge[b.case_index() % 5];
+        a = e[0], bb = e[1], t = e[2];
+    }
+    uint32_t u;
+    std::memcpy(&u, &a, 4);
+    b.argf32(0, u);
+    std::memcpy(&u, &bb, 4);
+    b.argf32(1, u);
+    std::memcpy(&u, &t, 4);
+    b.argf32(2, u);
+}
+ScDiffCase lerp_case(ScFn migrated, ScXmmPolicy pol) {
+    ScDiffCase c;
+    c.name = "lerp (retorno float em xmm0)";
+    c.recomp_fn = &lerp_liftedish;
+    c.migrated_fn = migrated;
+    c.build = build_lerp;
+    c.ret.rax = ScRetKind::None;
+    c.ret.xmm = pol;
+    if (pol == ScXmmPolicy::Masked) c.ret.xmm0_mask[0] = kScMaskF32;
+    c.cases = 2000;
+    c.edge_cases = 5;
+    c.seed = 0x1E4Bull;
+    return c;
+}
+
+void test_fortress(ScDiffEnv &env) {
+    std::printf("[5] fortaleza: H1 __DATA (%zu páginas de %" PRIu64 " B vigiadas, seções %zu), H2 alocador, xmm obrigatória\n",
+                env.image_watch().pages(), env.image_watch().page_size(), env.image_sections().size());
+    CHECK(env.image_watch().ready());
+    CHECK(env.image_watch().pages() >= 100);
+    CHECK(env.describe_image(env.img(kSilentGuest)).rfind("__bss+0x40", 0) == 0);
+    CHECK(env.describe_image(env.img(kCounterGuest)).rfind("__common+", 0) == 0);
+    /* ---- H1/H2 positivo: global escrito + ponteiro para a arena guardado em global, 0 divergências ---- */
+    {
+        ScDiffReport r;
+        const bool ok = sc_diff_run_suite(bump_case(&bump_migrated<0>), &r);
+        report(r);
+        CHECK(ok);
+        CHECK(r.cases_run == 4000);
+        CHECK(r.divergences == 0);
+        CHECK(r.image_pages_dirty >= 2 * 4000); /* A e B escrevem a página do contador em todo caso */
+        CHECK(r.alloc_events == 4000);
+        CHECK(r.determinism_checked == 32 && r.determinism_failures == 0);
+        CHECK(load<uint32_t>(env.img(kCounterGuest)) == 0); /* imagem de volta à linha de base */
+        CHECK(load<uint64_t>(env.img(kCounterGuest) + 8) == 0);
+    }
+    expect_detected(bump_case(&bump_migrated<3>), "global += 1 em vez de += v", "ret rax: 0x", 4);
+    /* ---- mutação (a): escrita silenciosa em __bss ---- */
+    expect_detected(bump_case(&bump_migrated<1>), "(a) escrita silenciosa em __bss",
+                    "imagem __bss+0x40 (guest 0x100fbc100): byte mismatch 0x00 vs 0x01 (base 0x00 — escrita só no lado B", 0);
+    {
+        ScDiffCase c = bump_case(&bump_migrated<1>);
+        c.compare_image_data = false; /* o sc_diff_fn de antes: cego */
+        ScDiffReport r;
+        CHECK(sc_diff_run_suite(c, &r));
+        std::printf("    (a) com H1 desligado: %" PRIu64 " divergências em %" PRIu64 " execuções (furo que o H1 fecha)\n", r.divergences,
+                    r.cases_run);
+        CHECK(r.divergences == 0);
+        CHECK(load<uint8_t>(env.img(kSilentGuest)) == 0); /* restaurada mesmo sem comparar */
+        c.compare_image_data = true;
+        c.image_ignore = {{"volátil", kSilentGuest, 1}}; /* região declarada volátil: ignorada */
+        CHECK(sc_diff_run_suite(c, &r));
+        CHECK(load<uint8_t>(env.img(kSilentGuest)) == 0);
+    }
+    /* ---- mutação (b): alocação extra / vazamento ---- */
+    expect_detected(bump_case(&bump_migrated<2>), "(b) malloc(16) extra (vazamento)",
+                    "heap: A fez 1 eventos de alocação, B fez 2 (1º sobrando em B: malloc(16)→blk#", 0);
+    {
+        ScDiffCase c = bump_case(&bump_migrated<2>);
+        c.stop_after = 1;
+        ScDiffReport r;
+        sc_diff_run_suite(c, &r);
+        CHECK(contains(r.diags, "heap: blocos guest vivos ao fim A=1 (16 B) vs B=2 (32 B) — vazamento ou alocação extra"));
+        CHECK(r.alloc_mismatches == 1);
+        c.compare_alloc_sequence = false; /* o sc_diff_fn de antes: cego */
+        c.stop_after = 0;
+        CHECK(sc_diff_run_suite(c, &r));
+        std::printf("    (b) com H2 desligado: %" PRIu64 " divergências em %" PRIu64 " execuções (furo que o H2 fecha)\n", r.divergences,
+                    r.cases_run);
+        CHECK(r.divergences == 0);
+    }
+    /* ---- xmm: retorno float ---- */
+    {
+        ScDiffReport r;
+        const bool ok = sc_diff_run_suite(lerp_case(&lerp_migrated<0>, ScXmmPolicy::Masked), &r);
+        report(r);
+        CHECK(ok);
+        CHECK(r.cases_run == 4000);
+    }
+    expect_detected(lerp_case(&lerp_migrated<1>, ScXmmPolicy::Masked), "(c) 1 ulp em xmm0 (Masked F32)", "ret xmm0[lane64 0]: 0x", 8);
+    {
+        ScDiffReport r;
+        CHECK(!sc_diff_run_suite(lerp_case(&lerp_migrated<1>, ScXmmPolicy::Unspecified), &r));
+        std::printf("    (c) política xmm não declarada → %s\n", r.diags.empty() ? "-" : r.diags[0].c_str());
+        CHECK(r.cases_run == 0);
+        CHECK(contains(r.diags, "incompleta: declare ret.xmm"));
+        CHECK(sc_diff_run_suite(lerp_case(&lerp_migrated<1>, ScXmmPolicy::Scratch), &r)); /* declarado volátil: não compara */
+        CHECK(r.divergences == 0);
+        ScDiffCase c = lerp_case(&lerp_migrated<0>, ScXmmPolicy::Masked);
+        c.ret.xmm0_mask[0] = 0;
+        CHECK(!sc_diff_run_suite(c, &r)); /* Masked sem máscara */
+        CHECK(contains(r.diags, "Masked sem nenhuma máscara"));
+    }
+    /* Strict: o rascunho em xmm3 do "levantado" também é comparado (o migrado não o escreve) */
+    expect_detected(lerp_case(&lerp_migrated<0>, ScXmmPolicy::Strict), "Strict: xmm3 de rascunho", "ret xmm3[lane64 0]: 0x", 0);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -869,6 +1084,7 @@ int main(int argc, char **argv) {
     test_real_pure(*env);
     test_virtual_calls(*env);
     test_guest_heap(*env);
+    test_fortress(*env);
     std::printf("test_diff_fn: %d checks, %d falhas\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }
