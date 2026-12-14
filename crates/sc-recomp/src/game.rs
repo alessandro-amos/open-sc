@@ -50,11 +50,22 @@ pub struct EmitOptions {
     /// `emit --file-layout metadata/file_layout.toml` ([`layout`]): caminho reconstruído para as
     /// funções sem `source_path` (em vez de `<module>/_no_source.cpp`).
     pub file_layout: Option<Arc<FileLayout>>,
+    /// `--prune-unreachable <TSV>`: conjunto de endereços inalcançáveis (gerado por
+    /// `sc-analyze reachability`) que viram stubs `__builtin_trap()` em vez de código levantado.
+    pub prune_unreachable: Option<Arc<BTreeSet<u64>>>,
 }
 
 impl Default for EmitOptions {
     fn default() -> Self {
-        EmitOptions { jobs: par::default_jobs(), lift: LiftOptions::default(), annotate: None, typed: None, split_by_class: false, file_layout: None }
+        EmitOptions {
+            jobs: par::default_jobs(),
+            lift: LiftOptions::default(),
+            annotate: None,
+            typed: None,
+            split_by_class: false,
+            file_layout: None,
+            prune_unreachable: None,
+        }
     }
 }
 
@@ -62,6 +73,7 @@ impl Default for EmitOptions {
 pub struct EmitStats {
     pub functions: usize,
     pub lifted: usize,
+    pub pruned: usize,
     pub stub: usize,
     pub manual: usize,
     /// `.cpp` de funções / todos os `.cpp`.
@@ -165,6 +177,7 @@ fn render_source(
     funcs: &[&Func],
     ovs: &Overrides,
     lifted: &BTreeMap<u64, &LiftedFn>,
+    pruned: Option<&BTreeSet<u64>>,
     jt: &BTreeMap<u64, u32>,
     trace_vcall: bool,
     typed: Option<(&BTreeMap<u64, Offsets>, &BTreeMap<u64, String>)>,
@@ -172,9 +185,11 @@ fn render_source(
 ) -> String {
     let SourceNames { decl: decl_names, no_so } = *names;
     let mode = |a: u64| ovs.get(&a).map(|o| o.mode);
+    let is_pruned = |a: u64| pruned.is_some_and(|p| p.contains(&a)) && !ovs.contains_key(&a);
     let n_manual = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Manual)).count();
     let n_stub = funcs.iter().filter(|f| mode(f.addr) == Some(Mode::Stub)).count();
-    let n_lifted = funcs.len() - n_manual - n_stub;
+    let n_pruned = funcs.iter().filter(|f| is_pruned(f.addr)).count();
+    let n_lifted = funcs.len() - n_manual - n_stub - n_pruned;
 
     // Declarações: definidas aqui ∪ chamadas diretamente daqui, em ordem de endereço (D1).
     let defined: BTreeSet<u64> =
@@ -191,7 +206,12 @@ fn render_source(
     let mut o = String::with_capacity(code_len + decls.len() * 48 + 1024);
     emit::banner(&mut o, Tool::Emit, "Codigo levantado (x86_64 -> C++20): uma funcao C++ por funcao original, em ordem de endereco.");
     let _ = writeln!(o, "// Compilar com: {CXXFLAGS_LINE} (nunca -ffast-math).");
-    emit::origin_header_ex(&mut o, funcs, &format!("levantadas: {n_lifted}, stub: {n_stub}, manual em src/manual: {n_manual}"), no_so);
+    let summary_counts = if n_pruned > 0 {
+        format!("levantadas: {n_lifted}, podadas: {n_pruned}, stub: {n_stub}, manual em src/manual: {n_manual}")
+    } else {
+        format!("levantadas: {n_lifted}, stub: {n_stub}, manual em src/manual: {n_manual}")
+    };
+    emit::origin_header_ex(&mut o, funcs, &summary_counts, no_so);
     o.push_str("#include \"sc_lift_rt.h\"\n");
     if let Some((offs, _)) = typed {
         o.push_str("#include \"sc_typed_rt.h\"\n\n");
@@ -246,6 +266,10 @@ fn render_source(
                 o.push_str(&verify::emit_stub_line(f.addr));
                 o.push('\n');
             }
+            None if is_pruned(f.addr) => {
+                let _ = writeln!(o, "// podada (--prune-unreachable): inalcançável no grafo de chamadas");
+                let _ = writeln!(o, "extern \"C\" void {sym}(CpuCtx *ctx) {{\n    (void)ctx;\n    __builtin_trap();\n}}\n");
+            }
             None => match typed.and_then(|t| t.1.get(&f.addr)) {
                 // `--typed`: função que caiu no emissor clássico, byte a byte; fora do clang-format
                 Some(why) => {
@@ -299,9 +323,25 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
         None => None,
     };
 
-    // 1. Levanta todas as funções que não são override, em paralelo (resultado por endereço).
+    // 1. Levanta todas as funções que não são override nem podadas, em paralelo (resultado por endereço).
     let t0 = Instant::now();
-    let todo: Vec<u64> = inp.funcs.keys().copied().filter(|a| !ovs.contains_key(a)).collect();
+    let pruned_set = opts.prune_unreachable.as_deref();
+    let mut n_pruned_total = 0usize;
+    let todo: Vec<u64> = inp
+        .funcs
+        .keys()
+        .copied()
+        .filter(|a| {
+            if ovs.contains_key(a) {
+                return false;
+            }
+            if pruned_set.is_some_and(|p| p.contains(a)) {
+                n_pruned_total += 1;
+                return false;
+            }
+            true
+        })
+        .collect();
     // Passo 5.2b: prova global (`--native-sig`) antes do levantamento.
     let mut native_global = None;
     let tcx_native: Option<Arc<TypedCtx>> = match &opts.typed {
@@ -389,7 +429,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let decl_names = want_decl_names.then_some(&readable);
     let rendered = par::map(&groups, jobs, |(_, funcs)| {
         let no_so = no_so_notes(funcs, fl, &readable);
-        render_source(funcs, ovs, &by_addr, &jt, opts.lift.trace_vcall, opts.typed.as_ref().map(|_| (&offsets, &fb_fns)), &SourceNames { decl: decl_names, no_so: &no_so })
+        render_source(funcs, ovs, &by_addr, pruned_set, &jt, opts.lift.trace_vcall, opts.typed.as_ref().map(|_| (&offsets, &fb_fns)), &SourceNames { decl: decl_names, no_so: &no_so })
     });
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     for ((path, _), text) in groups.iter().zip(rendered) {
@@ -401,6 +441,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     let mut st = EmitStats {
         functions: inp.funcs.len(),
         lifted: fns.len(),
+        pruned: n_pruned_total,
         stub: ovs.values().filter(|o| o.mode == Mode::Stub).count(),
         manual: ovs.values().filter(|o| o.mode == Mode::Manual).count(),
         source_files: groups.len(),
@@ -441,7 +482,7 @@ pub fn generate(inp: &Input, prog: &Program, ovs: &Overrides, opts: &EmitOptions
     // 3. Verificação independente do texto gerado.
     let t2 = Instant::now();
     let report = verify::verify_emit(&files, inp, ovs)?;
-    ensure!(report.lifted == st.lifted && report.stub == st.stub, "contagens da verificação ≠ do gerador");
+    ensure!(report.lifted == st.lifted + st.pruned && report.stub == st.stub, "contagens da verificação ≠ do gerador");
     let timings = Timings { lift: lift_t, render: render_t, verify: t2.elapsed() };
     Ok(EmitGenerated { files, stats: st, report, timings })
 }

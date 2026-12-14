@@ -9,6 +9,7 @@ mod index;
 mod lists;
 mod macho;
 mod overrides;
+mod reachability;
 mod symtab;
 mod types;
 
@@ -20,7 +21,7 @@ const DEFAULT_BIN: &str = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
 fn usage() -> ! {
     eprintln!(
         "uso: sc-analyze <subcomando> [--bin CAMINHO]\n\
-         subcomandos:\n  info      segmentos, seções, contagens de símbolos/STABS/fixups\n  audit [DIR]  Fase 0: descida recursiva, ISA, jmp indireto (saída em DIR, padrão out/phase0)\n  index [DIR]  Fase 1: symbols.sqlite + fixups.bin e Gate 1(a,b,c) (saída em DIR, padrão out/phase1)\n  types [--db P] [--data-dir D] [--vptr-trace T] [--out DIR]  Fase 5.1B: tipos, layouts, vtables, FNV, headers"
+         subcomandos:\n  info      segmentos, seções, contagens de símbolos/STABS/fixups\n  audit [DIR]  Fase 0: descida recursiva, ISA, jmp indireto (saída em DIR, padrão out/phase0)\n  index [DIR]  Fase 1: symbols.sqlite + fixups.bin e Gate 1(a,b,c) (saída em DIR, padrão out/phase1)\n  types [--db P] [--data-dir D] [--vptr-trace T] [--out DIR]  Fase 5.1B: tipos, layouts, vtables, FNV, headers\n  reachability [--db P] [--overrides O] [--cov F ...] [--vptr-trace T] [--out DIR]  Tree-shaking estático do grafo de chamadas"
     );
     std::process::exit(2)
 }
@@ -65,6 +66,13 @@ fn main() -> Result<()> {
             let o = types::Opts::parse(&bin, &args[1..])?;
             let r = types::run(&img, &imps, &o)?;
             print!("{}", r.summary);
+            Ok(())
+        }
+        "reachability" => {
+            let fx = fixups::parse(&img)?;
+            let o = reachability::Opts::parse(&args[1..])?;
+            let s = reachability::run(&img, &fx, &o)?;
+            print!("{s}");
             Ok(())
         }
         _ => bail!("subcomando desconhecido: {cmd}"),

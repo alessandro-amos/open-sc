@@ -337,6 +337,8 @@ struct Options {
     uint32_t frames = 300;                 /* --frames: trocas de buffer (Canvas::Tick) até pedir a saída */
     uint32_t load_after_frames = 2;        /* --load-after-frames: quando pedir a cidade (--city) */
     std::string scgame_dir;                /* --scgame-dir: bundle-sombra + HOME/TMPDIR (recriado a cada rodada) */
+    std::string gameplay_script;           /* --gameplay-script: none|layers|tools|disasters|all (cobertura SC::) */
+    int32_t disaster_idx = -1;             /* --disaster-idx: -1 = todos, >=0 = só o i-ésimo desastre */
     std::string exe_path;                  /* derivado: executável-sombra (_NSGetExecutablePath) */
     bool deterministic = false;
     bool skip_setup_resources = false;
@@ -353,7 +355,7 @@ inline void usage(const char *tool) {
                  "        [--ticks N=1000] [--checkpoint-every K=100] [--mxcsr 0x1F80|0x9F80] [--deterministic]\n"
                  "        [--out-dir dir] [--max-records N] [--arena-mb MB=2048] [--skip-setup-resources] [--verbose] [--quiet]\n"
                  "        [--script-actions] [--checkpoint-prefix NAME=checkpoint] [--tick-offset N=0]\n"
-                 "        scgame: [--frames N=300] [--load-after-frames N=2] [--scgame-dir DIR] (--checkpoint-every = frames)\n",
+                 "        scgame: [--frames N=300] [--load-after-frames N=2] [--scgame-dir DIR] [--gameplay-script none|layers|tools|disasters|all]\n",
                  tool);
 }
 
@@ -450,6 +452,18 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
             if (!next_u32(&o->load_after_frames)) return false;
         } else if (a == "--scgame-dir") {
             if (!next(&o->scgame_dir)) return false;
+        } else if (a == "--gameplay-script") {
+            if (!next(&o->gameplay_script)) return false;
+            if (o->gameplay_script == "none") o->gameplay_script.clear();
+            else if (o->gameplay_script != "layers" && o->gameplay_script != "tools" &&
+                     o->gameplay_script != "disasters" && o->gameplay_script != "all") {
+                *err = "--gameplay-script desconhecido: " + o->gameplay_script + " (none|layers|tools|disasters|all)";
+                return false;
+            }
+        } else if (a == "--disaster-idx") {
+            uint32_t v = 0;
+            if (!next_u32(&v)) return false;
+            o->disaster_idx = int32_t(v);
         } else if (a == "--script-actions" && !has_eq) {
             o->script_actions = true;
         } else if (a == "--max-records") {
@@ -1421,7 +1435,57 @@ inline constexpr uint64_t kJsonCtor = 0x1004e4310, kJsonDtor = 0x1004e4320, kJso
                           kStrKey = 0x100e737c4 /* "key" */;
 inline constexpr uint64_t kAllocatorCtor = 0x100003170, kStringCtor = 0x10004a130, kStringDtor = 0x100005b30;
 inline constexpr uint64_t kNetUIManager = 0x100daad30, kSetOfflineGameState = 0x100dab190;
+/* Gameplay script (--gameplay-script): endereços de symbols.sqlite / src/recomp */
+inline constexpr uint64_t kLayerVecOff = 0x2150;            /* SC::cLayerManager::mLayers (eastl::vector<cLayer>) */
+inline constexpr uint64_t kLayerVecSize = 0x100042ee0;      /* eastl::vector<SC::cLayer>::size() const */
+inline constexpr uint64_t kLayerToggle = 0x100c58ee0;       /* SC::cLayerManager::ToggleLayer(int, bool) */
+inline constexpr uint64_t kScriptsNumUnits = 0x10043eff0;   /* GB::cEcoGameScripts::NumUnitEntries() const */
+inline constexpr uint64_t kScriptsUnitEntry = 0x10043f040;  /* GB::cEcoGameScripts::UnitEntryFromIndex(int) const */
+inline constexpr uint64_t kGetPropAsInt = 0x10000a8a0;      /* SP::GetPropertyAsInt(cPropertyList const*, uint32, int*) */
+inline constexpr uint32_t kPropDisasterType = 0x0d4ba1a5u;  /* propriedade lida por SC::cDisasterGame::UnitCreate */
+inline constexpr uint64_t kUiLayerManagerVt = 0xf8;         /* SC::cGameUI::LayerManager() */
+inline constexpr uint64_t kUiGameScriptsVt = 0x70;          /* SC::cGameUI::GameScripts() */
+inline constexpr uint64_t kUiSetSelectedUnitVt = 0x1b8;     /* SC::cGameUI::SetSelectedUnit(int) */
+inline constexpr uint64_t kUiSetUnitUnderMouseVt = 0x1c0;   /* SC::cGameUI::SetUnitUnderMouse(int) */
+inline constexpr uint64_t kUiSetRolloverUnitVt = 0x1d8;     /* SC::cGameUI::SetRolloverUnit(int) */
+inline constexpr uint64_t kUiNumToolsVt = 0x240;            /* SC::cGameUI::NumTools() */
+inline constexpr uint64_t kUiToolFromIndexVt = 0x248;       /* SC::cGameUI::ToolFromIndex(int) */
+inline constexpr uint64_t kUiActivateToolVt = 0x278;        /* SC::cGameUI::UIActivateTool(int) */
+inline constexpr uint64_t kUiDeactivateToolVt = 0x280;      /* SC::cGameUI::UIDeactivateTool(bool) */
+inline constexpr uint64_t kUiLeftDoubleClickVt = 0x290;     /* SC::cGameUI::OnLeftMouseDoubleClick() */
+inline constexpr uint64_t kUiLeftClickVt = 0x298;           /* SC::cGameUI::OnLeftMouseClick() */
+inline constexpr uint64_t kUiEscapeKeyVt = 0x2a0;           /* SC::cGameUI::HandleEscapeKey() */
+inline constexpr uint64_t kUiSetGameSpeedVt = 0x2a8;        /* SC::cGameUI::SetGameSpeed(SC::tGameSpeed) */
+inline constexpr uint64_t kExecZoomCamera = 0x100c8ced0;    /* ExecuteZoomCamera(cIGameUI*, char*) */
+inline constexpr uint64_t kExecRotateCamera = 0x100c8ce00;  /* ExecuteRotateCamera(cIGameUI*, char*) */
+inline constexpr uint64_t kExecRotateStop = 0x100c8ce70;    /* ExecuteRotateCameraStop(cIGameUI*, char*) */
+inline constexpr uint64_t kToolTargetUnitIdxVt = 0x130;     /* SC::cTool::GetTargetUnitEntryIndex() const */
+inline constexpr uint64_t kVtblToolTornado = 0x100f87b00;   /* __ZTVN2SC12cToolTornadoE (+0x10 = vptr) */
+inline constexpr uint64_t kVtblToolUFO = 0x100f87d18;       /* __ZTVN2SC8cToolUFOE (+0x10 = vptr) */
+inline constexpr uint64_t kVtblToolDisasterPlop = 0x100f8d018; /* __ZTVN2SC17cToolDisasterPlopE (+0x10 = vptr) */
+inline constexpr uint64_t kVtblToolMonsterTester = 0x100f8d230; /* __ZTVN2SC18cToolMonsterTesterE (+0x10 = vptr) */
 inline constexpr uint64_t kSafeGap = 65536; /* oráculo: chamadas guest 64 KiB abaixo do quadro host */
+
+struct GameplayState {
+    bool initialized = false;
+    uint64_t ready_frame = 0;
+    uint32_t num_layers = 0;
+    uint32_t num_tools = 0;
+    std::vector<int32_t> unique_tool_indices; /* 1 ferramenta por classe (vptr distinto) */
+    std::vector<std::pair<int32_t, int32_t>> disaster_entries; /* (disaster_type, unit_entry_idx) */
+    size_t layer_cursor = 0;
+    int32_t active_layer = -1;
+    size_t tool_cursor = 0;
+    int32_t active_tool = -1;
+    size_t disaster_cursor = 0;
+    int32_t active_disaster_slot = -1;
+    uint64_t active_disaster_frame = 0;
+    uint32_t layers_toggled = 0;
+    uint32_t tools_exercised = 0;
+    uint32_t disasters_spawned = 0;
+    uint32_t units_inspected = 0;
+    uint32_t camera_ops = 0;
+};
 
 struct Run {
     State *st = nullptr;
@@ -1434,6 +1498,7 @@ struct Run {
     bool city_requested = false;
     std::string city_status = "não pedida";
     pthread_t main_thread{};
+    GameplayState gp;
 };
 inline Run g_run;
 
@@ -1632,6 +1697,186 @@ inline void checkpoint(State &st, uint64_t frame) {
     log(st, "scgame frame %" PRIu64 " clock_ns=%" PRIu64, frame, sc_shims_det_clock_peek());
 }
 
+/* Passo determinístico de gameplay (--gameplay-script layers|tools|disasters|all) sobre a cidade ativa. */
+inline void gameplay_step(State &st, uint64_t frame) {
+    const std::string &mode = st.opt.gameplay_script;
+    if (mode.empty()) return;
+    const uint64_t app = call_guest_addr(st, kSpApp, {}, "SP::App");
+    const uint64_t gam = app ? call_guest_addr(st, kGameAppMode, {app}, "SC::GameAppMode") : 0;
+    const uint64_t city = gam ? gload<uint64_t>(gam + kActiveCityOff) : 0;
+    const uint64_t ui = call_guest_addr(st, kGameUI, {}, "SC::GameUI");
+    const uint8_t finalized = ui ? gload<uint8_t>(ui + kUiFinalizedOff) : 0;
+    if (!city || !ui || !finalized) return;
+
+    GameplayState &gp = g_run.gp;
+    if (!gp.initialized) {
+        gp.initialized = true;
+        gp.ready_frame = frame;
+        if (g_run.city_ready_flush < 0) g_run.city_ready_flush = int64_t(frame);
+        /* Velocidade Cheetah (3) para exercitar muito mais SimTicks/regras na janela de frames */
+        vcall(st, ui, kUiSetGameSpeedVt, {3}, "cGameUI::SetGameSpeed(3)");
+
+        /* Descobre layers disponíveis em SC::cLayerManager */
+        const uint64_t lm = vcall(st, ui, kUiLayerManagerVt, {}, "cGameUI::LayerManager");
+        if (lm) {
+            const uint32_t nl = uint32_t(call_guest_addr(st, kLayerVecSize, {lm + kLayerVecOff}, "mLayers::size"));
+            gp.num_layers = std::min<uint32_t>(nl, 256);
+        }
+
+        /* Descobre 1 ferramenta por classe distinta (vptr único) + todas as unidades de desastre via cTool */
+        const uint32_t nt = uint32_t(vcall(st, ui, kUiNumToolsVt, {}, "cGameUI::NumTools"));
+        gp.num_tools = std::min<uint32_t>(nt, 4096);
+        const uint64_t vp_tornado = st.host(kVtblToolTornado + 0x10);
+        const uint64_t vp_ufo = st.host(kVtblToolUFO + 0x10);
+        const uint64_t vp_dplop = st.host(kVtblToolDisasterPlop + 0x10);
+        const uint64_t vp_mtest = st.host(kVtblToolMonsterTester + 0x10);
+        std::vector<uint64_t> seen_vptrs;
+        std::vector<int32_t> seen_disaster_entries;
+        for (uint32_t i = 0; i < gp.num_tools; ++i) {
+            const uint64_t tp = vcall(st, ui, kUiToolFromIndexVt, {i}, "cGameUI::ToolFromIndex");
+            if (!tp) continue;
+            const uint64_t vp = gload<uint64_t>(tp);
+            if (std::find(seen_vptrs.begin(), seen_vptrs.end(), vp) == seen_vptrs.end()) {
+                seen_vptrs.push_back(vp);
+                gp.unique_tool_indices.push_back(int32_t(i));
+            }
+            if (vp == vp_tornado || vp == vp_ufo || vp == vp_dplop || vp == vp_mtest) {
+                const uint32_t uid = gload<uint32_t>(tp + 0x38); /* cTool::mnTargetUnitEntryId (FNV ID) */
+                const int32_t uentry = int32_t(vcall(st, tp, kToolTargetUnitIdxVt, {}, "cTool::GetTargetUnitEntryIndex"));
+                const int32_t key = uid ? int32_t(uid) : uentry;
+                if (key != 0 && std::find(seen_disaster_entries.begin(), seen_disaster_entries.end(), key) == seen_disaster_entries.end()) {
+                    seen_disaster_entries.push_back(key);
+                    gp.disaster_entries.emplace_back(uid != 0 ? 1 : 0, key);
+                }
+            }
+        }
+        if (st.opt.disaster_idx >= 0) {
+            if (size_t(st.opt.disaster_idx) < gp.disaster_entries.size()) {
+                auto picked = gp.disaster_entries[size_t(st.opt.disaster_idx)];
+                gp.disaster_entries.clear();
+                gp.disaster_entries.push_back(picked);
+            } else {
+                gp.disaster_entries.clear();
+            }
+        }
+        fact(st, "scgame.gameplay.init",
+             fmt("ready_frame=%" PRIu64 " mode=%s layers=%u tools=%u unique_tool_classes=%zu disaster_types=%zu",
+                 frame, mode.c_str(), gp.num_layers, gp.num_tools, gp.unique_tool_indices.size(), gp.disaster_entries.size()));
+        return;
+    }
+
+    const uint64_t dt_frame = frame - gp.ready_frame;
+    const bool do_layers = (mode == "layers" || mode == "all");
+    const bool do_tools = (mode == "tools" || mode == "all");
+    const bool do_disasters = (mode == "disasters" || mode == "all");
+
+    /* Fase A: cicla todos os data maps (cLayerManager) + seleção de unidades + câmera */
+    if (do_layers && gp.layer_cursor < gp.num_layers && (dt_frame % 2 == 0)) {
+        const uint64_t lm = vcall(st, ui, kUiLayerManagerVt, {}, "cGameUI::LayerManager");
+        if (lm) {
+            if (gp.active_layer >= 0) {
+                call_guest_addr(st, kLayerToggle, {lm, uint64_t(gp.active_layer), 0}, "ToggleLayer(off)");
+                gp.active_layer = -1;
+            }
+            const int32_t li = int32_t(gp.layer_cursor++);
+            call_guest_addr(st, kLayerToggle, {lm, uint64_t(li), 1}, "ToggleLayer(on)");
+            gp.active_layer = li;
+            ++gp.layers_toggled;
+        }
+        if (gp.units_inspected < 8) {
+            const uint32_t nslots = uint32_t(vcall(st, city, vt::kEgNumUnitSlots, {}, "NumUnitSlots"));
+            for (uint32_t s = gp.units_inspected * 5; s < nslots; ++s) {
+                if (call_guest_addr(st, ga::kEgUnitIsValid, {city, s}, "UnitIsValid") & 0xFF) {
+                    vcall(st, ui, kUiSetUnitUnderMouseVt, {s}, "SetUnitUnderMouse");
+                    vcall(st, ui, kUiSetRolloverUnitVt, {s}, "SetRolloverUnit");
+                    vcall(st, ui, kUiSetSelectedUnitVt, {s}, "SetSelectedUnit");
+                    ++gp.units_inspected;
+                    break;
+                }
+            }
+        }
+        if (gp.camera_ops < 4) {
+            const char *cam_arg = (gp.camera_ops % 2 == 0) ? "1" : "-1";
+            call_guest_addr(st, kExecZoomCamera, {ui, gstr(st, cam_arg)}, "ExecuteZoomCamera");
+            call_guest_addr(st, kExecRotateCamera, {ui, gstr(st, cam_arg)}, "ExecuteRotateCamera");
+            call_guest_addr(st, kExecRotateStop, {ui, gstr(st, "")}, "ExecuteRotateCameraStop");
+            ++gp.camera_ops;
+        }
+        return;
+    }
+    if (do_layers && gp.active_layer >= 0 && gp.layer_cursor >= gp.num_layers) {
+        const uint64_t lm = vcall(st, ui, kUiLayerManagerVt, {}, "cGameUI::LayerManager");
+        if (lm) call_guest_addr(st, kLayerToggle, {lm, uint64_t(gp.active_layer), 0}, "ToggleLayer(off-last)");
+        gp.active_layer = -1;
+    }
+
+    /* Fase B: ativa cada classe única de ferramenta (SCTool*), clica, dá escape e desativa */
+    if (do_tools && (!do_layers || gp.layer_cursor >= gp.num_layers) && gp.tool_cursor < gp.unique_tool_indices.size()) {
+        if (gp.active_tool < 0) {
+            const int32_t ti = gp.unique_tool_indices[gp.tool_cursor];
+            vcall(st, ui, kUiActivateToolVt, {uint64_t(ti)}, "UIActivateTool");
+            gp.active_tool = ti;
+        } else if (dt_frame % 3 == 1) {
+            vcall(st, ui, kUiLeftClickVt, {}, "OnLeftMouseClick");
+            vcall(st, ui, kUiLeftDoubleClickVt, {}, "OnLeftMouseDoubleClick");
+        } else if (dt_frame % 3 == 2) {
+            vcall(st, ui, kUiEscapeKeyVt, {}, "HandleEscapeKey");
+            vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool");
+            gp.active_tool = -1;
+            ++gp.tool_cursor;
+            ++gp.tools_exercised;
+        }
+        return;
+    }
+
+    /* Fase C: dispara cada tipo distinto de desastre sobre unidades reais da cidade (um de cada vez, destruindo o anterior após 30 frames) */
+    if (do_disasters && (!do_tools || gp.tool_cursor >= gp.unique_tool_indices.size())) {
+        if (gp.active_disaster_slot >= 0 && frame >= gp.active_disaster_frame + 30) {
+            if (call_guest_addr(st, ga::kEgUnitIsValid, {city, uint64_t(gp.active_disaster_slot)}, "UnitIsValid(disaster)") & 0xFF) {
+                const uint64_t ref_val = vcall(st, city, vt::kEgRefFromUnitSlot, {uint64_t(gp.active_disaster_slot)}, "RefFromUnitSlot");
+                const uint64_t ref_buf = galloc(st, 16);
+                gstore<uint64_t>(ref_buf, ref_val);
+                vcall(st, city, vt::kEgDestroyUnitRef, {ref_buf}, "DestroyUnit(disaster)");
+            }
+            gp.active_disaster_slot = -1;
+        }
+        if (gp.active_disaster_slot < 0 && gp.disaster_cursor < gp.disaster_entries.size() && (dt_frame % 4 == 0)) {
+            const auto [dtype, entry_idx] = gp.disaster_entries[gp.disaster_cursor++];
+            const uint32_t nslots = uint32_t(vcall(st, city, vt::kEgNumUnitSlots, {}, "NumUnitSlots"));
+            uint64_t xf_buf = galloc(st, ga::kSPTransformSize);
+            bool have_xf = false;
+            const uint32_t start_slot = nslots ? uint32_t((gp.disaster_cursor * 7) % nslots) : 0;
+            for (uint32_t off = 0; off < nslots; ++off) {
+                const uint32_t s = (start_slot + off) % nslots;
+                if (call_guest_addr(st, ga::kEgUnitIsValid, {city, s}, "UnitIsValid") & 0xFF) {
+                    const uint64_t u = call_guest_addr(st, ga::kEgUnitFromSlot, {city, s}, "UnitFromSlot");
+                    if (u) {
+                        std::memcpy(gptr(xf_buf), gptr(u + ga::kEcoUnitTransformOff), ga::kSPTransformSize);
+                        have_xf = true;
+                        break;
+                    }
+                }
+            }
+            if (have_xf) {
+                /* desloca um pouco a posição X/Z para cada desastre cair em terreno distinto */
+                const float x0 = gload<float>(xf_buf + 4) + float(gp.disaster_cursor) * 16.0f;
+                const float z0 = gload<float>(xf_buf + 12) + float(gp.disaster_cursor) * 16.0f;
+                gstore<float>(xf_buf + 4, x0);
+                gstore<float>(xf_buf + 12, z0);
+                const int32_t slot = (dtype == 1)
+                    ? int32_t(vcall(st, city, vt::kEgCreateUnitId, {uint32_t(entry_idx), xf_buf, 0}, "CreateUnit(id, disaster)"))
+                    : int32_t(call_guest_addr(st, ga::kEgCreateUnitIdx, {city, uint64_t(entry_idx), xf_buf, 0}, "CreateUnit(idx, disaster)"));
+                log(st, "scgame gameplay frame %" PRIu64 ": disaster kind=%d id=0x%x -> slot=%d", frame, dtype, uint32_t(entry_idx), slot);
+                if (slot >= 0) {
+                    ++gp.disasters_spawned;
+                    gp.active_disaster_slot = slot;
+                    gp.active_disaster_frame = frame;
+                }
+            }
+        }
+    }
+}
+
 /* _CGLFlushDrawable do jogo (fim de cSimCityApp::Draw): relógio D9, carga da cidade e checkpoints.
  * arm64: ctx == &st.ctx (CpuCtx da thread; pilha host separada) → chamadas guest abaixo de ctx->rsp.
  * oráculo: ctx = CpuCtx do quadro da ponte, NA pilha guest → as chamadas usam um CpuCtx (st.ctx
@@ -1648,8 +1893,9 @@ inline void flush(CpuCtx *ctx) {
     if (st.opt.deterministic) sc_shims_det_advance_clock(kFrameNs);
     const uint32_t every = st.opt.checkpoint_every;
     const bool want_load = !g_run.city_requested && f >= std::max<uint32_t>(1, st.opt.load_after_frames);
+    const bool want_gp = !st.opt.gameplay_script.empty() && g_run.city_requested;
     const bool want_ckpt = (every && f % every == 0) || f == st.opt.frames;
-    if (!g_run.in_checkpoint && (want_load || want_ckpt)) {
+    if (!g_run.in_checkpoint && (want_load || want_gp || want_ckpt)) {
         g_run.in_checkpoint = true;
         char prev[sizeof g_progress];
         std::memcpy(prev, g_progress, sizeof prev);
@@ -1665,6 +1911,7 @@ inline void flush(CpuCtx *ctx) {
             g_run.city_status = load_city(st);
             fact(st, "scgame.city_request", fmt("frame=%" PRIu64 " %s", f, g_run.city_status.c_str()));
         }
+        if (want_gp) gameplay_step(st, f);
         if (want_ckpt) checkpoint(st, f);
         st.ctx = keep_st;
         *ctx = keep_ctx;
@@ -1855,6 +2102,13 @@ inline void stage_scgame(State &st) {
     fact(st, "scgame.city_load", scg::g_run.city_status);
     fact(st, "scgame.city_ready_frame", fmt("%" PRId64, scg::g_run.city_ready_flush));
     fact(st, "scgame.checkpoints", fmt("%u (com cidade ativa: %u)", scg::g_run.checkpoints, scg::g_run.city_checkpoints));
+    if (!o.gameplay_script.empty()) {
+        const auto &gp = scg::g_run.gp;
+        fact(st, "scgame.gameplay.summary",
+             fmt("mode=%s layers_toggled=%u/%u tools_exercised=%u/%zu disasters_spawned=%u/%zu units_inspected=%u camera_ops=%u",
+                 o.gameplay_script.c_str(), gp.layers_toggled, gp.num_layers, gp.tools_exercised, gp.unique_tool_indices.size(),
+                 gp.disasters_spawned, gp.disaster_entries.size(), gp.units_inspected, gp.camera_ops));
+    }
     fact(st, "scgame.webview_calls", fmt("%" PRIu64, s.webview_calls));
     fact(st, "scgame.audio_hal_srnd_fixed", fmt("%" PRIu64, scg::g_srnd_fixed.load()));
     log(st, "scgame.counters (telemetria, não determinística) %s", scg::counters_summary().c_str());

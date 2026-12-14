@@ -164,6 +164,8 @@ def main():
     ap.add_argument('--json')
     ap.add_argument('--md')
     ap.add_argument('--label', default='')
+    ap.add_argument('--reachability', help='TSV de sc-analyze reachability (addr, module, live_conservative, live_offline, ...)')
+    ap.add_argument('--emit-guest-addrs', help='grava endereços guest (0x...) cobertos, um por linha')
     ap.add_argument('dumps', nargs='+')
     a = ap.parse_args()
 
@@ -177,7 +179,6 @@ def main():
     covered = set()
     via = defaultdict(int)
     unresolved = 0
-    guards_total = 0
     for pc in hit:
         i = bisect.bisect_right(starts, pc) - 1
         if i < 0 or pc >= syms[i][0] + max(syms[i][1], 1):
@@ -192,12 +193,41 @@ def main():
         covered.add(addr)
         via[kind] += 1
 
+    if a.emit_guest_addrs:
+        with open(a.emit_guest_addrs, 'w') as f:
+            for addr in sorted(covered):
+                f.write('0x%x 1\n' % addr)
+
+    live_cons = set()
+    live_off = set()
+    if a.reachability:
+        with open(a.reachability) as f:
+            for idx, line in enumerate(f):
+                if idx == 0 and line.startswith('addr\t'):
+                    continue
+                cols = line.rstrip('\n').split('\t')
+                if len(cols) >= 4:
+                    ga = int(cols[0], 16)
+                    if cols[2] == '1':
+                        live_cons.add(ga)
+                    if cols[3] == '1':
+                        live_off.add(ga)
+
     per_mod_tot = defaultdict(int)
     per_mod_hit = defaultdict(int)
+    per_mod_cons = defaultdict(int)
+    per_mod_off = defaultdict(int)
+    per_mod_hit_off = defaultdict(int)
     for addr, (_, mod) in funcs.items():
         per_mod_tot[mod] += 1
+        if addr in live_cons:
+            per_mod_cons[mod] += 1
+        if addr in live_off:
+            per_mod_off[mod] += 1
         if addr in covered:
             per_mod_hit[mod] += 1
+            if addr in live_off:
+                per_mod_hit_off[mod] += 1
     total = len(funcs)
     ncov = len(covered)
     rows = sorted(per_mod_tot, key=lambda m: -per_mod_tot[m])
@@ -208,11 +238,38 @@ def main():
         'modules': {m: {'total': per_mod_tot[m], 'covered': per_mod_hit[m],
                         'pct': 100.0 * per_mod_hit[m] / per_mod_tot[m]} for m in rows},
     }
-    lines = ['%s: %d/%d funções guest cobertas (%.2f%%) — %d guards com hit (%d fora de função guest: '
-             'helpers do runtime inline)' % (a.label or 'cobertura', ncov, total, out['pct'], len(hit), unresolved),
-             '', '| módulo | funções | cobertas | % |', '|---|---:|---:|---:|']
-    for m in rows:
-        lines.append('| %s | %d | %d | %.2f%% |' % (m, per_mod_tot[m], per_mod_hit[m], out['modules'][m]['pct']))
+    if a.reachability:
+        n_cons = sum(per_mod_cons.values())
+        n_off = sum(per_mod_off.values())
+        cov_in_cons = len(covered & live_cons)
+        cov_in_off = len(covered & live_off)
+        fn_cons = sorted(covered - live_cons)
+        out['reachability'] = {
+            'live_conservative': n_cons, 'live_offline': n_off,
+            'covered_in_conservative': cov_in_cons,
+            'pct_conservative': 100.0 * cov_in_cons / n_cons if n_cons else 0.0,
+            'covered_in_offline': cov_in_off,
+            'pct_offline': 100.0 * cov_in_off / n_off if n_off else 0.0,
+            'false_negatives_conservative': len(fn_cons),
+            'false_negatives_sample': ['0x%x' % x for x in fn_cons[:20]],
+        }
+        lines = [
+            '%s: %d/%d total (%.2f%%) | **%d/%d vivas conservador (%.2f%%)** | **%d/%d vivas offline (%.2f%%)** | falsos negativos tree-shaking: %d' % (
+                a.label or 'cobertura', ncov, total, out['pct'],
+                cov_in_cons, n_cons, out['reachability']['pct_conservative'],
+                cov_in_off, n_off, out['reachability']['pct_offline'], len(fn_cons)),
+            '', '| módulo | total | vivas (offline) | cobertas | % total | % offline vivo |', '|---|---:|---:|---:|---:|---:|',
+        ]
+        for m in rows:
+            po = (100.0 * per_mod_hit_off[m] / per_mod_off[m]) if per_mod_off[m] else 0.0
+            lines.append('| %s | %d | %d | %d | %.2f%% | **%.2f%%** |' % (
+                m, per_mod_tot[m], per_mod_off[m], per_mod_hit[m], out['modules'][m]['pct'], po))
+    else:
+        lines = ['%s: %d/%d funções guest cobertas (%.2f%%) — %d guards com hit (%d fora de função guest: '
+                 'helpers do runtime inline)' % (a.label or 'cobertura', ncov, total, out['pct'], len(hit), unresolved),
+                 '', '| módulo | funções | cobertas | % |', '|---|---:|---:|---:|']
+        for m in rows:
+            lines.append('| %s | %d | %d | %.2f%% |' % (m, per_mod_tot[m], per_mod_hit[m], out['modules'][m]['pct']))
     txt = '\n'.join(lines) + '\n'
     if a.md:
         with open(a.md, 'w') as f:

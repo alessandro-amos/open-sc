@@ -12,7 +12,7 @@ fn usage() -> ! {
          \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
          \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
          \x20                [--renames metadata/renames.toml] [--typed [--typed-range LO:HI] [--native-sig [--local-renames metadata/local_renames.toml]]] [--split-by-class]\n\
-         \x20                [--file-layout metadata/file_layout.toml]\n\
+         \x20                [--file-layout metadata/file_layout.toml] [--prune-unreachable functions_reachability.tsv]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
          \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
@@ -186,6 +186,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let mut field_views = true;
     let mut magic_div = true;
     let mut local_renames: Option<PathBuf> = None;
+    let mut prune_unreachable: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -198,6 +199,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             "--no-field-views" => field_views = false,
             "--no-magic-div" => magic_div = false,
             "--local-renames" => local_renames = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--prune-unreachable" => prune_unreachable = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--jobs" | "-j" => {
                 opts.jobs = it.next().unwrap_or_else(|| usage()).parse().context("--jobs")?;
                 if opts.jobs == 0 {
@@ -256,6 +258,23 @@ fn emit_cmd(args: &[String]) -> Result<()> {
         );
         opts.file_layout = Some(std::sync::Arc::new(l));
     }
+    if let Some(p) = &prune_unreachable {
+        let txt = std::fs::read_to_string(p).with_context(|| format!("lendo {}", p.display()))?;
+        let mut set = BTreeSet::new();
+        for (idx, line) in txt.lines().enumerate() {
+            if idx == 0 && line.starts_with("addr\t") {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 3 && cols[2] == "0" {
+                if let Ok(a) = parse_addr(cols[0]) {
+                    set.insert(a);
+                }
+            }
+        }
+        println!("Tree-shaking --prune-unreachable {}: {} funções inalcançáveis → __builtin_trap()", p.display(), set.len());
+        opts.prune_unreachable = Some(std::sync::Arc::new(set));
+    }
     if typed_range.is_some() && !typed {
         bail!("--typed-range exige --typed");
     }
@@ -296,8 +315,8 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let s = &o.stats;
     let r = &o.report;
     println!(
-        "funções: {} (levantadas: {}, stub: {}, manual em src/manual: {}) | {} instruções, {} blocos, {} não suportadas",
-        s.functions, s.lifted, s.stub, s.manual, s.insns, s.blocks, s.unsupported
+        "funções: {} (levantadas: {}, podadas: {}, stub: {}, manual em src/manual: {}) | {} instruções, {} blocos, {} não suportadas",
+        s.functions, s.lifted, s.pruned, s.stub, s.manual, s.insns, s.blocks, s.unsupported
     );
     println!(
         "D5: {} funções com pilha segura em [rsp] | D7: {}/{} LSDAs levantadas, {} calls em try/catch | D6: {} sites setjmp em {} funções, {} longjmp em {}",
