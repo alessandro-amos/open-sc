@@ -1,0 +1,16 @@
+[package]
+name = "sc-gb-map"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "GlassBox 2D simulation grids, diffusion maps, cell regions, and splines"
+
+# Roadmap metadata:
+# - Wave: 6 | Tier: M (~3.0k LOC)
+# - Replaces: GlassBox/GBLib (EcoMap, CellRegion, Zone, Spline)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-glassbox = { path = "../sc-glassbox" }
+sc-math = { path = "../sc-math" }

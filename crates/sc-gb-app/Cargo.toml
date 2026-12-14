@@ -1,0 +1,20 @@
+[package]
+name = "sc-gb-app"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "GlassBox application layer, simulation tick orchestration, and save persistence"
+
+# Roadmap metadata:
+# - Wave: 8 | Tier: L (~7.0k LOC)
+# - Replaces: GlassBox/GBApp (UpdateManager, GameManager, LocalSave, LocalTemplate, ZoneHandlers)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-glassbox = { path = "../sc-glassbox" }
+sc-gb-map = { path = "../sc-gb-map" }
+sc-gb-path = { path = "../sc-gb-path" }
+sc-gb-rules = { path = "../sc-gb-rules" }
+sc-jobs = { path = "../sc-jobs" }
+sc-physics = { path = "../sc-physics" }

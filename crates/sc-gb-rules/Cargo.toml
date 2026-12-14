@@ -1,0 +1,16 @@
+[package]
+name = "sc-gb-rules"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "GlassBox rule compiler, ER2 rule evaluation, and state-flow execution"
+
+# Roadmap metadata:
+# - Wave: 6 | Tier: M (~4.5k LOC)
+# - Replaces: GlassBox/GBLib (EcoRules, EcoRulesFactory, GBStateFlow)
+# - Planned external / OpenSCP deps: sc-argscript (OpenSCP MIT)
+
+[dependencies]
+sc-glassbox = { path = "../sc-glassbox" }
+sc-script = { path = "../sc-script" }

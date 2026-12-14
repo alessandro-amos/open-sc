@@ -1,0 +1,17 @@
+[package]
+name = "sc-movie"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Optional intro/cutscene video playback"
+
+# Roadmap metadata:
+# - Wave: 11 | Tier: M (~4.0k LOC)
+# - Replaces: Core/RWMovie, Spark/SPMovie
+# - Planned external / OpenSCP deps: none (optional)
+
+[dependencies]
+sc-io = { path = "../sc-io" }
+sc-gfx-core = { path = "../sc-gfx-core" }
+sc-wwise-dsp = { path = "../sc-wwise-dsp" }

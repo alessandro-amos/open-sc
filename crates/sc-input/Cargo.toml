@@ -1,0 +1,16 @@
+[package]
+name = "sc-input"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Keyboard, mouse, and input action bindings"
+
+# Roadmap metadata:
+# - Wave: 5 | Tier: S (~1.5k LOC)
+# - Replaces: Core/UTFApp (InputMan), Spark/SPApp (input)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }
+sc-props = { path = "../sc-props" }

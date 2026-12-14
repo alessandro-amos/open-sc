@@ -1,0 +1,18 @@
+[package]
+name = "sc-terrain"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "City and region terrain heightmaps, strata, and water data"
+
+# Roadmap metadata:
+# - Wave: 7 | Tier: M (~3.5k LOC)
+# - Replaces: SimCity/SCTerrain (maps, strata, eco/effect maps, region)
+# - Planned external / OpenSCP deps: sc-properties (OpenSCP MIT)
+
+[dependencies]
+sc-glassbox = { path = "../sc-glassbox" }
+sc-gb-map = { path = "../sc-gb-map" }
+sc-resource = { path = "../sc-resource" }
+sc-math = { path = "../sc-math" }

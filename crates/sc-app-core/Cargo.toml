@@ -1,0 +1,21 @@
+[package]
+name = "sc-app-core"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Spark application lifecycle, game modes, save areas, and cheats"
+
+# Roadmap metadata:
+# - Wave: 7 | Tier: M (~4.5k LOC)
+# - Replaces: Spark/SPApp (System, StateManager, Mode, Cheats), Spark/SPLib (SaveAreas, CheatManager)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }
+sc-props = { path = "../sc-props" }
+sc-resource = { path = "../sc-resource" }
+sc-jobs = { path = "../sc-jobs" }
+sc-input = { path = "../sc-input" }
+sc-script = { path = "../sc-script" }
+sc-locale = { path = "../sc-locale" }

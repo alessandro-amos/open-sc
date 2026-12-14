@@ -1,0 +1,18 @@
+[package]
+name = "sc-city-core"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Shared SimCity simulation helpers, eco utilities, and spline geometry"
+
+# Roadmap metadata:
+# - Wave: 8 | Tier: M (~2.8k LOC)
+# - Replaces: SimCity/SCLib, SimCity/SCApp (EcoUtilities, RegionUtilities), SimCity/SCZoning (SplineGeo)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-glassbox = { path = "../sc-glassbox" }
+sc-gb-map = { path = "../sc-gb-map" }
+sc-gb-path = { path = "../sc-gb-path" }
+sc-props = { path = "../sc-props" }

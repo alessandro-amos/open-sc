@@ -1,0 +1,19 @@
+[package]
+name = "sc-ui-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "JS-to-engine UI command and query bridge (via ToolCommands trait)"
+
+# Roadmap metadata:
+# - Wave: 11 | Tier: L (~5.5k LOC)
+# - Replaces: SimCity/SCUI (SCWebkit*), UI_WebKit/SCRUI
+# - Planned external / OpenSCP deps: serde_json
+
+[dependencies]
+sc-webui = { path = "../sc-webui" }
+sc-zoning = { path = "../sc-zoning" }
+sc-transport = { path = "../sc-transport" }
+sc-transport-ext = { path = "../sc-transport-ext" }
+sc-disaster = { path = "../sc-disaster" }

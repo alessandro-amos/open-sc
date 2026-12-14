@@ -1,0 +1,18 @@
+[package]
+name = "sc-spark-fx"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Spark high-level visual effects bridging Swarm and SPGraphics"
+
+# Roadmap metadata:
+# - Wave: 7 | Tier: L (~5.0k LOC)
+# - Replaces: Spark/SPApp (*Effect, *Description)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-swarm = { path = "../sc-swarm" }
+sc-gfx-model = { path = "../sc-gfx-model" }
+sc-gfx-fx = { path = "../sc-gfx-fx" }
+sc-text = { path = "../sc-text" }

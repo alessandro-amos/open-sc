@@ -1,0 +1,15 @@
+[package]
+name = "sc-rw"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "RenderWare4 core runtime structures and skinning"
+
+# Roadmap metadata:
+# - Wave: 2 | Tier: M (~2.5k LOC)
+# - Replaces: Spark/RW (core, skin), Core/RenderWare
+# - Planned external / OpenSCP deps: rw4 (OpenSCP MIT)
+
+[dependencies]
+sc-math = { path = "../sc-math" }

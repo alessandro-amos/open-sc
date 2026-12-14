@@ -1,0 +1,16 @@
+[package]
+name = "sc-script"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "ArgScript parser and script execution runtime"
+
+# Roadmap metadata:
+# - Wave: 3 | Tier: M (~3.0k LOC)
+# - Replaces: Core/UTFApp (ArgScript)
+# - Planned external / OpenSCP deps: sc-argscript (OpenSCP MIT)
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }
+sc-io = { path = "../sc-io" }

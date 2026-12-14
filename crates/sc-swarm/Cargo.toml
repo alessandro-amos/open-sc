@@ -1,0 +1,17 @@
+[package]
+name = "sc-swarm"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Swarm particle and visual effects simulation runtime"
+
+# Roadmap metadata:
+# - Wave: 6 | Tier: L (~8.0k LOC)
+# - Replaces: Core/Swarm (effects runtime, world, manager)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-swarm-desc = { path = "../sc-swarm-desc" }
+sc-math = { path = "../sc-math" }
+sc-jobs = { path = "../sc-jobs" }

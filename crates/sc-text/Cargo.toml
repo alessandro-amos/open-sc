@@ -1,0 +1,16 @@
+[package]
+name = "sc-text"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Font loading, glyph rasterization, and text layout"
+
+# Roadmap metadata:
+# - Wave: 2 | Tier: L (~5.5k LOC)
+# - Replaces: Core/UTFApp (EAText), Core/FreeType
+# - Planned external / OpenSCP deps: swash, ttf-parser
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }
+sc-image = { path = "../sc-image" }

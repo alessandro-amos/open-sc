@@ -1,0 +1,15 @@
+[package]
+name = "sc-platform"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Cross-platform windowing, display modes, audio output, and OS integration"
+
+# Roadmap metadata:
+# - Wave: 2 | Tier: M (~3.0k LOC)
+# - Replaces: Core/UTFApp (EAApp/OSX), Spark/SPLib/OSX, src/manual/sc_manual_sdl3
+# - Planned external / OpenSCP deps: winit, cpal, raw-window-handle
+
+[dependencies]
+

@@ -1,0 +1,15 @@
+[package]
+name = "sc-math"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Bit-exact deterministic math, vectors, matrices, and x86 FP emulation"
+
+# Roadmap metadata:
+# - Wave: 1 | Tier: M (~2.5k LOC)
+# - Replaces: Spark/SPLib (math), x86_64 MXCSR deterministic math
+# - Planned external / OpenSCP deps: none (bit-exact x86 FP + Rosetta rcp/rsqrt LUT)
+
+[dependencies]
+

@@ -1,0 +1,16 @@
+[package]
+name = "sc-locale"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Localized string tables and token formatting"
+
+# Roadmap metadata:
+# - Wave: 4 | Tier: S (~1.8k LOC)
+# - Replaces: Core/UTFApp (EALocale), Spark/SPLib (locale)
+# - Planned external / OpenSCP deps: sc-properties (OpenSCP MIT)
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }
+sc-resource = { path = "../sc-resource" }

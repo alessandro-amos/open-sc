@@ -1,0 +1,16 @@
+[package]
+name = "sc-city-audio"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "City ambience, building soundscapes, and interactive music triggers"
+
+# Roadmap metadata:
+# - Wave: 10 | Tier: S (~1.5k LOC)
+# - Replaces: SimCity/SCAudio
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-audio = { path = "../sc-audio" }
+sc-city-core = { path = "../sc-city-core" }

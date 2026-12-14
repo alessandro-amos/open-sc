@@ -1,0 +1,19 @@
+[package]
+name = "sc-gfx-core"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Clean-room wgpu graphics device, material system, and resource pipeline"
+
+# Roadmap metadata:
+# - Wave: 4 | Tier: XL (~11.0k LOC)
+# - Replaces: Spark/SPGraphics (backend, materials, shaders, buffers, textures), Spark/RW GL device
+# - Planned external / OpenSCP deps: wgpu
+
+[dependencies]
+sc-math = { path = "../sc-math" }
+sc-image = { path = "../sc-image" }
+sc-shader = { path = "../sc-shader" }
+sc-resource = { path = "../sc-resource" }
+sc-gl2wgpu = { path = "../sc-gl2wgpu" }

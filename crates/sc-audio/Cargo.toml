@@ -1,0 +1,18 @@
+[package]
+name = "sc-audio"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Spark audio subsystem integrating Wwise engine with game resources"
+
+# Roadmap metadata:
+# - Wave: 7 | Tier: S (~1.8k LOC)
+# - Replaces: Audio_Wwise/SPWwise
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-wwise-engine = { path = "../sc-wwise-engine" }
+sc-wwise-music = { path = "../sc-wwise-music" }
+sc-swarm-desc = { path = "../sc-swarm-desc" }
+sc-resource = { path = "../sc-resource" }

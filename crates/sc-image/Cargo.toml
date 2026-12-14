@@ -1,0 +1,15 @@
+[package]
+name = "sc-image"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Image decoding, pixel conversion, and BC/DXT texture helpers"
+
+# Roadmap metadata:
+# - Wave: 1 | Tier: M (~2.5k LOC)
+# - Replaces: Core/UTFApp (EAGimex), Spark/SPGraphics (ImageData/PNG)
+# - Planned external / OpenSCP deps: image, bcdec
+
+[dependencies]
+

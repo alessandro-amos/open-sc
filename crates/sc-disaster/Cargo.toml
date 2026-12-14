@@ -1,0 +1,18 @@
+[package]
+name = "sc-disaster"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "City disasters (meteor, earthquake, lizard, UFO, zombie, tornado, robot)"
+
+# Roadmap metadata:
+# - Wave: 10 | Tier: L (~5.0k LOC)
+# - Replaces: SimCity/SCDisaster
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-city-core = { path = "../sc-city-core" }
+sc-transport = { path = "../sc-transport" }
+sc-city-physics = { path = "../sc-city-physics" }
+sc-terrain = { path = "../sc-terrain" }

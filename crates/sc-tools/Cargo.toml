@@ -1,0 +1,18 @@
+[package]
+name = "sc-tools"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Plop, bulldozer, zoning brush, skybridge, and MegaTower placement tools"
+
+# Roadmap metadata:
+# - Wave: 11 | Tier: L (~7.0k LOC)
+# - Replaces: SimCity/SCTool (bulldozer, plop, skybridge, meta-lot, tower levels)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-tool-path = { path = "../sc-tool-path" }
+sc-disaster = { path = "../sc-disaster" }
+sc-zoning = { path = "../sc-zoning" }
+sc-transport-ext = { path = "../sc-transport-ext" }

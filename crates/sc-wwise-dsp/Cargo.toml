@@ -1,0 +1,15 @@
+[package]
+name = "sc-wwise-dsp"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Clean-room Wwise Vorbis/MDCT and audio DSP effect kernels"
+
+# Roadmap metadata:
+# - Wave: 1 | Tier: M (~4.5k LOC)
+# - Replaces: Wwise/SDK DSP codecs & effects (mdct_backward, Compressor, PeakLimiter)
+# - Planned external / OpenSCP deps: lewton (optional)
+
+[dependencies]
+

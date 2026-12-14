@@ -1,0 +1,15 @@
+[package]
+name = "sc-io"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Cross-platform filesystem, streams, and virtual path I/O"
+
+# Roadmap metadata:
+# - Wave: 2 | Tier: M (~2.5k LOC)
+# - Replaces: Core/UTFKernel (EAIO), Core/RWMovie (rwfilesys)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }

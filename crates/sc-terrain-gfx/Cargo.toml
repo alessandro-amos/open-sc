@@ -1,0 +1,17 @@
+[package]
+name = "sc-terrain-gfx"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Terrain virtual texturing, forests, grass, FFT water, and Perez sun/sky rendering"
+
+# Roadmap metadata:
+# - Wave: 8 | Tier: L (~5.5k LOC)
+# - Replaces: SimCity/SCTerrain (Graphics2, SVT, Forest2, Grass2, Water, SunSky)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-terrain = { path = "../sc-terrain" }
+sc-gfx-core = { path = "../sc-gfx-core" }
+sc-gfx-fx = { path = "../sc-gfx-fx" }

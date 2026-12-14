@@ -1,0 +1,19 @@
+[package]
+name = "sc-tool-path"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Interactive road, rail, and curved path placement & upgrade tools"
+
+# Roadmap metadata:
+# - Wave: 10 | Tier: L (~7.5k LOC)
+# - Replaces: SimCity/SCTool (PathPlacer, path utilities, snapping, paving truck)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-city-core = { path = "../sc-city-core" }
+sc-terrain = { path = "../sc-terrain" }
+sc-transport = { path = "../sc-transport" }
+sc-zoning = { path = "../sc-zoning" }
+sc-rw-collision = { path = "../sc-rw-collision" }

@@ -1,0 +1,17 @@
+[package]
+name = "sc-camera"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Glide, WASD, orthographic, and city/region camera controllers"
+
+# Roadmap metadata:
+# - Wave: 6 | Tier: M (~3.0k LOC)
+# - Replaces: Spark/SPApp (camera), SimCity/SCUI (SCCamera*)
+# - Planned external / OpenSCP deps: sc-properties (OpenSCP MIT)
+
+[dependencies]
+sc-math = { path = "../sc-math" }
+sc-input = { path = "../sc-input" }
+sc-props = { path = "../sc-props" }

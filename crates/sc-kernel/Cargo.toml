@@ -1,0 +1,15 @@
+[package]
+name = "sc-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Core IDs, hashing, compression helpers, messaging, and kernel primitives"
+
+# Roadmap metadata:
+# - Wave: 1 | Tier: M (~5.0k LOC)
+# - Replaces: Core/UTFKernel, Core/UTFCommon, Spark/SPLib (ID/utilities/zlib), Core/UTFApp (EAMessage)
+# - Planned external / OpenSCP deps: flate2, sha1, md-5, tracing
+
+[dependencies]
+

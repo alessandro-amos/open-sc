@@ -583,6 +583,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "open-sc"
+version = "0.1.0"
+dependencies = [
+ "sc-city-app",
+ "sc-platform",
+]
+
+[[package]]
 name = "ordered-float"
 version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -796,6 +804,138 @@ dependencies = [
 ]
 
 [[package]]
+name = "sc-app-core"
+version = "0.1.0"
+dependencies = [
+ "sc-input",
+ "sc-jobs",
+ "sc-kernel",
+ "sc-locale",
+ "sc-props",
+ "sc-resource",
+ "sc-script",
+]
+
+[[package]]
+name = "sc-audio"
+version = "0.1.0"
+dependencies = [
+ "sc-resource",
+ "sc-swarm-desc",
+ "sc-wwise-engine",
+ "sc-wwise-music",
+]
+
+[[package]]
+name = "sc-camera"
+version = "0.1.0"
+dependencies = [
+ "sc-input",
+ "sc-math",
+ "sc-props",
+]
+
+[[package]]
+name = "sc-city-app"
+version = "0.1.0"
+dependencies = [
+ "sc-app-core",
+ "sc-camera",
+ "sc-city-audio",
+ "sc-city-core",
+ "sc-city-gfx",
+ "sc-city-gfx-path",
+ "sc-city-gfx-vfx",
+ "sc-city-physics",
+ "sc-city-ui",
+ "sc-disaster",
+ "sc-gb-app",
+ "sc-layers",
+ "sc-terrain",
+ "sc-terrain-gfx",
+ "sc-tools",
+ "sc-transport",
+ "sc-transport-ext",
+ "sc-ui-bridge",
+ "sc-zoning",
+]
+
+[[package]]
+name = "sc-city-audio"
+version = "0.1.0"
+dependencies = [
+ "sc-audio",
+ "sc-city-core",
+]
+
+[[package]]
+name = "sc-city-core"
+version = "0.1.0"
+dependencies = [
+ "sc-gb-map",
+ "sc-gb-path",
+ "sc-glassbox",
+ "sc-props",
+]
+
+[[package]]
+name = "sc-city-gfx"
+version = "0.1.0"
+dependencies = [
+ "sc-city-core",
+ "sc-gfx-fx",
+ "sc-gfx-model",
+ "sc-spark-fx",
+]
+
+[[package]]
+name = "sc-city-gfx-path"
+version = "0.1.0"
+dependencies = [
+ "sc-gb-path",
+ "sc-gfx-model",
+ "sc-terrain",
+]
+
+[[package]]
+name = "sc-city-gfx-vfx"
+version = "0.1.0"
+dependencies = [
+ "sc-gfx-fx",
+ "sc-gfx-model",
+ "sc-glassbox",
+ "sc-spark-fx",
+]
+
+[[package]]
+name = "sc-city-physics"
+version = "0.1.0"
+dependencies = [
+ "sc-city-core",
+ "sc-physics",
+ "sc-terrain",
+]
+
+[[package]]
+name = "sc-city-ui"
+version = "0.1.0"
+dependencies = [
+ "sc-app-core",
+ "sc-camera",
+ "sc-webui",
+]
+
+[[package]]
+name = "sc-disaster"
+version = "0.1.0"
+dependencies = [
+ "sc-city-core",
+ "sc-city-physics",
+ "sc-terrain",
+ "sc-transport",
+]
+
+[[package]]
 name = "sc-ffi"
 version = "0.1.0"
 dependencies = [
@@ -804,6 +944,70 @@ dependencies = [
  "sc-imgdiff",
  "sc-refpack",
  "sc-shader",
+]
+
+[[package]]
+name = "sc-gb-app"
+version = "0.1.0"
+dependencies = [
+ "sc-gb-map",
+ "sc-gb-path",
+ "sc-gb-rules",
+ "sc-glassbox",
+ "sc-jobs",
+ "sc-physics",
+]
+
+[[package]]
+name = "sc-gb-map"
+version = "0.1.0"
+dependencies = [
+ "sc-glassbox",
+ "sc-math",
+]
+
+[[package]]
+name = "sc-gb-path"
+version = "0.1.0"
+dependencies = [
+ "sc-gb-map",
+ "sc-glassbox",
+]
+
+[[package]]
+name = "sc-gb-rules"
+version = "0.1.0"
+dependencies = [
+ "sc-glassbox",
+ "sc-script",
+]
+
+[[package]]
+name = "sc-gfx-core"
+version = "0.1.0"
+dependencies = [
+ "sc-gl2wgpu",
+ "sc-image",
+ "sc-math",
+ "sc-resource",
+ "sc-shader",
+]
+
+[[package]]
+name = "sc-gfx-fx"
+version = "0.1.0"
+dependencies = [
+ "sc-gfx-core",
+ "sc-text",
+]
+
+[[package]]
+name = "sc-gfx-model"
+version = "0.1.0"
+dependencies = [
+ "sc-gfx-core",
+ "sc-rw",
+ "sc-rw-anim",
 ]
 
 [[package]]
@@ -824,8 +1028,88 @@ name = "sc-glassbox"
 version = "0.1.0"
 
 [[package]]
+name = "sc-guest"
+version = "0.1.0"
+
+[[package]]
+name = "sc-image"
+version = "0.1.0"
+
+[[package]]
 name = "sc-imgdiff"
 version = "0.1.0"
+
+[[package]]
+name = "sc-input"
+version = "0.1.0"
+dependencies = [
+ "sc-kernel",
+ "sc-props",
+]
+
+[[package]]
+name = "sc-io"
+version = "0.1.0"
+dependencies = [
+ "sc-kernel",
+]
+
+[[package]]
+name = "sc-jobs"
+version = "0.1.0"
+dependencies = [
+ "sc-kernel",
+]
+
+[[package]]
+name = "sc-kernel"
+version = "0.1.0"
+
+[[package]]
+name = "sc-layers"
+version = "0.1.0"
+dependencies = [
+ "sc-city-core",
+ "sc-gb-map",
+ "sc-gfx-core",
+]
+
+[[package]]
+name = "sc-locale"
+version = "0.1.0"
+dependencies = [
+ "sc-kernel",
+ "sc-resource",
+]
+
+[[package]]
+name = "sc-math"
+version = "0.1.0"
+
+[[package]]
+name = "sc-movie"
+version = "0.1.0"
+dependencies = [
+ "sc-gfx-core",
+ "sc-io",
+ "sc-wwise-dsp",
+]
+
+[[package]]
+name = "sc-physics"
+version = "0.1.0"
+
+[[package]]
+name = "sc-platform"
+version = "0.1.0"
+
+[[package]]
+name = "sc-props"
+version = "0.1.0"
+dependencies = [
+ "sc-kernel",
+ "sc-resource",
+]
 
 [[package]]
 name = "sc-recomp"
@@ -844,10 +1128,204 @@ name = "sc-refpack"
 version = "0.1.0"
 
 [[package]]
+name = "sc-resource"
+version = "0.1.0"
+dependencies = [
+ "sc-io",
+ "sc-kernel",
+ "sc-refpack",
+]
+
+[[package]]
+name = "sc-rw"
+version = "0.1.0"
+dependencies = [
+ "sc-math",
+]
+
+[[package]]
+name = "sc-rw-anim"
+version = "0.1.0"
+dependencies = [
+ "sc-math",
+ "sc-rw",
+]
+
+[[package]]
+name = "sc-rw-collision"
+version = "0.1.0"
+dependencies = [
+ "sc-math",
+ "sc-rw",
+]
+
+[[package]]
+name = "sc-script"
+version = "0.1.0"
+dependencies = [
+ "sc-io",
+ "sc-kernel",
+]
+
+[[package]]
 name = "sc-shader"
 version = "0.1.0"
 dependencies = [
  "naga",
+]
+
+[[package]]
+name = "sc-spark-fx"
+version = "0.1.0"
+dependencies = [
+ "sc-gfx-fx",
+ "sc-gfx-model",
+ "sc-swarm",
+ "sc-text",
+]
+
+[[package]]
+name = "sc-swarm"
+version = "0.1.0"
+dependencies = [
+ "sc-jobs",
+ "sc-math",
+ "sc-swarm-desc",
+]
+
+[[package]]
+name = "sc-swarm-desc"
+version = "0.1.0"
+dependencies = [
+ "sc-math",
+ "sc-props",
+ "sc-resource",
+]
+
+[[package]]
+name = "sc-terrain"
+version = "0.1.0"
+dependencies = [
+ "sc-gb-map",
+ "sc-glassbox",
+ "sc-math",
+ "sc-resource",
+]
+
+[[package]]
+name = "sc-terrain-gfx"
+version = "0.1.0"
+dependencies = [
+ "sc-gfx-core",
+ "sc-gfx-fx",
+ "sc-terrain",
+]
+
+[[package]]
+name = "sc-testkit"
+version = "0.1.0"
+
+[[package]]
+name = "sc-text"
+version = "0.1.0"
+dependencies = [
+ "sc-image",
+ "sc-kernel",
+]
+
+[[package]]
+name = "sc-tool-path"
+version = "0.1.0"
+dependencies = [
+ "sc-city-core",
+ "sc-rw-collision",
+ "sc-terrain",
+ "sc-transport",
+ "sc-zoning",
+]
+
+[[package]]
+name = "sc-tools"
+version = "0.1.0"
+dependencies = [
+ "sc-disaster",
+ "sc-tool-path",
+ "sc-transport-ext",
+ "sc-zoning",
+]
+
+[[package]]
+name = "sc-transport"
+version = "0.1.0"
+dependencies = [
+ "sc-city-core",
+ "sc-gb-path",
+ "sc-terrain",
+]
+
+[[package]]
+name = "sc-transport-ext"
+version = "0.1.0"
+dependencies = [
+ "sc-transport",
+]
+
+[[package]]
+name = "sc-ui-bridge"
+version = "0.1.0"
+dependencies = [
+ "sc-disaster",
+ "sc-transport",
+ "sc-transport-ext",
+ "sc-webui",
+ "sc-zoning",
+]
+
+[[package]]
+name = "sc-webui"
+version = "0.1.0"
+dependencies = [
+ "sc-gfx-core",
+ "sc-input",
+ "sc-props",
+ "sc-resource",
+]
+
+[[package]]
+name = "sc-wwise-bank"
+version = "0.1.0"
+dependencies = [
+ "sc-io",
+ "sc-kernel",
+]
+
+[[package]]
+name = "sc-wwise-dsp"
+version = "0.1.0"
+
+[[package]]
+name = "sc-wwise-engine"
+version = "0.1.0"
+dependencies = [
+ "sc-math",
+ "sc-wwise-bank",
+ "sc-wwise-dsp",
+]
+
+[[package]]
+name = "sc-wwise-music"
+version = "0.1.0"
+dependencies = [
+ "sc-wwise-engine",
+]
+
+[[package]]
+name = "sc-zoning"
+version = "0.1.0"
+dependencies = [
+ "sc-city-core",
+ "sc-rw-collision",
+ "sc-terrain",
 ]
 
 [[package]]

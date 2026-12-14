@@ -1,0 +1,15 @@
+[package]
+name = "sc-testkit"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Differential test harness and oracle trace replay utilities"
+
+# Roadmap metadata:
+# - Wave: 1 | Tier: S (~2.0k LOC)
+# - Replaces: Oracle sc_shadow trace replay, golden fixtures, PCM diff
+# - Planned external / OpenSCP deps: openscp-sdk (dev)
+
+[dependencies]
+

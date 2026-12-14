@@ -1,0 +1,18 @@
+[package]
+name = "sc-city-gfx-vfx"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "City lighting, impostor atlases, tilt-shift DOF, vignettes, and data-view shaders"
+
+# Roadmap metadata:
+# - Wave: 8 | Tier: L (~9.0k LOC)
+# - Replaces: SimCity/SCGraphics (Vignette*, Impostors, Lights, shadows, TiltShift, DataView)
+# - Planned external / OpenSCP deps: sc-properties (OpenSCP MIT)
+
+[dependencies]
+sc-glassbox = { path = "../sc-glassbox" }
+sc-gfx-model = { path = "../sc-gfx-model" }
+sc-gfx-fx = { path = "../sc-gfx-fx" }
+sc-spark-fx = { path = "../sc-spark-fx" }

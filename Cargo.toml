@@ -1,6 +1,84 @@
 [workspace]
 resolver = "3"
-members = ["crates/sc-analyze", "crates/sc-recomp", "crates/sc-refpack", "crates/sc-imgdiff", "crates/sc-shader", "crates/sc-gl2wgpu", "crates/sc-glassbox", "crates/sc-ffi"]
+members = [
+    # Existing active crates (8)
+    "crates/sc-analyze",
+    "crates/sc-recomp",
+    "crates/sc-refpack",
+    "crates/sc-imgdiff",
+    "crates/sc-shader",
+    "crates/sc-gl2wgpu",
+    "crates/sc-glassbox",
+    "crates/sc-ffi",
+    # Wave 1
+    "crates/sc-kernel",
+    "crates/sc-math",
+    "crates/sc-guest",
+    "crates/sc-testkit",
+    "crates/sc-image",
+    "crates/sc-wwise-dsp",
+    # Wave 2
+    "crates/sc-io",
+    "crates/sc-jobs",
+    "crates/sc-physics",
+    "crates/sc-platform",
+    "crates/sc-rw",
+    "crates/sc-text",
+    # Wave 3
+    "crates/sc-resource",
+    "crates/sc-script",
+    "crates/sc-rw-collision",
+    "crates/sc-rw-anim",
+    "crates/sc-wwise-bank",
+    # Wave 4
+    "crates/sc-props",
+    "crates/sc-locale",
+    "crates/sc-gfx-core",
+    "crates/sc-wwise-engine",
+    # Wave 5
+    "crates/sc-input",
+    "crates/sc-swarm-desc",
+    "crates/sc-gfx-model",
+    "crates/sc-gfx-fx",
+    "crates/sc-wwise-music",
+    # Wave 6
+    "crates/sc-gb-map",
+    "crates/sc-gb-rules",
+    "crates/sc-swarm",
+    "crates/sc-camera",
+    # Wave 7
+    "crates/sc-gb-path",
+    "crates/sc-spark-fx",
+    "crates/sc-audio",
+    "crates/sc-webui",
+    "crates/sc-app-core",
+    "crates/sc-terrain",
+    # Wave 8
+    "crates/sc-gb-app",
+    "crates/sc-city-core",
+    "crates/sc-terrain-gfx",
+    "crates/sc-city-gfx-path",
+    "crates/sc-city-gfx-vfx",
+    "crates/sc-city-ui",
+    # Wave 9
+    "crates/sc-zoning",
+    "crates/sc-transport",
+    "crates/sc-city-physics",
+    "crates/sc-city-gfx",
+    # Wave 10
+    "crates/sc-transport-ext",
+    "crates/sc-disaster",
+    "crates/sc-tool-path",
+    "crates/sc-layers",
+    "crates/sc-city-audio",
+    # Wave 11
+    "crates/sc-tools",
+    "crates/sc-ui-bridge",
+    "crates/sc-movie",
+    # Wave 12
+    "crates/sc-city-app",
+    "crates/open-sc",
+]
 
 [profile.release]
 debug = 1

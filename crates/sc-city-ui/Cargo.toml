@@ -1,0 +1,17 @@
+[package]
+name = "sc-city-ui"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "SimCity HUD/editor UI controllers and error reporting"
+
+# Roadmap metadata:
+# - Wave: 8 | Tier: M (~2.5k LOC)
+# - Replaces: SimCity/SCUI (GameUI, EditorUI, ErrorManager)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-webui = { path = "../sc-webui" }
+sc-camera = { path = "../sc-camera" }
+sc-app-core = { path = "../sc-app-core" }

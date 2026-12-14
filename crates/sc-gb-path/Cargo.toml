@@ -1,0 +1,16 @@
+[package]
+name = "sc-gb-path"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "GlassBox road/network path graph and routing tables"
+
+# Roadmap metadata:
+# - Wave: 7 | Tier: M (~4.5k LOC)
+# - Replaces: GlassBox/GBLib (EcoPath, PathRegion, RoutingTable), GlassBox/GBApp (TransportPath*)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-glassbox = { path = "../sc-glassbox" }
+sc-gb-map = { path = "../sc-gb-map" }

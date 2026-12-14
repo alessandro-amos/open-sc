@@ -1,0 +1,17 @@
+[package]
+name = "sc-city-physics"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "City destruction physics, debris, and disaster rigid-body world"
+
+# Roadmap metadata:
+# - Wave: 9 | Tier: M (~4.0k LOC)
+# - Replaces: SimCity/SCApp (PhysicsWorld, PhysicsGame), SimCity/SCBullet
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-physics = { path = "../sc-physics" }
+sc-city-core = { path = "../sc-city-core" }
+sc-terrain = { path = "../sc-terrain" }

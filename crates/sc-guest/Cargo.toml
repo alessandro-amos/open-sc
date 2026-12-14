@@ -1,0 +1,15 @@
+[package]
+name = "sc-guest"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Safe guest-memory abstractions and LP64 struct layout helpers for migration"
+
+# Roadmap metadata:
+# - Wave: 1 | Tier: M (~3.0k LOC)
+# - Replaces: Migration guest-memory trait & layouts (hostmem from sc-ffi)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+

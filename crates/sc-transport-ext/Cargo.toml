@@ -1,0 +1,15 @@
+[package]
+name = "sc-transport-ext"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Rail, air, helicopter, ship, and utility pipe transport extensions"
+
+# Roadmap metadata:
+# - Wave: 10 | Tier: L (~6.0k LOC)
+# - Replaces: SimCity/SCTransport (rail, airplane, helicopter, pipe)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-transport = { path = "../sc-transport" }

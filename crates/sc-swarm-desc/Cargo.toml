@@ -1,0 +1,17 @@
+[package]
+name = "sc-swarm-desc"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Swarm VFX effect descriptions and resource parsing"
+
+# Roadmap metadata:
+# - Wave: 5 | Tier: L (~5.0k LOC)
+# - Replaces: Core/Swarm (*Description, parser, resources)
+# - Planned external / OpenSCP deps: sc-properties (OpenSCP MIT)
+
+[dependencies]
+sc-resource = { path = "../sc-resource" }
+sc-props = { path = "../sc-props" }
+sc-math = { path = "../sc-math" }

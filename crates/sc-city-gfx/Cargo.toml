@@ -1,0 +1,18 @@
+[package]
+name = "sc-city-gfx"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Main city scene renderer, instanced buildings, units, and zone rendering"
+
+# Roadmap metadata:
+# - Wave: 9 | Tier: XL (~10.0k LOC)
+# - Replaces: SimCity/SCGraphics (Game, Unit, Zone, MeshBatch, Instanced)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-city-core = { path = "../sc-city-core" }
+sc-gfx-model = { path = "../sc-gfx-model" }
+sc-gfx-fx = { path = "../sc-gfx-fx" }
+sc-spark-fx = { path = "../sc-spark-fx" }

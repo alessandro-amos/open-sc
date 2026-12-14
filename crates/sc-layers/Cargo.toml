@@ -1,0 +1,17 @@
+[package]
+name = "sc-layers"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Data map layers, heatmaps, and radial overlay visualizations"
+
+# Roadmap metadata:
+# - Wave: 10 | Tier: L (~6.5k LOC)
+# - Replaces: SimCity/SCUI (LayerManager, Layer, Radial)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-city-core = { path = "../sc-city-core" }
+sc-gb-map = { path = "../sc-gb-map" }
+sc-gfx-core = { path = "../sc-gfx-core" }

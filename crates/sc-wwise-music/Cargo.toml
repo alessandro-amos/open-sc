@@ -1,0 +1,15 @@
+[package]
+name = "sc-wwise-music"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Interactive music segments, transitions, and stingers"
+
+# Roadmap metadata:
+# - Wave: 5 | Tier: M (~3.0k LOC)
+# - Replaces: Wwise/SDK (AkMusicEngine)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-wwise-engine = { path = "../sc-wwise-engine" }

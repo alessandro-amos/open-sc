@@ -1,0 +1,16 @@
+[package]
+name = "sc-rw-anim"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "RenderWare skeletal animation evaluation and keyframe blending"
+
+# Roadmap metadata:
+# - Wave: 3 | Tier: M (~3.5k LOC)
+# - Replaces: Spark/RW (animation)
+# - Planned external / OpenSCP deps: rw4 (OpenSCP MIT)
+
+[dependencies]
+sc-math = { path = "../sc-math" }
+sc-rw = { path = "../sc-rw" }

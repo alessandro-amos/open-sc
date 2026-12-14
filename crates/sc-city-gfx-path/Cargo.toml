@@ -1,0 +1,17 @@
+[package]
+name = "sc-city-gfx-path"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Procedural road/bridge mesh extrusion, decals, and path texture atlases"
+
+# Roadmap metadata:
+# - Wave: 8 | Tier: L (~9.0k LOC)
+# - Replaces: SimCity/SCGraphics (GraphicsPath, MeshExtrusion, Decals, ProceduralMesh, TextureAtlas)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-gfx-model = { path = "../sc-gfx-model" }
+sc-gb-path = { path = "../sc-gb-path" }
+sc-terrain = { path = "../sc-terrain" }

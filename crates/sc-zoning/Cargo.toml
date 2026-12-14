@@ -1,0 +1,17 @@
+[package]
+name = "sc-zoning"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "R/C/I zoning, lot subdivision, density growth, and building placement"
+
+# Roadmap metadata:
+# - Wave: 9 | Tier: XL (~12.5k LOC)
+# - Replaces: SimCity/SCZoning
+# - Planned external / OpenSCP deps: sc-properties (OpenSCP MIT)
+
+[dependencies]
+sc-city-core = { path = "../sc-city-core" }
+sc-terrain = { path = "../sc-terrain" }
+sc-rw-collision = { path = "../sc-rw-collision" }

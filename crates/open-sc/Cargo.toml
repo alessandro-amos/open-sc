@@ -1,0 +1,16 @@
+[package]
+name = "open-sc"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Standalone open-sc game executable"
+
+# Roadmap metadata:
+# - Wave: 12 | Tier: S (~1.2k LOC)
+# - Replaces: SimCity/SimCity
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-city-app = { path = "../sc-city-app" }
+sc-platform = { path = "../sc-platform" }

@@ -1,0 +1,15 @@
+[package]
+name = "sc-physics"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Rigid-body collision and physics simulation subset"
+
+# Roadmap metadata:
+# - Wave: 2 | Tier: L (~8.0k LOC)
+# - Replaces: Core/BulletPhysics (rigid-body subset + LinearMath)
+# - Planned external / OpenSCP deps: none (zlib Bullet subset)
+
+[dependencies]
+

@@ -1,0 +1,17 @@
+[package]
+name = "sc-transport"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Road network traffic simulation, vehicles, pedestrians, and intersections"
+
+# Roadmap metadata:
+# - Wave: 9 | Tier: XL (~10.5k LOC)
+# - Replaces: SimCity/SCTransport (vehicles, pedestrians, roads, traffic, signals)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-city-core = { path = "../sc-city-core" }
+sc-gb-path = { path = "../sc-gb-path" }
+sc-terrain = { path = "../sc-terrain" }

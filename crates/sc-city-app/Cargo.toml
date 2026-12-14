@@ -1,0 +1,33 @@
+[package]
+name = "sc-city-app"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Top-level SimCity game modes, offline region loop, and subsystem wiring"
+
+# Roadmap metadata:
+# - Wave: 12 | Tier: M (~3.5k LOC)
+# - Replaces: SimCity/SCApp (GameAppMode, UpdateAppMode, saves, offline stand-ins)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-app-core = { path = "../sc-app-core" }
+sc-gb-app = { path = "../sc-gb-app" }
+sc-city-core = { path = "../sc-city-core" }
+sc-terrain = { path = "../sc-terrain" }
+sc-zoning = { path = "../sc-zoning" }
+sc-transport = { path = "../sc-transport" }
+sc-transport-ext = { path = "../sc-transport-ext" }
+sc-tools = { path = "../sc-tools" }
+sc-disaster = { path = "../sc-disaster" }
+sc-city-physics = { path = "../sc-city-physics" }
+sc-city-gfx = { path = "../sc-city-gfx" }
+sc-city-gfx-path = { path = "../sc-city-gfx-path" }
+sc-city-gfx-vfx = { path = "../sc-city-gfx-vfx" }
+sc-terrain-gfx = { path = "../sc-terrain-gfx" }
+sc-layers = { path = "../sc-layers" }
+sc-city-ui = { path = "../sc-city-ui" }
+sc-ui-bridge = { path = "../sc-ui-bridge" }
+sc-city-audio = { path = "../sc-city-audio" }
+sc-camera = { path = "../sc-camera" }

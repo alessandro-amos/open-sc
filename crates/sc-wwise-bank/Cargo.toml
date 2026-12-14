@@ -1,0 +1,16 @@
+[package]
+name = "sc-wwise-bank"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Clean-room Wwise 2012.1 SoundBank loader and stream manager"
+
+# Roadmap metadata:
+# - Wave: 3 | Tier: M (~3.0k LOC)
+# - Replaces: Wwise/SDK (SoundBank, StreamMgr, MemoryMgr)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }
+sc-io = { path = "../sc-io" }

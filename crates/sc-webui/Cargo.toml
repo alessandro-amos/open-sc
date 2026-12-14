@@ -1,0 +1,18 @@
+[package]
+name = "sc-webui"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "HTML/CSS/JS UI webview host abstraction"
+
+# Roadmap metadata:
+# - Wave: 7 | Tier: M (~4.0k LOC)
+# - Replaces: UI_WebKit/SPWebkit
+# - Planned external / OpenSCP deps: Ultralight SDK behind backend trait
+
+[dependencies]
+sc-resource = { path = "../sc-resource" }
+sc-gfx-core = { path = "../sc-gfx-core" }
+sc-input = { path = "../sc-input" }
+sc-props = { path = "../sc-props" }

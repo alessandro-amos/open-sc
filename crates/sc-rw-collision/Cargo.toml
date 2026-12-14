@@ -1,0 +1,16 @@
+[package]
+name = "sc-rw-collision"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "RenderWare spatial collision queries feeding simulation and tools"
+
+# Roadmap metadata:
+# - Wave: 3 | Tier: L (~6.0k LOC)
+# - Replaces: Spark/RW (collision)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-math = { path = "../sc-math" }
+sc-rw = { path = "../sc-rw" }

@@ -1,0 +1,17 @@
+[package]
+name = "sc-wwise-engine"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Clean-room Wwise audio engine graph, voices, buses, and RTPCs"
+
+# Roadmap metadata:
+# - Wave: 4 | Tier: XL (~11.0k LOC)
+# - Replaces: Wwise/SDK (AkAudiolib)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-wwise-bank = { path = "../sc-wwise-bank" }
+sc-wwise-dsp = { path = "../sc-wwise-dsp" }
+sc-math = { path = "../sc-math" }

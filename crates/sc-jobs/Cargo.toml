@@ -1,0 +1,15 @@
+[package]
+name = "sc-jobs"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Deterministic task scheduler and worker job queue"
+
+# Roadmap metadata:
+# - Wave: 2 | Tier: S (~1.2k LOC)
+# - Replaces: Spark/SPLib (job system)
+# - Planned external / OpenSCP deps: none
+
+[dependencies]
+sc-kernel = { path = "../sc-kernel" }
