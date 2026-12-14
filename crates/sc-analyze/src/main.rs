@@ -10,6 +10,7 @@ mod lists;
 mod macho;
 mod overrides;
 mod symtab;
+mod types;
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ const DEFAULT_BIN: &str = "/Applications/SimCity.app/Contents/MacOS/SimCitysub";
 fn usage() -> ! {
     eprintln!(
         "uso: sc-analyze <subcomando> [--bin CAMINHO]\n\
-         subcomandos:\n  info      segmentos, seções, contagens de símbolos/STABS/fixups\n  audit [DIR]  Fase 0: descida recursiva, ISA, jmp indireto (saída em DIR, padrão out/phase0)\n  index [DIR]  Fase 1: symbols.sqlite + fixups.bin e Gate 1(a,b,c) (saída em DIR, padrão out/phase1)"
+         subcomandos:\n  info      segmentos, seções, contagens de símbolos/STABS/fixups\n  audit [DIR]  Fase 0: descida recursiva, ISA, jmp indireto (saída em DIR, padrão out/phase0)\n  index [DIR]  Fase 1: symbols.sqlite + fixups.bin e Gate 1(a,b,c) (saída em DIR, padrão out/phase1)\n  types [--db P] [--data-dir D] [--vptr-trace T] [--out DIR]  Fase 5.1B: tipos, layouts, vtables, FNV, headers"
     );
     std::process::exit(2)
 }
@@ -55,6 +56,15 @@ fn main() -> Result<()> {
             if !ok {
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        "types" => {
+            let st = symtab::Symtab::parse(&img);
+            let fx = fixups::parse(&img)?;
+            let imps = imports::Imports::build(&img, &st, &fx);
+            let o = types::Opts::parse(&bin, &args[1..])?;
+            let r = types::run(&img, &imps, &o)?;
+            print!("{}", r.summary);
             Ok(())
         }
         _ => bail!("subcomando desconhecido: {cmd}"),
