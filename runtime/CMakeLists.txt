@@ -392,3 +392,33 @@ if(SC_COV)
     endif()
   endforeach()
 endif()
+
+# ---- Onda 2A (C3, auditoria P0-2): --stage scgame — o jogo completo (camada SC::) headless nos dois lados ----
+# Regressão curta (40 trocas de buffer, cidade do gate da Fase 3): os MESMOS fatos em arm64 (levantado) e no
+# oráculo x86_64 (Rosetta 2). O gate completo (várias cidades, 300+ frames, cobertura, repetição) é
+# tools/sc_scgame_gate.sh. --scgame-dir em /tmp com caminhos de mesmo comprimento nos dois lados (o comprimento
+# do caminho da userdata entra no estado do jogo; o diretório é recriado a cada rodada).
+set(SC_SCGAME_EXPECT
+  "scgame.main_rc=0"
+  "scgame.city_load=pedido: template 273, região → 1º box UID 1026 (índice 1) → jogo 1, box 2, ClaimBox rc 0, RequestLoadRegionGameOffline aceito"
+  "scgame.frame.000020=app=1 gamemode=1 city=1 ui_loading=0 ui_finalized=1 simticks=4 unit_slots=70 valid_units=68 save_bytes=244232 save_sha256=e5702fba0554d3230e5e1dd0e665adc34844118d59cc1e362107603adc7a519b"
+  "scgame.frame.000040=app=1 gamemode=1 city=1 ui_loading=0 ui_finalized=1 simticks=4 unit_slots=70 valid_units=68 save_bytes=244232 save_sha256=e5702fba0554d3230e5e1dd0e665adc34844118d59cc1e362107603adc7a519b"
+  "scgame.game_swaps=40 (fora da thread principal: 0)"
+  "result=ok")
+foreach(_t sc_headless sc_oracle_headless)
+  if(TARGET ${_t} AND EXISTS "${SC_BINARY_PATH}" AND EXISTS "${SC_FIXUPS_PATH}" AND EXISTS "${SC_TEST_CITY}")
+    if(_t STREQUAL "sc_headless")
+      set(_wd "/tmp/sc_ctest_scg_a64/ud")
+    else()
+      set(_wd "/tmp/sc_ctest_scg_x64/ud")
+    endif()
+    set(_args --stage scgame --deterministic --quiet --bin ${SC_BINARY_PATH} --fixups ${SC_FIXUPS_PATH} --data-dir ${SC_DATA_DIR}
+        --city ${SC_TEST_CITY} --frames 40 --checkpoint-every 20 --scgame-dir ${_wd}
+        --out-dir ${CMAKE_CURRENT_BINARY_DIR}/headless-${_t}-scgame)
+    list(JOIN _args "|" _args)
+    list(JOIN SC_SCGAME_EXPECT "|" _expect)
+    add_test(NAME ${_t}_scgame
+             COMMAND ${CMAKE_COMMAND} "-DCMD=$<TARGET_FILE:${_t}>|${_args}" "-DEXPECT=${_expect}" -P ${SC_HEADLESS_CHECK})
+    set_tests_properties(${_t}_scgame PROPERTIES LABELS "headless;scgame" TIMEOUT 1200)
+  endif()
+endforeach()

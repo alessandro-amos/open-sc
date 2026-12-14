@@ -11,7 +11,7 @@
  * converte com ScLoader::guest_to_host). Saída padrão = só fatos determinísticos (comparáveis entre
  * os dois processos com `diff`); tempos e progresso vão para stderr.
  *
- *   sc_headless --stage init|dbpf|ecogame [--bin SimCitysub] [--fixups out/phase1/fixups.bin]
+ *   sc_headless --stage init|dbpf|ecogame|scgame [--bin SimCitysub] [--fixups out/phase1/fixups.bin]
  *               [--data-dir …/SimCityData] [--user-data-dir …/SimCityUserData] [--package <x.package>]
  *               [--city <x.egb|ref-city.save>]
  *               [--ticks 1000] [--checkpoint-every 100] [--mxcsr 0x1F80|0x9F80] [--deterministic]
@@ -32,17 +32,34 @@
  *                        no stderr em cada checkpoint), para separar "estado fora do save" de "estado
  *                        derivado do relógio do processo".
  *
+ * Onda 2A (C3, auditoria P0-2) — `--stage scgame`: o JOGO COMPLETO (_main → SC::cSimCityApp, camada SC::)
+ * sem janela nos dois lados, sobre o Canvas headless de sc_manual + GL no-op + áudio silencioso:
+ *   --city <Cities/city_*.egb>   carga offline (template/box → CreateGame → ClaimBox →
+ *                                cGameAppMode::RequestLoadRegionGameOffline) feita pelo harness
+ *   --frames N (300)             trocas de buffer até pedir a saída (Canvas::Quit → Shutdown → _main volta)
+ *   --checkpoint-every K         a cada K trocas de buffer: estado da cidade + save do GB::cEcoGame da cidade
+ *                                ativa (WriteInternal) em <out-dir>/<prefixo>_fNNNNNN.egb
+ *   --load-after-frames N (2)    frame do pedido da cidade
+ *   --scgame-dir DIR             bundle-sombra/HOME/TMPDIR, recriado a cada rodada (mesmo comprimento nos dois
+ *                                lados!); padrão <out-dir>/scgame_ud
+ * Ver o bloco "estágio scgame" abaixo e runtime/tools/sc_scgame_gate.sh (gate arm64 × oráculo).
+ *
  * Os estágios não são cumulativos além do init: `dbpf` = init + varredura do pacote; `ecogame` =
- * init + boot GlassBox (o pacote é aberto pelo próprio SP::SetupResources).
+ * init + boot GlassBox (o pacote é aberto pelo próprio SP::SetupResources); `scgame` = init + _main.
  */
 #ifndef SC_HEADLESS_COMMON_H
 #define SC_HEADLESS_COMMON_H
 
+#include <limits.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
@@ -57,12 +74,14 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "sc_cpu_ctx.h"
 #include "sc_eh.h"
 #include "sc_loader.h"
 #include "sc_runtime.h"
+#include "sc_manual_sdl3.h"
 #include "sc_shims.h"
 
 /* Cobertura (variante SC_COV=ON): definição forte em runtime/src/sc_cov.cpp; aqui a fraca vazia. */
@@ -285,13 +304,14 @@ private:
 };
 
 /* ---- opções ------------------------------------------------------------------------------------ */
-enum class Stage : int { Init = 0, Dbpf = 1, Ecogame = 2 };
+enum class Stage : int { Init = 0, Dbpf = 1, Ecogame = 2, Scgame = 3 };
 
 inline const char *stage_name(Stage s) {
     switch (s) {
     case Stage::Init: return "init";
     case Stage::Dbpf: return "dbpf";
     case Stage::Ecogame: return "ecogame";
+    case Stage::Scgame: return "scgame";
     }
     return "?";
 }
@@ -313,6 +333,11 @@ struct Options {
     uint64_t clock_at_start = 0;           /* --clock-at-start: diagnóstico do C4 (0 = não mexe) */
     std::string checkpoint_prefix = "checkpoint";
     bool script_actions = false;           /* C2 (--script-actions) */
+    /* --stage scgame (C3): jogo completo (_main) sobre o Canvas headless de sc_manual */
+    uint32_t frames = 300;                 /* --frames: trocas de buffer (Canvas::Tick) até pedir a saída */
+    uint32_t load_after_frames = 2;        /* --load-after-frames: quando pedir a cidade (--city) */
+    std::string scgame_dir;                /* --scgame-dir: bundle-sombra + HOME/TMPDIR (recriado a cada rodada) */
+    std::string exe_path;                  /* derivado: executável-sombra (_NSGetExecutablePath) */
     bool deterministic = false;
     bool skip_setup_resources = false;
     bool verbose = false;
@@ -322,12 +347,13 @@ struct Options {
 
 inline void usage(const char *tool) {
     std::fprintf(stderr,
-                 "uso: %s [--stage init|dbpf|ecogame] [--bin SimCitysub] [--fixups fixups.bin]\n"
+                 "uso: %s [--stage init|dbpf|ecogame|scgame] [--bin SimCitysub] [--fixups fixups.bin]\n"
                  "        [--data-dir SimCityData] [--user-data-dir SimCityUserData] [--package x.package]\n"
                  "        [--city x.egb|ref-city.save]\n"
                  "        [--ticks N=1000] [--checkpoint-every K=100] [--mxcsr 0x1F80|0x9F80] [--deterministic]\n"
                  "        [--out-dir dir] [--max-records N] [--arena-mb MB=2048] [--skip-setup-resources] [--verbose] [--quiet]\n"
-                 "        [--script-actions] [--checkpoint-prefix NAME=checkpoint] [--tick-offset N=0]\n",
+                 "        [--script-actions] [--checkpoint-prefix NAME=checkpoint] [--tick-offset N=0]\n"
+                 "        scgame: [--frames N=300] [--load-after-frames N=2] [--scgame-dir DIR] (--checkpoint-every = frames)\n",
                  tool);
 }
 
@@ -414,6 +440,16 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
                 *err = "--checkpoint-prefix inválido (vazio ou com '/')";
                 return false;
             }
+        } else if (a == "--frames") {
+            if (!next_u32(&o->frames)) return false;
+            if (o->frames == 0) {
+                *err = "--frames precisa ser > 0";
+                return false;
+            }
+        } else if (a == "--load-after-frames") {
+            if (!next_u32(&o->load_after_frames)) return false;
+        } else if (a == "--scgame-dir") {
+            if (!next(&o->scgame_dir)) return false;
         } else if (a == "--script-actions" && !has_eq) {
             o->script_actions = true;
         } else if (a == "--max-records") {
@@ -436,8 +472,9 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
             if (s == "init") o->stage = Stage::Init;
             else if (s == "dbpf") o->stage = Stage::Dbpf;
             else if (s == "ecogame") o->stage = Stage::Ecogame;
+            else if (s == "scgame") o->stage = Stage::Scgame;
             else {
-                *err = "--stage desconhecido: " + s + " (init|dbpf|ecogame)";
+                *err = "--stage desconhecido: " + s + " (init|dbpf|ecogame|scgame)";
                 return false;
             }
         } else if (a == "--deterministic" && !has_eq) {
@@ -756,6 +793,47 @@ inline std::string checkpoint_dir(State &st) {
     return st.tmp_dir;
 }
 
+/* --stage scgame: definidos mais abaixo (embrulho de imports GL/áudio/CGLFlushDrawable antes do install). */
+inline void scgame_wrap_imports(State &st);
+inline constexpr size_t kScgameStackSize = size_t(64) << 20; /* igual ao sc_simcity (--stack-mb 64) */
+
+/* scgame no oráculo (x86_64): setjmp/longjmp NATIVOS. No lado levantado setjmp é intrínseco do lifter
+ * (D6) e o import _setjmp aborta (sc_shim_setjmp: "chamado por ponteiro"). No oráculo o código x86
+ * ORIGINAL chama _setjmp/_longjmp pela faixa de imports (libpng/libjpeg/FreeType no boot do jogo
+ * completo); a ponte sc_oracle_enter não pode retornar a outro quadro (exige ctx->rsp == entrada + 8).
+ * Como o nativo roda na pilha guest real e o jmp_buf do jogo É o do Darwin x86_64, os 4 slots passam a
+ * pular direto para a libc x86_64 do host (`movabs rax, fn; jmp rax`) — exatamente o que o binário
+ * original faz. Só no estágio scgame (dbpf/ecogame não chamam setjmp; o gate fica intocado). */
+#if defined(__x86_64__)
+extern "C" int _setjmp(int *);
+extern "C" void _longjmp(int *, int) __attribute__((noreturn));
+inline void scgame_oracle_native_setjmp(State &st) {
+    const std::pair<const char *, uint64_t> targets[] = {
+        {"_setjmp", reinterpret_cast<uint64_t>(&::_setjmp)},
+        {"_longjmp", reinterpret_cast<uint64_t>(&::_longjmp)},
+        {"_sigsetjmp", reinterpret_cast<uint64_t>(&::sigsetjmp)},
+        {"_siglongjmp", reinterpret_cast<uint64_t>(&::siglongjmp)}};
+    const uint64_t lo = st.loader->import_region_host();
+    const uint64_t nfunc = std::min<uint64_t>(st.loader->stats().function_imports, st.rt->import_slot_count());
+    uint32_t done = 0;
+    for (auto [name, fn] : targets) {
+        for (uint32_t slot = 0; slot < nfunc; ++slot) {
+            if (st.rt->import_slot_name(slot) != name) continue;
+            const uint64_t at = lo + 16ull * slot;
+            if (st.rt->import_slot_of(at) != int64_t(slot)) die(st, fmt("scgame: slot de %s inconsistente", name));
+            const uint64_t page = at & ~uint64_t(16383);
+            if (::mprotect(gptr(page), 16384 * 2, PROT_READ | PROT_WRITE) != 0) die(st, "scgame: mprotect(RW) do slot de import");
+            uint8_t code[16] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0, 0xCC, 0xCC, 0xCC, 0xCC};
+            std::memcpy(code + 2, &fn, 8);
+            std::memcpy(gptr(at), code, sizeof code);
+            if (::mprotect(gptr(page), 16384 * 2, PROT_READ | PROT_EXEC) != 0) die(st, "scgame: mprotect(RX) do slot de import");
+            ++done;
+        }
+    }
+    log(st, "scgame.oracle_native_setjmp=%s", fmt("%u/4 slots (_setjmp/_longjmp/_sigsetjmp/_siglongjmp → libc x86_64 do host)", done).c_str());
+}
+#endif
+
 /* ---- setup: imagem + 889 imports + shims + alocador guest + 374 __mod_init_func ----------------- */
 inline void setup(State &st) {
     const Options &o = st.opt;
@@ -765,8 +843,12 @@ inline void setup(State &st) {
     st.cfg.arena_hint = o.deterministic ? kArenaHint : 0;
     st.cfg.arena_size = uint64_t(o.arena_mb) << 20;
     st.cfg.cpu_count = 1; /* pré-condição da Fase 3: 1 worker (SP::cJobManager) */
-    st.cfg.executable_path = o.bin.c_str();
+    st.cfg.executable_path = o.exe_path.empty() ? o.bin.c_str() : o.exe_path.c_str();
     st.cfg.quiet = o.quiet;
+    /* scgame: o relógio D9 só anda na troca de buffer do jogo (+1/60 s, ver scgame_flush), nunca por
+     * leitura — leituras de outras threads guest (carga, Wwise) não perturbam a thread principal
+     * (o mesmo regime do sc_simcity --deterministic, --det-clock-step-ns 0). */
+    if (o.stage == Stage::Scgame) st.cfg.clock_step_ns = 0;
     std::string err;
     set_progress("sc_shims_init");
     if (!sc_shims_init(st.cfg, &err)) die(st, "sc_shims_init: " + err);
@@ -803,14 +885,19 @@ inline void setup(State &st) {
     const std::vector<std::string> missing = sc_shims_unregistered_imports(*st.rt);
     if (!missing.empty()) die(st, fmt("%zu imports de função sem shim (primeiro: %s)", missing.size(), missing[0].c_str()));
     fact(st, "shims.function_imports", fmt("%u/%u", ls.function_imports, ls.function_imports));
+    if (o.stage == Stage::Scgame) scgame_wrap_imports(st);
     st.rt->install();
     if (st.be->after_install) {
         set_progress("after_install (%s)", st.be->arch);
         if (!st.be->after_install(st, &err)) die(st, "after_install: " + err);
     }
+#if defined(__x86_64__)
+    if (o.stage == Stage::Scgame && st.be->oracle_mode) scgame_oracle_native_setjmp(st);
+#endif
 
     set_progress("ScVirtualStack::create");
-    st.stack = ScVirtualStack::create(ScVirtualStack::kDefaultSize, o.deterministic ? kStackHint : 0, &err);
+    st.stack = ScVirtualStack::create(o.stage == Stage::Scgame ? kScgameStackSize : ScVirtualStack::kDefaultSize,
+                                      o.deterministic ? kStackHint : 0, &err);
     if (!st.stack) die(st, "pilha guest: " + err);
     st.ctx = CpuCtx{};
     /* Folga de 512 B acima do primeiro quadro: argumentos de pilha de sc_hh_oracle_call_native e
@@ -1294,6 +1381,500 @@ inline void stage_ecogame(State &st) {
     if (o.ticks) perf(st, "ms_por_tick", tick_ms / o.ticks);
 }
 
+/* ---- estágio scgame (C3, auditoria P0-2): o jogo completo, sem janela, nos dois lados ---------------
+ * _main(argc, argv) da imagem (EAMain → SC::cSimCityApp::Init/Run/Shutdown) como o sc_simcity faz, mas
+ * sobre o Canvas headless de sc_manual (src/manual/sc_manual_sdl3.cpp sem SC_HAVE_SDL3: mesmos eventos
+ * de Canvas 0x1ee1004/0x1ee1020/0x1ee100a, laço de frames dentro de Canvas::Tick, dt fixo 1/30 s), os
+ * 337 GL no-op e o áudio silencioso dos shims headless — o mesmo código C++ em arm64 (levantado) e em
+ * x86_64 (__text original sob Rosetta 2, desvios `manual` = os mesmos overrides). Nada de SDL3.
+ *   - bundle-sombra em --scgame-dir (como o sc_simcity): Contents/MacOS/SimCitysub → --bin,
+ *     Resources/SimCityData → --data-dir, Resources/SimCityUserData = clone APFS do --user-data-dir,
+ *     ApplicationSupport/SimCity/EcoGame semeado com os scripts GlassBox; HOME/TMPDIR dentro dele. O
+ *     diretório é RECRIADO a cada rodada (o jogo grava saves/Preferences: estado de rodadas anteriores
+ *     mudaria o boot). Os dois lados precisam de caminhos de MESMO comprimento (o comprimento do caminho
+ *     da userdata muda o estado — VERIFICATION_FORTRESS_REPORT.md §6).
+ *   - D9: relógio +1/60 s por _CGLFlushDrawable do jogo e 0 por leitura; 1 CPU; hints fixos.
+ *   - --city <SimCityData/Cities/city_*.egb>: carga offline pelo mesmo caminho do sc_simcity (overlay/
+ *     automação de sc_manual: SetOfflineGameState → template/box → CreateGame → ClaimBox →
+ *     cGameAppMode::RequestLoadRegionGameOffline) no frame --load-after-frames.
+ *   - a cada --checkpoint-every trocas de buffer (e na última): estado da cidade (cGameAppMode::ActiveCity
+ *     +0x268, cGameUI +0xd4/+0xd8) e, com a cidade ativa, o GB::cEcoGame DELA serializado pelo próprio
+ *     jogo (cEcoGame::WriteInternal, o mesmo do estágio ecogame) + SimTicks/NumUnitSlots; contadores de
+ *     chamadas GL/áudio por import (hash + totais). Tudo em fatos determinísticos (comparáveis com diff).
+ */
+namespace scg {
+inline constexpr uint64_t kMain = 0x100005680;          /* _main(int, char**) */
+inline constexpr uint64_t kSpApp = 0x10047d730;         /* SP::App() */
+inline constexpr uint64_t kGameAppMode = 0x100ca97f0;   /* SC::GameAppMode(SP::cApp*) */
+inline constexpr uint64_t kGameUI = 0x1009ae180;        /* SC::GameUI() */
+inline constexpr uint64_t kActiveCityOff = 0x268;       /* cGameAppMode: AutoRefCount<GB::cIEcoGame> */
+inline constexpr uint64_t kUiLoadingOff = 0xd4, kUiFinalizedOff = 0xd8;
+inline constexpr uint64_t kEcoGameVtbl = 0x100f625f0;   /* __ZTVN2GB8cEcoGameE (herança simples: vptr = +0x10) */
+inline constexpr uint64_t kFrameNs = 16666667ull;       /* 1/60 s por troca de buffer */
+inline constexpr size_t kMaxCounted = 512;
+/* carga offline da cidade (mesmos passos de load_city_offline em src/manual/sc_manual_sdl3.cpp) */
+inline constexpr uint64_t kLocalSaveManager = 0x10098b0f0, kLocalTemplateManager = 0x100989a60;
+inline constexpr uint64_t kVecUintCtor = 0x100010320, kVecUintDtor = 0x10000e450, kGetTemplateIds = 0x100988de0;
+inline constexpr uint64_t kTmplCtor = 0x100988e10, kTmplDtor = 0x100988f70, kTmplInit = 0x100988e20, kTmplGetBoxData = 0x1009894d0,
+                          kTmplGetBoxUIDs = 0x1009895b0, kTmplGetMetaData = 0x100988eb0;
+inline constexpr uint64_t kJsonCtor = 0x1004e4310, kJsonDtor = 0x1004e4320, kJsonIndex = 0x1004e5af0, kJsonAsInt = 0x1004e5030,
+                          kStrKey = 0x100e737c4 /* "key" */;
+inline constexpr uint64_t kAllocatorCtor = 0x100003170, kStringCtor = 0x10004a130, kStringDtor = 0x100005b30;
+inline constexpr uint64_t kNetUIManager = 0x100daad30, kSetOfflineGameState = 0x100dab190;
+inline constexpr uint64_t kSafeGap = 65536; /* oráculo: chamadas guest 64 KiB abaixo do quadro host */
+
+struct Run {
+    State *st = nullptr;
+    ScFn real_flush = nullptr;
+    uint64_t flushes = 0;
+    uint32_t checkpoints = 0, city_checkpoints = 0;
+    bool in_checkpoint = false;
+    uint64_t foreign_thread_flushes = 0;
+    int64_t city_ready_flush = -1;
+    bool city_requested = false;
+    std::string city_status = "não pedida";
+    pthread_t main_thread{};
+};
+inline Run g_run;
+
+/* contadores por import embrulhado (GL + áudio); um ScFn distinto por índice (sem closures no ScFn) */
+inline std::array<ScFn, kMaxCounted> g_real{};
+inline std::array<std::atomic<uint64_t>, kMaxCounted> g_count{};
+inline std::array<std::string, kMaxCounted> g_name{};
+inline size_t g_ncounted = 0;
+inline std::atomic<uint64_t> g_flush_count{0};
+
+template <size_t I> void counted(CpuCtx *ctx) {
+    g_count[I].fetch_add(1, std::memory_order_relaxed);
+    g_real[I](ctx);
+}
+template <size_t... I> constexpr std::array<ScFn, sizeof...(I)> make_counted(std::index_sequence<I...>) { return {{&counted<I>...}}; }
+inline constexpr std::array<ScFn, kMaxCounted> kCounted = make_counted(std::make_index_sequence<kMaxCounted>{});
+
+inline bool is_gl(const std::string &n) {
+    return (n.size() > 3 && n.compare(0, 3, "_gl") == 0 && n[3] >= 'A' && n[3] <= 'Z') || n.rfind("_CGL", 0) == 0;
+}
+inline bool is_audio(const std::string &n) {
+    for (const char *p : {"_AUGraph", "_NewAUGraph", "_DisposeAUGraph", "_AudioUnit", "_AudioOutputUnit", "_AudioObject", "_AudioDevice"})
+        if (n.rfind(p, 0) == 0) return true;
+    return false;
+}
+
+/* Resumo determinístico dos contadores: total GL, draws, total áudio, SHA-256 de "nome=contagem" (≠ 0). */
+inline std::string counters_summary() {
+    uint64_t gl = 0, draws = 0, audio = 0, distinct = 0;
+    std::vector<std::pair<std::string, uint64_t>> v;
+    for (size_t i = 0; i < g_ncounted; ++i) {
+        const uint64_t c = g_count[i].load(std::memory_order_relaxed);
+        if (!c) continue;
+        ++distinct;
+        v.emplace_back(g_name[i], c);
+        if (is_audio(g_name[i])) audio += c;
+        else {
+            gl += c;
+            if (g_name[i].rfind("_glDraw", 0) == 0) draws += c;
+        }
+    }
+    const uint64_t fl = g_flush_count.load(std::memory_order_relaxed);
+    v.emplace_back("_CGLFlushDrawable", fl);
+    gl += fl;
+    std::sort(v.begin(), v.end());
+    Sha256 h;
+    for (auto &[n, c] : v) {
+        const std::string line = n + "=" + std::to_string(c) + "\n";
+        h.update(line.data(), line.size());
+    }
+    return fmt("gl_calls=%" PRIu64 " gl_draws=%" PRIu64 " audio_calls=%" PRIu64 " imports_hit=%" PRIu64 " counts_sha256=%s", gl, draws,
+               audio, distinct + 1, h.hex().substr(0, 16).c_str());
+}
+
+/* Carga offline da cidade --city, feita PELO HARNESS (não pela automação do sc_manual): o
+ * GuestScope::alloc do sc_manual põe os temporários na pilha guest logo abaixo do rsp do override; no
+ * oráculo essa região é o próprio quadro da ponte (sc_oracle_enter guarda o CpuCtx do override ali —
+ * 656 B abaixo do endereço de retorno), e os ~0x2c0 B de temporários de load_city_offline sobrescrevem
+ * ctx->image_base_host → "dispatch falhou: endereço fora de __text". Aqui os mesmos passos (template/box
+ * → CreateGame → ClaimBox → RequestLoadRegionGameOffline), com temporários no heap guest (galloc) e
+ * idênticos nos dois lados. Devolve a descrição (fato). */
+inline bool parse_box_key(const std::string &path, uint32_t key[3]) {
+    const std::string f = path.substr(path.find_last_of('/') + 1);
+    unsigned long long n = 0, a = 0, b = 0, c = 0;
+    char tail[8] = {0};
+    if (std::sscanf(f.c_str(), "city_%llu_%llu_%llu_%llu.%7s", &n, &a, &b, &c, tail) != 5 || std::strcmp(tail, "egb") != 0) return false;
+    key[0] = uint32_t(a), key[1] = uint32_t(b), key[2] = uint32_t(c);
+    return true;
+}
+
+inline std::string load_city(State &st) {
+    uint32_t want[3];
+    if (!parse_box_key(st.opt.city, want)) return "falhou: não é Cities/city_<n>_<instance>_<type>_<group>.egb";
+    const uint64_t app = call_guest_addr(st, kSpApp, {}, "SP::App");
+    const uint64_t gam = app ? call_guest_addr(st, kGameAppMode, {app}, "SC::GameAppMode") : 0;
+    const uint64_t lsm = call_guest_addr(st, kLocalSaveManager, {}, "GB::LocalSaveManager");
+    const uint64_t ltm = call_guest_addr(st, kLocalTemplateManager, {}, "GB::LocalTemplateManager");
+    if (!gam || !lsm || !ltm) return "falhou: cGameAppMode/LocalSaveManager/LocalTemplateManager nulos";
+    const uint64_t netui = call_guest_addr(st, kNetUIManager, {}, "SC::NetUIManager");
+    call_guest_addr(st, kSetOfflineGameState, {netui, 1}, "cNetUIManager::SetOfflineGameState(1)");
+    const uint64_t ids = galloc(st, 0x80);
+    call_guest_addr(st, kVecUintCtor, {ids}, "eastl::vector<unsigned>::vector");
+    if (call_guest_addr(st, kGetTemplateIds, {ltm, ids}, "cLocalTemplateManager::GetTemplateIds") & 0xFFFFFFFF)
+        return "falhou: GetTemplateIds";
+    const uint64_t ib = gload<uint64_t>(ids), ie = gload<uint64_t>(ids + 8);
+    const uint64_t tmpl = galloc(st, 0x100), outn = galloc(st, 16), outkeys = galloc(st, 16), outuids = galloc(st, 16), json = galloc(st, 0x80);
+    int32_t template_key = -1, box_uid = 0;
+    const size_t ntemplates = size_t((ie - ib) / 4);
+    for (size_t i = 0; i < ntemplates && template_key < 0; ++i) {
+        const uint32_t tid = gload<uint32_t>(ib + 4 * i);
+        call_guest_addr(st, kTmplCtor, {tmpl}, "cLocalGameTemplate::cLocalGameTemplate");
+        if ((call_guest_addr(st, kTmplInit, {tmpl, tid}, "cLocalGameTemplate::Init") & 0xFFFFFFFF) == 0 &&
+            (call_guest_addr(st, kTmplGetBoxData, {tmpl, outn, outkeys, outuids}, "cLocalGameTemplate::GetBoxData") & 0xFF) == 0) {
+            const int32_t n = gload<int32_t>(outn);
+            const uint64_t keys = gload<uint64_t>(outkeys), uids = gload<uint64_t>(outuids);
+            for (int32_t k = 0; k < n; ++k) {
+                const uint64_t kk = keys + 12 * uint64_t(k);
+                if (gload<uint32_t>(kk) == want[0] && gload<uint32_t>(kk + 4) == want[1] && gload<uint32_t>(kk + 8) == want[2]) {
+                    box_uid = gload<int32_t>(uids + 4 * uint64_t(k));
+                    call_guest_addr(st, kJsonCtor, {json, 0}, "Json::Value::Value");
+                    if ((call_guest_addr(st, kTmplGetMetaData, {tmpl, json}, "cLocalGameTemplate::GetMetaData") & 0xFFFFFFFF) == 0) {
+                        const uint64_t v = call_guest_addr(st, kJsonIndex, {json, st.host(kStrKey)}, "Json::Value::operator[](\"key\")");
+                        if (v) template_key = int32_t(call_guest_addr(st, kJsonAsInt, {v}, "Json::Value::asInt"));
+                    }
+                    call_guest_addr(st, kJsonDtor, {json}, "Json::Value::~Value");
+                    break;
+                }
+            }
+        }
+        if (template_key < 0) call_guest_addr(st, kTmplDtor, {tmpl}, "cLocalGameTemplate::~cLocalGameTemplate");
+    }
+    if (template_key < 0) {
+        call_guest_addr(st, kVecUintDtor, {ids}, "eastl::vector<unsigned>::~vector");
+        return fmt("falhou: box %u_%u_%u não encontrado em %zu templates", want[0], want[1], want[2], ntemplates);
+    }
+    /* UID 0 = box da REGIÃO (não reivindicável): reivindica o 1º box de cidade da região */
+    int32_t box_index = -1;
+    const bool region_box = box_uid == 0;
+    if ((call_guest_addr(st, kTmplGetBoxUIDs, {tmpl, outn, outuids}, "cLocalGameTemplate::GetBoxUIDs") & 0xFFFFFFFF) == 0) {
+        const int32_t n = gload<int32_t>(outn);
+        const uint64_t uids = gload<uint64_t>(outuids);
+        for (int32_t k = 0; k < n && box_index < 0; ++k) {
+            const int32_t u = gload<int32_t>(uids + 4 * uint64_t(k));
+            if (region_box ? u != 0 : u == box_uid) box_index = k, box_uid = u;
+        }
+    }
+    call_guest_addr(st, kTmplDtor, {tmpl}, "cLocalGameTemplate::~cLocalGameTemplate");
+    call_guest_addr(st, kVecUintDtor, {ids}, "eastl::vector<unsigned>::~vector");
+    if (box_index < 0) return "falhou: box UID fora de GetBoxUIDs";
+    const uint64_t alloc = galloc(st, 0x20), name = galloc(st, 0x40), out_game = galloc(st, 16);
+    const uint64_t gname = gstr(st, "sc-runtime");
+    call_guest_addr(st, kAllocatorCtor, {alloc, 0}, "eastl::allocator::allocator");
+    call_guest_addr(st, kStringCtor, {name, gname, alloc}, "eastl::string::string");
+    gstore<int32_t>(out_game, -1);
+    const uint32_t box_base = gload<uint32_t>(lsm + 0x64);
+    const uint32_t rc_create = uint32_t(vcall(st, lsm, 0x120, {uint32_t(template_key), name, 0, out_game}, "cLocalSaveManager::CreateGame"));
+    const int32_t game_id = gload<int32_t>(out_game);
+    if (rc_create != 0 || game_id < 0) {
+        call_guest_addr(st, kStringDtor, {name}, "eastl::string::~string");
+        return fmt("falhou: CreateGame(template %d) rc %u", template_key, rc_create);
+    }
+    const uint32_t box_id = box_base + uint32_t(box_index);
+    const uint32_t rc_claim = uint32_t(vcall(st, lsm, 0xb0, {uint32_t(game_id), box_id, name}, "cLocalSaveManager::ClaimBox"));
+    call_guest_addr(st, kStringDtor, {name}, "eastl::string::~string");
+    const bool req = (vcall(st, gam, 0xb0, {box_id}, "cGameAppMode::RequestLoadRegionGameOffline") & 0xFF) != 0;
+    return fmt("%s: template %d, %sbox UID %d (índice %d) → jogo %d, box %u, ClaimBox rc %u, RequestLoadRegionGameOffline %s",
+               req ? "pedido" : "falhou", template_key, region_box ? "região → 1º " : "", box_uid, box_index, game_id, box_id, rc_claim,
+               req ? "aceito" : "recusado");
+}
+
+/* Estado da cidade + checkpoint do GB::cEcoGame da cidade ativa (chamado de dentro do _CGLFlushDrawable
+ * do jogo, na thread principal: CpuCtx salvo e restaurado inteiro em volta das chamadas guest). */
+inline void checkpoint(State &st, uint64_t frame) {
+    const uint64_t app = call_guest_addr(st, kSpApp, {}, "SP::App");
+    const uint64_t gam = app ? call_guest_addr(st, kGameAppMode, {app}, "SC::GameAppMode") : 0;
+    const uint64_t city = gam ? gload<uint64_t>(gam + kActiveCityOff) : 0;
+    const uint64_t ui = call_guest_addr(st, kGameUI, {}, "SC::GameUI");
+    const uint32_t loading = ui ? gload<uint32_t>(ui + kUiLoadingOff) : 0;
+    const uint8_t finalized = ui ? gload<uint8_t>(ui + kUiFinalizedOff) : 0;
+    std::string out = fmt("app=%d gamemode=%d city=%d ui_loading=%u ui_finalized=%u", app != 0, gam != 0, city != 0, loading, unsigned(finalized));
+    ++g_run.checkpoints;
+    if (city && finalized && g_run.city_ready_flush < 0) g_run.city_ready_flush = int64_t(frame);
+    if (city) {
+        const uint64_t vptr = gload<uint64_t>(city);
+        if (vptr != st.host(kEcoGameVtbl + 0x10))
+            die(st, fmt("ActiveCity: vptr 0x%" PRIx64 " não é GB::cEcoGame (0x%" PRIx64 ")", vptr - st.loader->slide(), kEcoGameVtbl + 0x10));
+        const uint32_t simticks = uint32_t(vcall(st, city, vt::kEgSimTicks, {}, "cEcoGame::SimTicks"));
+        const uint32_t nslots = uint32_t(vcall(st, city, vt::kEgNumUnitSlots, {}, "cEcoGame::NumUnitSlots"));
+        const uint32_t nvalid = uint32_t(vcall(st, city, vt::kEgNumValidUnitSlots, {}, "cEcoGame::NumValidUnitSlots"));
+        const std::string path = checkpoint_dir(st) + "/" + st.opt.checkpoint_prefix + fmt("_f%06" PRIu64 ".egb", frame);
+        const uint64_t fs = open_filestream(st, path, kAccessWrite, kCDCreateAlways, kShareRead);
+        if (!fs) die(st, "FileStream::Open(escrita) falhou: " + path);
+        const uint64_t ok = call_guest_addr(st, ga::kEcoGameWriteInternal, {city, fs}, "cEcoGame::WriteInternal (cidade ativa)");
+        vcall(st, fs, vt::kStFlush, {}, "FileStream::Flush");
+        close_filestream(st, fs);
+        std::string hex;
+        uint64_t size = 0;
+        if (!(ok & 0xFF) || !file_sha256(path, &hex, &size)) die(st, fmt("cEcoGame::WriteInternal falhou no frame %" PRIu64, frame));
+        st.checkpoints.push_back({fmt("f%" PRIu64, frame), fmt("%u", simticks), fmt("%" PRIu64, size), hex,
+                                  st.opt.out_dir.empty() ? std::string("-") : path});
+        if (st.opt.out_dir.empty()) ::unlink(path.c_str());
+        out += fmt(" simticks=%u unit_slots=%u valid_units=%u save_bytes=%" PRIu64 " save_sha256=%s", simticks, nslots, nvalid, size, hex.c_str());
+        ++g_run.city_checkpoints;
+    }
+    /* contadores GL/áudio: telemetria, NÃO fato — dependem do streaming assíncrono de recursos (threads de
+     * carga × tempo de parede): medido oráculo × oráculo diferente no mesmo frame, com o save idêntico. */
+    log(st, "scgame frame %" PRIu64 " %s", frame, counters_summary().c_str());
+    if (!st.opt.out_dir.empty()) /* contagem por import (diagnóstico de divergência; os fatos têm o hash) */
+        if (FILE *f = std::fopen((checkpoint_dir(st) + "/" + st.opt.checkpoint_prefix + fmt("_f%06" PRIu64 "_imports.tsv", frame)).c_str(), "w")) {
+            for (size_t i = 0; i < g_ncounted; ++i)
+                if (const uint64_t c = g_count[i].load(std::memory_order_relaxed)) std::fprintf(f, "%s\t%" PRIu64 "\n", g_name[i].c_str(), c);
+            std::fprintf(f, "_CGLFlushDrawable\t%" PRIu64 "\n", g_flush_count.load(std::memory_order_relaxed));
+            std::fclose(f);
+        }
+    fact(st, "scgame.frame." + fmt("%06" PRIu64, frame), out);
+    log(st, "scgame frame %" PRIu64 " clock_ns=%" PRIu64, frame, sc_shims_det_clock_peek());
+}
+
+/* _CGLFlushDrawable do jogo (fim de cSimCityApp::Draw): relógio D9, carga da cidade e checkpoints.
+ * arm64: ctx == &st.ctx (CpuCtx da thread; pilha host separada) → chamadas guest abaixo de ctx->rsp.
+ * oráculo: ctx = CpuCtx do quadro da ponte, NA pilha guest → as chamadas usam um CpuCtx (st.ctx
+ * temporário) com rsp kSafeGap abaixo do quadro host atual (o nativo roda ali, sem reentrada). */
+inline void flush(CpuCtx *ctx) {
+    State &st = *g_run.st;
+    g_flush_count.fetch_add(1, std::memory_order_relaxed);
+    if (!pthread_equal(pthread_self(), g_run.main_thread)) { /* troca de buffer fora da thread principal: só conta */
+        ++g_run.foreign_thread_flushes;
+        g_run.real_flush(ctx);
+        return;
+    }
+    const uint64_t f = ++g_run.flushes;
+    if (st.opt.deterministic) sc_shims_det_advance_clock(kFrameNs);
+    const uint32_t every = st.opt.checkpoint_every;
+    const bool want_load = !g_run.city_requested && f >= std::max<uint32_t>(1, st.opt.load_after_frames);
+    const bool want_ckpt = (every && f % every == 0) || f == st.opt.frames;
+    if (!g_run.in_checkpoint && (want_load || want_ckpt)) {
+        g_run.in_checkpoint = true;
+        char prev[sizeof g_progress];
+        std::memcpy(prev, g_progress, sizeof prev);
+        const bool same = ctx == &st.ctx;
+        const CpuCtx keep_ctx = *ctx;
+        const CpuCtx keep_st = st.ctx;
+        if (!same) {
+            st.ctx = *ctx;
+            st.ctx.rsp = (reinterpret_cast<uint64_t>(__builtin_frame_address(0)) - kSafeGap) & ~uint64_t(15);
+        }
+        if (want_load) {
+            g_run.city_requested = true;
+            g_run.city_status = load_city(st);
+            fact(st, "scgame.city_request", fmt("frame=%" PRIu64 " %s", f, g_run.city_status.c_str()));
+        }
+        if (want_ckpt) checkpoint(st, f);
+        st.ctx = keep_st;
+        *ctx = keep_ctx;
+        std::memcpy(g_progress, prev, sizeof prev);
+        g_run.in_checkpoint = false;
+    }
+    g_run.real_flush(ctx);
+}
+/* Correção headless do HAL de áudio (achado do C3; é a causa do SIGSEGV de `sc_simcity --no-audio`):
+ * CAkSink::ProbeUserSpeakerSetup (0x1004fa200) pede kAudioDevicePropertyPreferredChannelLayout ('srnd'),
+ * faz alloca do tamanho devolvido por AudioObjectGetPropertyDataSize e lê o AudioChannelLayout. O shim
+ * headless (sc_shims_platform.cpp) não conhece 'srnd': devolve 4 B de zeros, a tag 0 manda o Wwise ler
+ * mNumberChannelDescriptions (+8) de PILHA NÃO INICIALIZADA e varrer descrições de 20 B até sair da
+ * pilha guest (EXC_BAD_ACCESS no fim da ScVirtualStack). Valor real nos dois lados ≠ garantido → também
+ * seria divergência arm64×oráculo. Aqui: o mesmo AudioChannelLayout do shim SDL3 (32 B, tag estéreo
+ * kAudioChannelLayoutTag_Stereo 0x650002, 0 descrições) → máscara 0x3; demais seletores → shim original. */
+inline constexpr uint32_t kSelSrnd = 0x73726e64u; /* 'srnd' */
+inline constexpr uint32_t kChannelLayoutTagStereo = 0x650002u;
+inline ScFn g_real_aopds = nullptr, g_real_aopd = nullptr;
+inline std::atomic<uint64_t> g_srnd_fixed{0};
+inline bool is_srnd(const CpuCtx *ctx) { return ctx->rsi && gload<uint32_t>(ctx->rsi) == kSelSrnd; }
+inline void audio_get_size(CpuCtx *ctx) {
+    if (!is_srnd(ctx)) return g_real_aopds(ctx);
+    if (ctx->r8) gstore<uint32_t>(ctx->r8, 32);
+    g_srnd_fixed.fetch_add(1, std::memory_order_relaxed);
+    ctx->rax = 0;
+    ctx->rsp += 8;
+}
+inline void audio_get_data(CpuCtx *ctx) {
+    if (!is_srnd(ctx)) return g_real_aopd(ctx);
+    const uint64_t io = ctx->r8, out = ctx->r9;
+    if (io) {
+        const uint32_t n = std::min<uint32_t>(gload<uint32_t>(io), 32);
+        if (out && n) {
+            std::memset(gptr(out), 0, n);
+            if (n >= 4) gstore<uint32_t>(out, kChannelLayoutTagStereo);
+        }
+        gstore<uint32_t>(io, n);
+    }
+    g_srnd_fixed.fetch_add(1, std::memory_order_relaxed);
+    ctx->rax = 0;
+    ctx->rsp += 8;
+}
+} // namespace scg
+
+inline void scgame_wrap_imports(State &st) {
+    std::string err;
+    /* só os imports de função (slots [0, function_imports)); os slots de dlsym ficam como estão */
+    const uint32_t nfunc = std::min<uint32_t>(st.loader->stats().function_imports, st.rt->import_slot_count());
+    for (uint32_t slot = 0; slot < nfunc; ++slot) {
+        const std::string n = st.rt->import_slot_name(slot);
+        ScFn real = st.rt->import_shim(slot);
+        if (!real) continue;
+        if (n == "_AudioObjectGetPropertyDataSize") scg::g_real_aopds = real, real = scg::audio_get_size;
+        if (n == "_AudioObjectGetPropertyData") scg::g_real_aopd = real, real = scg::audio_get_data;
+        if (n == "_CGLFlushDrawable") {
+            scg::g_run.real_flush = real;
+            if (!st.rt->register_import(std::string_view(n), scg::flush, &err)) die(st, "scgame: _CGLFlushDrawable: " + err);
+            continue;
+        }
+        if (!scg::is_gl(n) && !scg::is_audio(n)) continue;
+        if (scg::g_ncounted >= scg::kMaxCounted) die(st, "scgame: imports GL/áudio demais para os contadores");
+        const size_t i = scg::g_ncounted++;
+        scg::g_real[i] = real;
+        scg::g_name[i] = n;
+        if (!st.rt->register_import(std::string_view(n), scg::kCounted[i], &err)) die(st, "scgame: " + n + ": " + err);
+    }
+    if (!scg::g_run.real_flush) die(st, "scgame: shim de _CGLFlushDrawable não encontrado");
+    if (!scg::g_real_aopds || !scg::g_real_aopd) die(st, "scgame: shims de AudioObjectGetPropertyData* não encontrados");
+    size_t ngl = 0, nau = 0;
+    for (size_t i = 0; i < scg::g_ncounted; ++i) (scg::is_audio(scg::g_name[i]) ? nau : ngl)++;
+    fact(st, "scgame.wrapped_imports", fmt("gl=%zu audio=%zu +_CGLFlushDrawable", ngl, nau));
+}
+
+inline std::string abs_path(const std::string &p) {
+    char buf[PATH_MAX];
+    if (::realpath(p.c_str(), buf)) return buf;
+    if (!p.empty() && p[0] == '/') return p;
+    char cwd[PATH_MAX];
+    return std::string(::getcwd(cwd, sizeof cwd) ? cwd : ".") + "/" + p;
+}
+
+inline std::string shq(const std::string &s) {
+    std::string r = "'";
+    for (char c : s) r += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return r + "'";
+}
+
+/* Antes do setup: recria o bundle-sombra em --scgame-dir e aponta HOME/TMPDIR/_NSGetExecutablePath. */
+inline void scgame_prepare(State &st) {
+    Options &o = st.opt;
+    if (o.city.empty()) die(st, "--stage scgame precisa de --city <SimCityData/Cities/city_*.egb>");
+    std::string city = o.city;
+    if (city[0] != '/') {
+        struct stat sb;
+        const std::string in_data = o.data_dir + "/" + city;
+        city = ::stat(in_data.c_str(), &sb) == 0 ? in_data : city;
+    }
+    o.city = abs_path(city);
+    if (!ensure_dir(checkpoint_dir(st))) die(st, "não consegui criar " + checkpoint_dir(st));
+    if (o.scgame_dir.empty()) o.scgame_dir = checkpoint_dir(st) + "/scgame_ud";
+    if (!ensure_dir(o.scgame_dir)) die(st, "não consegui criar " + o.scgame_dir);
+    const std::string w = abs_path(o.scgame_dir);
+    o.scgame_dir = w;
+    const std::string marker = w + "/.sc_scgame_workdir";
+    struct stat sb;
+    /* recria: só apaga um diretório marcado por nós (ou vazio) */
+    {
+        const bool marked = ::stat(marker.c_str(), &sb) == 0;
+        const std::string ls = "/bin/ls -A " + shq(w) + " | /usr/bin/head -1";
+        FILE *p = ::popen(ls.c_str(), "r");
+        char first[256] = {0};
+        const bool empty = p && !std::fgets(first, sizeof first, p);
+        if (p) ::pclose(p);
+        if (!marked && !empty) die(st, "--scgame-dir " + w + " não está vazio nem tem .sc_scgame_workdir (recuso apagar)");
+        if (marked && std::system(("/bin/rm -rf " + shq(w) + " && /bin/mkdir -p " + shq(w)).c_str()) != 0)
+            die(st, "não consegui recriar " + w);
+        if (FILE *f = std::fopen(marker.c_str(), "w")) std::fclose(f);
+    }
+    const std::string app = w + "/SimCity.app/Contents";
+    if (!ensure_dir(app + "/MacOS") || !ensure_dir(app + "/Resources")) die(st, "bundle-sombra: mkdir");
+    if (::symlink(abs_path(o.bin).c_str(), (app + "/MacOS/SimCitysub").c_str()) != 0 ||
+        ::symlink(abs_path(o.data_dir).c_str(), (app + "/Resources/SimCityData").c_str()) != 0)
+        die(st, std::string("bundle-sombra: symlink: ") + std::strerror(errno));
+    const std::string ud = app + "/Resources/SimCityUserData";
+    if (std::system(("/bin/cp -cR " + shq(o.user_data_dir) + " " + shq(ud) + " 2>/dev/null || /bin/cp -R " + shq(o.user_data_dir) +
+                     " " + shq(ud)).c_str()) != 0)
+        die(st, "não consegui clonar " + o.user_data_dir);
+    const std::string appdata = w + "/ApplicationSupport/SimCity";
+    if (!ensure_dir(appdata + "/EcoGame") || !ensure_dir(appdata + "/Preferences") || !ensure_dir(w + "/tmp") ||
+        !ensure_dir(w + "/home/Documents"))
+        die(st, "bundle-sombra: mkdir AppData");
+    /* scripts GlassBox (GB::InitGameVersions lê os .package de <AppData>/EcoGame; o updater online não roda) */
+    if (std::system(("for f in " + shq(ud + "/EcoGame") + "/*.package; do /bin/cp -c \"$f\" " + shq(appdata + "/EcoGame/") +
+                     " 2>/dev/null || /bin/cp \"$f\" " + shq(appdata + "/EcoGame/") + "; done").c_str()) != 0)
+        die(st, "não consegui semear os scripts GlassBox");
+    /* sem teto de frame (cSimCityApp::PreInputTick dormiria AppProperties[0x2c] ms por frame) e sem vsync */
+    if (FILE *f = std::fopen((appdata + "/Preferences/Preferences.prop").c_str(), "w")) {
+        std::fputs("OptionFramerateCap 0\nOptionVsync 0\n", f);
+        std::fclose(f);
+    }
+    ::setenv("HOME", (w + "/home").c_str(), 1);
+    ::setenv("TMPDIR", (w + "/tmp/").c_str(), 1);
+    o.exe_path = app + "/MacOS/SimCitysub";
+
+    ScManualSdl3Config mc;
+    mc.app_data_dir = appdata + "/";
+    mc.temp_dir = w + "/tmp/";
+    mc.data_dir = abs_path(o.data_dir);
+    mc.width = 1280;
+    mc.height = 720;
+    mc.hidden = true;
+    mc.overlay = false;
+    mc.max_frames = o.frames;
+    /* a cidade é pedida pelo harness (scg::load_city), não por mc.auto_load_city: ver scg::load_city */
+    mc.verbose = o.verbose;
+    sc_manual_sdl3_configure(mc);
+}
+
+inline void stage_scgame(State &st) {
+    const Options &o = st.opt;
+    const auto t0 = std::chrono::steady_clock::now();
+    set_progress("estágio scgame");
+    check_entry(st, scg::kMain, "_main");
+    check_entry(st, ga::kEcoGameWriteInternal, "GB::cEcoGame::WriteInternal");
+    std::string city_hex;
+    uint64_t city_size = 0;
+    if (!file_sha256(o.city, &city_hex, &city_size)) die(st, "não consegui ler --city " + o.city);
+    fact(st, "scgame.city", o.city.substr(o.city.find_last_of('/') + 1));
+    fact(st, "scgame.city_sha256", city_hex);
+    fact(st, "scgame.frames", fmt("%u (checkpoint a cada %u trocas de buffer; cidade pedida no frame %u)", o.frames, o.checkpoint_every,
+                                   o.load_after_frames));
+    scg::g_run.st = &st;
+    scg::g_run.main_thread = pthread_self();
+    /* argv = { executável-sombra } na memória guest */
+    const uint64_t gargv = galloc(st, 16);
+    gstore<uint64_t>(gargv, gstr(st, o.exe_path));
+    set_progress("_main (EAMain → cSimCityApp::Init/Run/Shutdown, Canvas headless)");
+    const uint64_t rc = call_guest_addr(st, scg::kMain, {1, gargv}, "_main");
+    const double main_ms = ms_since(t0);
+    const ScManualSdl3Stats s = sc_manual_sdl3_stats();
+    fact(st, "scgame.main_rc", fmt("%d", int(int32_t(rc))));
+    fact(st, "scgame.canvas", fmt("initialized=%d ticks=%" PRIu64 " render_events=%" PRIu64 " canvas_events=%" PRIu64 " tick_calls=%" PRIu64
+                                  " quit=%d reason=%s",
+                                  s.canvas_initialized, s.ticks, s.render_events, s.canvas_events, s.canvas_tick_calls, s.quit_requested,
+                                  s.quit_reason.c_str()));
+    fact(st, "scgame.game_swaps", fmt("%" PRIu64 " (fora da thread principal: %" PRIu64 ")", scg::g_run.flushes, scg::g_run.foreign_thread_flushes));
+    fact(st, "scgame.city_load", scg::g_run.city_status);
+    fact(st, "scgame.city_ready_frame", fmt("%" PRId64, scg::g_run.city_ready_flush));
+    fact(st, "scgame.checkpoints", fmt("%u (com cidade ativa: %u)", scg::g_run.checkpoints, scg::g_run.city_checkpoints));
+    fact(st, "scgame.webview_calls", fmt("%" PRIu64, s.webview_calls));
+    fact(st, "scgame.audio_hal_srnd_fixed", fmt("%" PRIu64, scg::g_srnd_fixed.load()));
+    log(st, "scgame.counters (telemetria, não determinística) %s", scg::counters_summary().c_str());
+    {
+        uint64_t gl = scg::g_flush_count.load(), draws = 0, audio = 0;
+        for (size_t i = 0; i < scg::g_ncounted; ++i) {
+            const uint64_t c = scg::g_count[i].load();
+            if (scg::is_audio(scg::g_name[i])) audio += c;
+            else gl += c, draws += scg::g_name[i].rfind("_glDraw", 0) == 0 ? c : 0;
+        }
+        perf(st, "scgame_gl_calls", double(gl));
+        perf(st, "scgame_gl_draws", double(draws));
+        perf(st, "scgame_audio_calls", double(audio));
+    }
+    if (o.deterministic) fact(st, "scgame.det_clock_ns", fmt("%" PRIu64, sc_shims_det_clock_peek()));
+    fact(st, "scgame.final.mxcsr_control", fmt("0x%04X", st.ctx.mxcsr & 0xFFC0u));
+    perf(st, "scgame_main_ms", main_ms);
+    if (scg::g_run.flushes) perf(st, "scgame_ms_por_frame", main_ms / double(scg::g_run.flushes));
+}
+
 /* ---- saída (--out-dir) ------------------------------------------------------------------------------ */
 inline std::string json_escape(const std::string &s) {
     std::string r;
@@ -1363,6 +1944,7 @@ inline int run_main(int argc, char **argv, const Backend &be) {
     fact(*st, "mxcsr", fmt("0x%04X", o.mxcsr));
     fact(*st, "arena_mb", fmt("%u", o.arena_mb));
 
+    if (o.stage == Stage::Scgame) scgame_prepare(*st);
     setup(*st);
     if (o.stage == Stage::Dbpf) {
         st->ctx.mxcsr = o.mxcsr;
@@ -1371,6 +1953,10 @@ inline int run_main(int argc, char **argv, const Backend &be) {
     if (o.stage == Stage::Ecogame) {
         st->ctx.mxcsr = o.mxcsr;
         stage_ecogame(*st);
+    }
+    if (o.stage == Stage::Scgame) {
+        st->ctx.mxcsr = o.mxcsr;
+        stage_scgame(*st);
     }
     if (be.report) be.report(*st);
     write_outputs(*st);
