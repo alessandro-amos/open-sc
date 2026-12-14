@@ -136,6 +136,8 @@ struct Options {
     std::string ultralight_inject;
     bool ultralight_no_offline_session = false;
     double ultralight_snapshots = 0;
+    std::string gl_census_path;
+    std::string dump_shaders_dir;
 };
 
 void usage() {
@@ -154,7 +156,8 @@ void usage() {
                  "                [--no-ultralight] [--imgui] [--ultralight-sdk DIR] [--ultralight-log-dir DIR]\n"
                  "                [--ultralight-inject file.js] [--ultralight-no-offline-session]\n"
                  "                [--ultralight-snapshots S]\n"
-                 "                [--gl-check] [--verbose] [--quiet] [-- <argumentos do jogo>]\n");
+                 "                [--gl-check] [--gl-census FILE] [--dump-shaders DIR]\n"
+                 "                [--verbose] [--quiet] [-- <argumentos do jogo>]\n");
 }
 
 bool parse(int argc, char **argv, Options *o) {
@@ -237,6 +240,8 @@ bool parse(int argc, char **argv, Options *o) {
             o->ultralight_snapshots = std::atof(v.c_str());
         }
         else if (a == "--gl-check") o->gl_check = true;
+        else if (a == "--gl-census") { if (!val(&o->gl_census_path)) return false; }
+        else if (a == "--dump-shaders") { if (!val(&o->dump_shaders_dir)) return false; }
         else if (a == "--flythrough-segment-shots") o->flythrough_segment_shots = true;
         else if (a == "--no-png") o->no_png = true;
         else if (a == "--verbose" || a == "-v") o->verbose = true;
@@ -562,6 +567,8 @@ int main(int argc, char **argv) {
     ScGlRealOptions glo;
     glo.check_errors = o.gl_check;
     glo.quiet = !o.verbose;
+    glo.enable_census = !o.gl_census_path.empty();
+    glo.dump_shaders_dir = o.dump_shaders_dir;
     sc_gl_real_set_options(glo);
     if (!o.no_audio) {
         ScAudioSdl3Config ac;
@@ -660,6 +667,10 @@ int main(int argc, char **argv) {
     /* ---- relatório ---- */
     const ScManualSdl3Stats s = sc_manual_sdl3_stats();
     const ScGlStats gs = sc_gl_real_stats();
+    if (!o.gl_census_path.empty()) {
+        const bool ok = sc_gl_real_write_census(o.gl_census_path);
+        std::printf("gl.census=%s ok=%d\n", o.gl_census_path.c_str(), ok ? 1 : 0);
+    }
     std::printf("simcity.main_rc=%d\n", rc);
     if (o.deterministic)
         std::printf("deterministic=sim (imagem 0x%" PRIx64 ", arena 0x%" PRIx64 ", pilha hint 0x%" PRIx64

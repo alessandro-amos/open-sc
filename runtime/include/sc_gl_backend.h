@@ -114,6 +114,10 @@ struct ScGlRealOptions {
      * erro (o guest não o verá) — só para depuração. */
     bool check_errors = false;
     bool quiet = false;
+    /* M0 wgpu: conta chamadas por função gl* (para sc_gl_real_write_census). */
+    bool enable_census = false;
+    /* M0 wgpu: se não vazio, grava todo glShaderSource + manifest de programas vinculados. */
+    std::string dump_shaders_dir;
 };
 
 /* Cria janela SDL3 (SDL_WINDOW_OPENGL [| SDL_WINDOW_HIDDEN]) + contexto GL do perfil pedido, torna-o
@@ -150,5 +154,6 @@ void sc_gl_real_set_options(const ScGlRealOptions &opts);
 ScGlStats sc_gl_real_stats();
 void sc_gl_real_reset_stats();
 ScGlProfileReport sc_gl_real_profile_report();
+bool sc_gl_real_write_census(const std::string &path);
 
 #endif /* SC_GL_BACKEND_H */

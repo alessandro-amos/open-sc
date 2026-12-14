@@ -1,0 +1,8 @@
+[package]
+name = "sc-imgdiff"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Clean-room PPM pixel-parity comparator (PSNR, SSIM, tiled SSIM, max-delta) for open-sc renderers"
+
+[dependencies]

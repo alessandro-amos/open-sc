@@ -1,0 +1,9 @@
+[package]
+name = "sc-shader"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Clean-room GLSL 150 -> Vulkan GLSL 450 -> naga IR/WGSL compiler and uniform reflector for open-sc"
+
+[dependencies]
+naga = { version = "31.0.1", features = ["glsl-in", "wgsl-out"] }

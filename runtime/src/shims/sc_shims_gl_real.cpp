@@ -20,10 +20,14 @@
 
 #include <atomic>
 #include <cstdarg>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "sc_gl_backend.h"
@@ -424,6 +428,17 @@ struct State {
     ScGlRealOptions opts;
     std::atomic<bool> check_errors{false};
     std::atomic<bool> fallback{true};
+    std::atomic<bool> census_enabled{false};
+    std::atomic<bool> dump_shaders{false};
+    std::atomic<uint64_t> fn_calls[kGlCount] = {};
+    std::mutex dump_mu;
+    std::string dump_dir;
+    uint32_t dump_seq = 0;
+    std::unordered_map<GLuint, GLenum> shader_types;
+    std::unordered_map<GLuint, std::string> shader_files;
+    std::unordered_map<GLuint, std::vector<GLuint>> prog_shaders;
+    std::unordered_map<GLuint, std::vector<std::pair<GLuint, std::string>>> prog_attribs;
+    std::unordered_map<GLuint, std::vector<std::pair<GLuint, std::string>>> prog_frags;
     AtomicStats st;
     /* sc_gl_real_set_pre_swap_hook: chamado antes de SDL_GL_SwapWindow (thread do contexto). */
     std::atomic<ScGlPreSwapHook> pre_swap{nullptr};
@@ -611,6 +626,8 @@ __attribute__((noinline)) void check_error_after(uint32_t i) {
 inline void after_call(CpuCtx *ctx, uint32_t i) {
     State &s = S();
     s.st.calls.fetch_add(1, std::memory_order_relaxed);
+    if (s.census_enabled.load(std::memory_order_relaxed)) [[unlikely]]
+        s.fn_calls[i].fetch_add(1, std::memory_order_relaxed);
     if (kInfo[i].flags & kDraw) s.st.draw_calls.fetch_add(1, std::memory_order_relaxed);
     if (i == id_glGetError) {
         const uint32_t e = static_cast<uint32_t>(ctx->rax);
@@ -621,6 +638,83 @@ inline void after_call(CpuCtx *ctx, uint32_t i) {
     } else if (s.check_errors.load(std::memory_order_relaxed)) [[unlikely]] {
         check_error_after(i);
     }
+}
+
+/* M0 wgpu: grava shaders GLSL e vínculos de programa quando --dump-shaders está ativo. */
+__attribute__((noinline)) void record_shader_create(GLenum type, GLuint id) {
+    State &s = S();
+    std::lock_guard<std::mutex> g(s.dump_mu);
+    s.shader_types[id] = type;
+}
+
+__attribute__((noinline)) void record_shader_source(GLuint shader, GLsizei count, const GLchar *const *strings,
+                                                    const GLint *lengths) {
+    if (!strings || count <= 0) return;
+    State &s = S();
+    std::lock_guard<std::mutex> g(s.dump_mu);
+    const GLenum ty = s.shader_types.count(shader) ? s.shader_types[shader] : 0;
+    const char *ext = (ty == GL_VERTEX_SHADER) ? "vert" : (ty == GL_FRAGMENT_SHADER) ? "frag" :
+                      (ty == GL_GEOMETRY_SHADER) ? "geom" : "glsl";
+    char fname[128];
+    std::snprintf(fname, sizeof fname, "shader_%04u_id%u.%s", ++s.dump_seq, static_cast<unsigned>(shader), ext);
+    s.shader_files[shader] = fname;
+    std::ofstream out(std::filesystem::path(s.dump_dir) / fname, std::ios::binary);
+    if (!out) return;
+    for (GLsizei k = 0; k < count; ++k) {
+        if (!strings[k]) continue;
+        if (lengths && lengths[k] >= 0) out.write(strings[k], lengths[k]);
+        else out << strings[k];
+    }
+}
+
+__attribute__((noinline)) void record_attach_shader(GLuint prog, GLuint shader) {
+    State &s = S();
+    std::lock_guard<std::mutex> g(s.dump_mu);
+    s.prog_shaders[prog].push_back(shader);
+}
+
+__attribute__((noinline)) void record_bind_attrib(GLuint prog, GLuint index, const GLchar *name) {
+    if (!name) return;
+    State &s = S();
+    std::lock_guard<std::mutex> g(s.dump_mu);
+    s.prog_attribs[prog].emplace_back(index, name);
+}
+
+__attribute__((noinline)) void record_bind_frag(GLuint prog, GLuint color, const GLchar *name) {
+    if (!name) return;
+    State &s = S();
+    std::lock_guard<std::mutex> g(s.dump_mu);
+    s.prog_frags[prog].emplace_back(color, name);
+}
+
+__attribute__((noinline)) void record_link_program(GLuint prog) {
+    State &s = S();
+    std::lock_guard<std::mutex> g(s.dump_mu);
+    std::ofstream out(std::filesystem::path(s.dump_dir) / "programs.jsonl", std::ios::app);
+    if (!out) return;
+    out << "{\"program\":" << prog << ",\"shaders\":[";
+    bool first = true;
+    for (GLuint sh : s.prog_shaders[prog]) {
+        if (!first) out << ',';
+        first = false;
+        const auto it = s.shader_files.find(sh);
+        out << '"' << (it != s.shader_files.end() ? it->second : std::to_string(sh)) << '"';
+    }
+    out << "],\"attribs\":[";
+    first = true;
+    for (const auto &[idx, nm] : s.prog_attribs[prog]) {
+        if (!first) out << ',';
+        first = false;
+        out << "{\"loc\":" << idx << ",\"name\":\"" << nm << "\"}";
+    }
+    out << "],\"frags\":[";
+    first = true;
+    for (const auto &[idx, nm] : s.prog_frags[prog]) {
+        if (!first) out << ',';
+        first = false;
+        out << "{\"loc\":" << idx << ",\"name\":\"" << nm << "\"}";
+    }
+    out << "]}\n";
 }
 
 /* ---- thunk tipado -------------------------------------------------------------------------------- */
@@ -640,8 +734,29 @@ struct GlThunk<I, R(A...)> {
         const auto f = std::bit_cast<R (*)(A...)>(p);
         if constexpr (std::is_void_v<R>) {
             std::apply(f, args);
+            if constexpr (I == id_glShaderSource) {
+                if (S().dump_shaders.load(std::memory_order_relaxed)) [[unlikely]]
+                    record_shader_source(std::get<0>(args), std::get<1>(args), std::get<2>(args), std::get<3>(args));
+            } else if constexpr (I == id_glAttachShader) {
+                if (S().dump_shaders.load(std::memory_order_relaxed)) [[unlikely]]
+                    record_attach_shader(std::get<0>(args), std::get<1>(args));
+            } else if constexpr (I == id_glBindAttribLocation) {
+                if (S().dump_shaders.load(std::memory_order_relaxed)) [[unlikely]]
+                    record_bind_attrib(std::get<0>(args), std::get<1>(args), std::get<2>(args));
+            } else if constexpr (I == id_glBindFragDataLocation) {
+                if (S().dump_shaders.load(std::memory_order_relaxed)) [[unlikely]]
+                    record_bind_frag(std::get<0>(args), std::get<1>(args), std::get<2>(args));
+            } else if constexpr (I == id_glLinkProgram) {
+                if (S().dump_shaders.load(std::memory_order_relaxed)) [[unlikely]]
+                    record_link_program(std::get<0>(args));
+            }
         } else {
-            set_ret(ctx, std::apply(f, args));
+            const R rv = std::apply(f, args);
+            set_ret(ctx, rv);
+            if constexpr (I == id_glCreateShader) {
+                if (S().dump_shaders.load(std::memory_order_relaxed)) [[unlikely]]
+                    record_shader_create(std::get<0>(args), rv);
+            }
         }
         after_call(ctx, I);
         ret(ctx);
@@ -996,6 +1111,16 @@ void sc_gl_real_set_options(const ScGlRealOptions &opts) {
     s.opts = opts;
     s.check_errors.store(opts.check_errors);
     s.fallback.store(opts.fallback_noop_without_context);
+    s.census_enabled.store(opts.enable_census);
+    if (!opts.dump_shaders_dir.empty()) {
+        std::lock_guard<std::mutex> dg(s.dump_mu);
+        std::error_code ec;
+        std::filesystem::create_directories(opts.dump_shaders_dir, ec);
+        s.dump_dir = opts.dump_shaders_dir;
+        s.dump_shaders.store(!ec);
+    } else {
+        s.dump_shaders.store(false);
+    }
 }
 
 ScGlStats sc_gl_real_stats() {
@@ -1028,4 +1153,33 @@ ScGlProfileReport sc_gl_real_profile_report() {
     State &s = S();
     std::lock_guard<std::mutex> g(s.mu);
     return s.report;
+}
+
+bool sc_gl_real_write_census(const std::string &path) {
+    State &s = S();
+    std::vector<std::pair<uint64_t, uint32_t>> rows;
+    rows.reserve(kGlCount);
+    uint64_t total = 0;
+    uint32_t active = 0;
+    for (uint32_t i = 0; i < kGlCount; ++i) {
+        const uint64_t c = s.fn_calls[i].load(std::memory_order_relaxed);
+        rows.emplace_back(c, i);
+        total += c;
+        if (c > 0) ++active;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    std::ofstream out(path);
+    if (!out) return false;
+    out << "# sc-gl census: active=" << active << "/" << kGlCount << " total_calls=" << total << "\n";
+    out << "calls\tname\tmin_gl_ver\tflags\n";
+    for (const auto &[c, idx] : rows) {
+        out << c << '\t' << kInfo[idx].name << '\t' << static_cast<unsigned>(kInfo[idx].ver) << '\t'
+            << ((kInfo[idx].flags & kDraw) ? "draw" : "-") << '\n';
+    }
+    return static_cast<bool>(out);
 }
