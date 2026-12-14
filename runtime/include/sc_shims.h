@@ -119,6 +119,15 @@ bool sc_register_platform_headless_shims(ScRuntime &rt, const ScShimConfig &cfg,
 /* core + GL no-op + plataforma. Falha (com a lista em *err) se sobrar import de função sem shim. */
 bool sc_register_all_headless_shims(ScRuntime &rt, const ScShimConfig &cfg, std::string *err = nullptr);
 
+/* Modos de exibição reportados por CGDisplayCopyDisplayMode / CGDisplayCopyAllDisplayModes.
+ * Padrão (headless / determinístico): modo virtual único 1280x720 @ 60 Hz. */
+struct ScDisplayMode {
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    double refresh_hz = 60.0;
+};
+void sc_shims_set_display_modes(const ScDisplayMode *modes, size_t count, ScDisplayMode current);
+
 /* Imports de função do loader do runtime ainda sem shim registrado (vazio = 100%). */
 std::vector<std::string> sc_shims_unregistered_imports(const ScRuntime &rt);
 

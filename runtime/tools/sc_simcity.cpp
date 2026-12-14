@@ -566,6 +566,12 @@ int main(int argc, char **argv) {
     if (!o.no_audio) {
         ScAudioSdl3Config ac;
         ac.silent_device = o.silent_audio;
+        /* 1024 frames @ 48 kHz (21.3 ms) casa exatamente com o bloco interno do Wwise (evita
+         * starvation/stuttering em velocidade Cheetah com múltiplos voices DSP ativos). */
+        if (!o.silent_audio) {
+            ac.device_sample_frames = 1024;
+            ac.max_pull_frames = 1024;
+        }
         if (!sc_register_audio_sdl3_shims(*rt, ac, &err)) die("sc_register_audio_sdl3_shims: " + err);
     }
     const std::vector<std::string> missing = sc_shims_unregistered_imports(*rt);

@@ -954,6 +954,7 @@ bool sc_gl_real_create_window(const ScGlWindowConfig &cfg, ScGlWindow *out, std:
     }
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL;
     if (cfg.hidden) flags |= SDL_WINDOW_HIDDEN;
+    else flags |= SDL_WINDOW_RESIZABLE;
     if (cfg.high_pixel_density) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
     SDL_Window *w = SDL_CreateWindow(cfg.title ? cfg.title : "", cfg.width, cfg.height, flags);
     if (!w) return fail("SDL_CreateWindow");

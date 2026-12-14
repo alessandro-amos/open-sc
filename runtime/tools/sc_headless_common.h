@@ -457,8 +457,10 @@ inline bool parse_options(int argc, char **argv, Options *o, std::string *err, b
             if (o->gameplay_script == "none") o->gameplay_script.clear();
             else if (o->gameplay_script != "layers" && o->gameplay_script != "tools" &&
                      o->gameplay_script != "disasters" && o->gameplay_script != "all" &&
-                     o->gameplay_script != "deep") {
-                *err = "--gameplay-script desconhecido: " + o->gameplay_script + " (none|layers|tools|disasters|all|deep)";
+                     o->gameplay_script != "deep" && o->gameplay_script != "debug" &&
+                     o->gameplay_script != "all_disasters" && o->gameplay_script != "build" &&
+                     o->gameplay_script != "build_det") {
+                *err = "--gameplay-script desconhecido: " + o->gameplay_script + " (none|layers|tools|disasters|all|deep|debug|all_disasters|build|build_det)";
                 return false;
             }
         } else if (a == "--disaster-idx") {
@@ -1471,6 +1473,40 @@ inline constexpr uint64_t kVtblToolPlop = 0x100f876d0;          /* __ZTVN2SC9cTo
 inline constexpr uint64_t kVtblToolBulldozer = 0x100f87068;     /* __ZTVN2SC14cToolBulldozerE (+0x10 = vptr) */
 inline constexpr uint64_t kSendInputEvent = 0x100231890;        /* (anon)::SendInputEvent(EA::Input::Event*) */
 inline constexpr uint64_t kExecRoadDrawType = 0x100c8a960;      /* ExecuteRoadDrawType(SC::cIGameUI*, char*) */
+/* Fase D (--gameplay-script debug): ExecuteGameCommand, CheatManager, EditorUI, LocalSaveManager, Region/GreatWorks */
+inline constexpr uint64_t kExecGameCommand = 0x100c8b790;       /* bool(cIGameUI*, char* line, const char* cheat, JSValueRef*=0) */
+inline constexpr uint64_t kCheatManager = 0x10047d860;          /* SP::CheatManager() */
+inline constexpr uint64_t kCmRunCheatVt = 0x48, kCmLastErrorVt = 0x50, kCmGetMatchingVt = 0x60;
+inline constexpr uint64_t kUiEditorVt = 0xf0;                   /* SC::cGameUI::Editor() const */
+inline constexpr uint64_t kEdActivate = 0x100c34060, kEdDeactivate = 0x100c34690, kEdCanMoveUnit = 0x100c34bd0,
+                          kEdIsEditable = 0x100c35730, kEdCanEditUnit = 0x100c357b0, kEdModuleLimit = 0x100c35af0;
+inline constexpr uint64_t kLsmVtbl = 0x100f334e0;
+inline constexpr uint64_t kLsmGameFromGroupVt = 0x58, kLsmTemplateTypeVt = 0x60, kLsmGameGroupVt = 0x68,
+                          kLsmDeleteGameVt = 0x98, kLsmBoxUidGBVt = 0xa0, kLsmSetBoxNameVt = 0xb8,
+                          kLsmSetRegionNameVt = 0xc0, kLsmCurGameIdVt = 0xd0, kLsmBoxMetaVt = 0xf8,
+                          kLsmSetActiveMetaVt = 0x108, kLsmGetActiveMetaVt = 0x110, kLsmGameListVt = 0x118,
+                          kLsmGetGameVt = 0x170, kLsmDirSizeVt = 0x238, kLsmCopyGameVt = 0x288, kLsmSaveAsVt = 0x290;
+inline constexpr uint64_t kGameManager = 0x10091fb50, kGmCommitGameVt = 0x50;
+inline constexpr uint64_t kJsonReaderCtor = 0x1004de420, kJsonReaderDtor = 0x1004de460, kJsonReaderParse = 0x1004de470;
+inline constexpr uint64_t kGamRequestGreatWorks = 0x1009c5c10;  /* SC::cGameAppMode::RequestGreatWorksContributors(u32 reload) */
+inline constexpr uint64_t kGamRegionVt = 0xd0, kGamOwnedVt = 0xe0, kGamNumCitiesVt = 0xf0, kGamCityGameVt = 0xf8,
+                          kGamCityUidVt = 0x100, kGamLastCityUidVt = 0x108, kGamLastBoxIdVt = 0x110,
+                          kGamRegionIdVt = 0x118, kGamActiveCityUidVt = 0x120, kGamActiveCityBoxVt = 0x128,
+                          kGamCityIdxFromUidVt = 0x130;
+inline constexpr uint64_t kVtblToolRegion = 0x100f878e8;        /* +0x10 = vptr */
+inline constexpr uint64_t kTrSetSelected = 0x100b90250, kTrSendZoom = 0x100b90ac0, kTrDeselect = 0x100b90bc0,
+                          kTrIdxFromBoxId = 0x100b901f0, kTrUnitsOff = 0xb78, kTrBoxIdsOff = 0xb98,
+                          kVecBBoxSize = 0x1004d9920;
+/* Fase E (--gameplay-script build/build_det): câmeras WASD/Glide + construção real com commit */
+inline constexpr uint64_t kAppCameraMgrVt = 0xe0, kCamMgrActiveIdVt = 0x80, kCamMgrNumVt = 0x98,
+                          kCamMgrByIdxVt = 0xa0, kCamMgrSetActiveIdxVt = 0xb0;
+inline constexpr uint64_t kVtblWASDCam = 0x100f8aa48;           /* +0x10 = vptr */
+inline constexpr uint64_t kWasdSetOrtho = 0x100c88830, kWasdMatchViewer = 0x100c89630;
+inline constexpr uint64_t kCamDirector = 0x1009ae1d0, kCamDirUnFollow = 0x100cd34a0,
+                          kCamDirRestoreProp = 0x100cd3410, kCamDirIsFollowing = 0x100cd3450;
+inline constexpr uint64_t kUiCityGroundVt = 0x218, kUiToolMessageVt = 0x288;
+inline constexpr uint64_t kVtblToolSkybridge = 0x100f331e8;     /* +0x10 = vptr */
+inline constexpr uint64_t kVtblToolPathSelector = 0x100f329a0;  /* +0x10 = vptr */
 inline constexpr uint64_t kSafeGap = 65536; /* oráculo: chamadas guest 64 KiB abaixo do quadro host */
 
 struct GameplayState {
@@ -1498,6 +1534,15 @@ struct GameplayState {
     uint32_t disasters_spawned = 0;
     uint32_t units_inspected = 0;
     uint32_t camera_ops = 0;
+    uint32_t debug_step = 0;
+    uint32_t debug_cmds_ok = 0;
+    int32_t region_tool_idx = -1;
+    uint32_t build_step = 0;
+    int32_t saved_cam_idx = -1;
+    uint64_t wasd_cam_ptr = 0;
+    int32_t ground_x = 640, ground_y = 360;
+    std::vector<int32_t> road_tools, zone_tools, plop_tools;
+    int32_t doze_tool = -1, path_sel_tool = -1, skybridge_tool = -1;
     uint64_t ev_buf = 0;
     int32_t last_mx = 640, last_my = 360;
 };
@@ -1511,6 +1556,7 @@ struct Run {
     uint64_t foreign_thread_flushes = 0;
     int64_t city_ready_flush = -1;
     bool city_requested = false;
+    uint32_t city_box_id = 0;
     std::string city_status = "não pedida";
     pthread_t main_thread{};
     GameplayState gp;
@@ -1656,6 +1702,7 @@ inline std::string load_city(State &st) {
         return fmt("falhou: CreateGame(template %d) rc %u", template_key, rc_create);
     }
     const uint32_t box_id = box_base + uint32_t(box_index);
+    g_run.city_box_id = box_id;
     const uint32_t rc_claim = uint32_t(vcall(st, lsm, 0xb0, {uint32_t(game_id), box_id, name}, "cLocalSaveManager::ClaimBox"));
     call_guest_addr(st, kStringDtor, {name}, "eastl::string::~string");
     const bool req = (vcall(st, gam, 0xb0, {box_id}, "cGameAppMode::RequestLoadRegionGameOffline") & 0xFF) != 0;
@@ -1750,6 +1797,41 @@ inline void send_mouse_button(State &st, GameplayState &gp, uint32_t btn, bool d
     ++gp.mouse_events_sent;
 }
 
+inline void send_mouse_wheel(State &st, GameplayState &gp, int32_t delta, int32_t x, int32_t y) {
+    if (!gp.ev_buf) gp.ev_buf = galloc(st, 0x30);
+    uint8_t ev[0x28]{};
+    const uint32_t dev = 2, typ = 6;
+    const int64_t id = -1;
+    const float fdelta = float(delta) / 40.0f;
+    std::memcpy(ev + 0x00, &dev, 4);
+    std::memcpy(ev + 0x08, &id, 8);
+    std::memcpy(ev + 0x10, &typ, 4);
+    std::memcpy(ev + 0x14, &delta, 4);
+    std::memcpy(ev + 0x18, &fdelta, 4);
+    std::memcpy(ev + 0x1c, &x, 4);
+    std::memcpy(ev + 0x20, &y, 4);
+    std::memcpy(gptr(gp.ev_buf), ev, sizeof ev);
+    call_guest_addr(st, kSendInputEvent, {gp.ev_buf}, "SendInputEvent(mouse_wheel)");
+    ++gp.mouse_events_sent;
+}
+
+inline void send_key(State &st, GameplayState &gp, uint32_t vk, bool down, uint8_t mods = 0) {
+    if (!gp.ev_buf) gp.ev_buf = galloc(st, 0x30);
+    uint8_t ev[0x28]{};
+    const uint32_t dev = 4, typ = 1;
+    const int64_t id = -1;
+    const uint8_t d = down ? 1 : 0;
+    std::memcpy(ev + 0x00, &dev, 4);
+    std::memcpy(ev + 0x08, &id, 8);
+    std::memcpy(ev + 0x10, &typ, 4);
+    std::memcpy(ev + 0x14, &vk, 4);
+    std::memcpy(ev + 0x18, &mods, 1);
+    std::memcpy(ev + 0x19, &d, 1);
+    std::memcpy(gptr(gp.ev_buf), ev, sizeof ev);
+    call_guest_addr(st, kSendInputEvent, {gp.ev_buf}, "SendInputEvent(key)");
+    ++gp.mouse_events_sent;
+}
+
 /* Passo determinístico de gameplay (--gameplay-script layers|tools|disasters|all|deep) sobre a cidade ativa. */
 inline void gameplay_step(State &st, uint64_t frame) {
     const std::string &mode = st.opt.gameplay_script;
@@ -1840,9 +1922,533 @@ inline void gameplay_step(State &st, uint64_t frame) {
 
     const uint64_t dt_frame = frame - gp.ready_frame;
     const bool is_deep = (mode == "deep");
+    const bool is_debug = (mode == "debug");
+    const bool is_all_dis = (mode == "all_disasters");
+    const bool is_build = (mode == "build" || mode == "build_det");
+    const bool build_allow_curvy = (mode == "build");
     const bool do_layers = (mode == "layers" || mode == "all" || is_deep);
     const bool do_tools = (mode == "tools" || mode == "all" || is_deep);
     const bool do_disasters = (mode == "disasters" || mode == "all" || is_deep);
+
+    /* Fase E (--gameplay-script build|build_det): câmeras Glide+WASD(Ortho), sondagem de terreno,
+     * construção real com commit de estradas (modos 0..4), upgrade/beautify/downgrade, zonas R/C/I+dezone,
+     * plops, bulldozer+confirmação, skybridge e 200 SimTicks para desenvolvimento das zonas. */
+    if (is_build) {
+        const uint32_t step = gp.build_step++;
+        /* Passo 0: descobre ferramentas por classe e guarda câmera original */
+        if (step == 0) {
+            const uint64_t vp_road = st.host(kVtblToolPathPlacer + 0x10);
+            const uint64_t vp_zone = st.host(kVtblToolMetaLotZone + 0x10);
+            const uint64_t vp_plop = st.host(kVtblToolPlop + 0x10);
+            const uint64_t vp_doze = st.host(kVtblToolBulldozer + 0x10);
+            const uint64_t vp_psel = st.host(kVtblToolPathSelector + 0x10);
+            const uint64_t vp_skyb = st.host(kVtblToolSkybridge + 0x10);
+            for (uint32_t i = 0; i < gp.num_tools; ++i) {
+                const uint64_t t = vcall(st, ui, kUiToolFromIndexVt, {i}, "ToolFromIndex(build)");
+                if (!t) continue;
+                const uint64_t vp = gload<uint64_t>(t);
+                if (vp == vp_road && gp.road_tools.size() < 6) gp.road_tools.push_back(int32_t(i));
+                else if (vp == vp_zone && gp.zone_tools.size() < 8) gp.zone_tools.push_back(int32_t(i));
+                else if (vp == vp_plop && gp.plop_tools.size() < 6) gp.plop_tools.push_back(int32_t(i));
+                else if (vp == vp_doze && gp.doze_tool < 0) gp.doze_tool = int32_t(i);
+                else if (vp == vp_psel && gp.path_sel_tool < 0) gp.path_sel_tool = int32_t(i);
+                else if (vp == vp_skyb && gp.skybridge_tool < 0) gp.skybridge_tool = int32_t(i);
+            }
+            /* Exercita Glide (wheel + Q/E/Z/X + CameraDirector + ExecuteCamera) */
+            send_mouse_wheel(st, gp, 120, 640, 360);
+            send_mouse_wheel(st, gp, -120, 640, 360);
+            send_mouse_button(st, gp, 2, true, 640, 360); /* right-drag orbit */
+            const uint64_t dir = call_guest_addr(st, kCamDirector, {}, "SC::CameraDirector");
+            if (dir) {
+                call_guest_addr(st, kCamDirIsFollowing, {dir}, "ActiveCameraIsFollowingAgent");
+                call_guest_addr(st, kCamDirUnFollow, {dir}, "UnFollow");
+                call_guest_addr(st, kCamDirRestoreProp, {dir}, "RestoreProp");
+            }
+            call_guest_addr(st, kExecGameCommand, {ui, gstr(st, "camera/rotate/0.25"), gstr(st, ""), 0}, "EGC(camera/rotate)");
+            call_guest_addr(st, kExecGameCommand, {ui, gstr(st, "camera/zoom/0.5"), gstr(st, ""), 0}, "EGC(camera/zoom)");
+            return;
+        }
+        if (step == 1) { send_mouse_move(st, gp, 720, 390); return; }
+        if (step == 2) { send_mouse_button(st, gp, 2, false, 720, 390); return; }
+        /* Passos 3..14: ativa WASD camera, exercita W/A/S/D/R/F + Shift/Ctrl/Alt + right-drag + Ortho + MatchViewer, restaura Glide */
+        if (step == 3) {
+            const uint64_t cmgr = vcall(st, app, kAppCameraMgrVt, {}, "cApp::CameraManager");
+            if (cmgr) {
+                const uint32_t cur_id = uint32_t(vcall(st, cmgr, kCamMgrActiveIdVt, {}, "ActiveControllerID"));
+                const uint32_t nc = uint32_t(vcall(st, cmgr, kCamMgrNumVt, {}, "NumControllers"));
+                const uint64_t vp_wasd = st.host(kVtblWASDCam + 0x10);
+                int32_t wasd_idx = -1;
+                for (uint32_t i = 0; i < nc && i < 32; ++i) {
+                    const uint64_t c = vcall(st, cmgr, kCamMgrByIdxVt, {i}, "ControllerByIndex");
+                    if (!c) continue;
+                    const uint32_t cid = uint32_t(vcall(st, cmgr, 0xa8, {i}, "ControllerIDByIndex"));
+                    if (cid == cur_id) gp.saved_cam_idx = int32_t(i);
+                    if (gload<uint64_t>(c) == vp_wasd) { wasd_idx = int32_t(i); gp.wasd_cam_ptr = c; }
+                }
+                if (wasd_idx >= 0) {
+                    vcall(st, cmgr, kCamMgrSetActiveIdxVt, {uint64_t(wasd_idx)}, "SetActiveControllerByIndex(WASD)");
+                    ++gp.camera_ops;
+                }
+            }
+            return;
+        }
+        if (step >= 4 && step <= 9) {
+            static constexpr uint32_t kWasdKeys[6] = {0x57, 0x41, 0x53, 0x44, 0x52, 0x46}; /* W A S D R F */
+            static constexpr uint8_t kMods[6] = {0x00, 0x01, 0x02, 0x04, 0x01, 0x00};
+            const uint32_t ki = step - 4;
+            send_key(st, gp, kWasdKeys[ki], true, kMods[ki]);
+            if (ki == 0) send_mouse_button(st, gp, 2, true, 640, 360);
+            else if (ki == 1) send_mouse_move(st, gp, 700, 380);
+            else if (ki == 2) send_mouse_button(st, gp, 2, false, 700, 380);
+            return;
+        }
+        if (step == 10) {
+            static constexpr uint32_t kWasdKeys[6] = {0x57, 0x41, 0x53, 0x44, 0x52, 0x46};
+            for (uint32_t vk : kWasdKeys) send_key(st, gp, vk, false, 0);
+            if (gp.wasd_cam_ptr) {
+                call_guest_addr(st, kWasdSetOrtho, {gp.wasd_cam_ptr, 1}, "WASD::SetUseOrthographic(1)");
+                send_key(st, gp, 0x57, true, 0);
+                send_key(st, gp, 0x52, true, 0);
+            }
+            return;
+        }
+        if (step == 11) {
+            send_key(st, gp, 0x57, false, 0);
+            send_key(st, gp, 0x52, false, 0);
+            if (gp.wasd_cam_ptr) call_guest_addr(st, kWasdSetOrtho, {gp.wasd_cam_ptr, 0}, "WASD::SetUseOrthographic(0)");
+            if (gp.saved_cam_idx >= 0) {
+                const uint64_t cmgr = vcall(st, app, kAppCameraMgrVt, {}, "cApp::CameraManager");
+                if (cmgr) vcall(st, cmgr, kCamMgrSetActiveIdxVt, {uint64_t(gp.saved_cam_idx)}, "RestoreCamera");
+            }
+            return;
+        }
+        /* Passo 12: sonda grade na tela para achar um ponto garantido dentro do terreno edificável */
+        if (step == 12) {
+            const uint64_t vec_buf = galloc(st, 16);
+            const uint64_t ok_buf = galloc(st, 8);
+            bool found = false;
+            for (int32_t sy = 260; sy <= 520 && !found; sy += 40) {
+                for (int32_t sx = 340; sx <= 940 && !found; sx += 60) {
+                    send_mouse_move(st, gp, sx, sy);
+                    gstore<uint8_t>(ok_buf, 0);
+                    const uint64_t r = vcall(st, ui, kUiCityGroundVt, {vec_buf, 1, ok_buf}, "CityGroundLocationUnderCursor");
+                    if ((r & 0xFF) && gload<uint8_t>(ok_buf)) {
+                        gp.ground_x = sx;
+                        gp.ground_y = sy;
+                        found = true;
+                    }
+                }
+            }
+            return;
+        }
+        /* Passos 13..87 (5 estradas x 15 frames): modos 1,2,3,4 (+ 0 Curvy no modo build) com hover+drag+commit+settle */
+        if (step >= 13 && step < 88 && !gp.road_tools.empty()) {
+            const uint32_t idx = (step - 13) / 15;
+            const uint32_t sub = (step - 13) % 15;
+            const uint32_t mode_seq[5] = {1, 2, 3, 4, build_allow_curvy ? 0u : 1u};
+            const int32_t ti = gp.road_tools[idx % gp.road_tools.size()];
+            const int32_t x0 = std::clamp(gp.ground_x - 120 + int32_t(idx) * 30, 120, 1100);
+            const int32_t y0 = std::clamp(gp.ground_y - 60 + int32_t(idx) * 18, 120, 600);
+            const int32_t x1 = std::clamp(x0 + 220, 140, 1160);
+            const int32_t y1 = std::clamp(y0 + 140, 140, 620);
+            if (sub == 0) {
+                vcall(st, ui, kUiActivateToolVt, {uint64_t(ti)}, "UIActivateTool(road)");
+                const char *ms = (mode_seq[idx] == 0) ? "0" : (mode_seq[idx] == 1) ? "1" : (mode_seq[idx] == 2) ? "2" : (mode_seq[idx] == 3) ? "3" : "4";
+                call_guest_addr(st, kExecRoadDrawType, {ui, gstr(st, ms)}, "ExecuteRoadDrawType");
+                send_mouse_move(st, gp, x0, y0);
+            } else if (sub == 1 || sub == 2) {
+                /* Hover perto de estradas: aciona UpdateGuidePaths + cCurveOffsetter */
+                send_mouse_move(st, gp, x0 + int32_t(sub) * 10, y0 + int32_t(sub) * 6);
+            } else if (sub == 3) {
+                send_mouse_button(st, gp, 0, true, x0, y0);
+            } else if (sub >= 4 && sub <= 9) {
+                const int32_t k = int32_t(sub - 3);
+                const int32_t mx = x0 + (x1 - x0) * k / 6;
+                const int32_t my = y0 + (y1 - y0) * k / 6 + ((mode_seq[idx] == 3 || mode_seq[idx] == 0) ? (k == 3 ? -35 : 0) : 0);
+                send_mouse_move(st, gp, mx, my);
+            } else if (sub == 10) {
+                send_mouse_button(st, gp, 0, false, x1, y1); /* CommitRoad! */
+                ++gp.tools_exercised;
+            } else if (sub == 13) {
+                vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(road)");
+            }
+            return;
+        }
+        /* Passos 88..97: cToolPathSelector (seleciona estrada + Upgrade/Beautify/Downgrade) */
+        if (step >= 88 && step < 98 && gp.path_sel_tool >= 0) {
+            const uint32_t sub = step - 88;
+            if (sub == 0) {
+                vcall(st, ui, kUiActivateToolVt, {uint64_t(gp.path_sel_tool)}, "UIActivateTool(PathSelector)");
+                send_mouse_move(st, gp, gp.ground_x, gp.ground_y);
+            } else if (sub == 2) {
+                send_mouse_button(st, gp, 0, true, gp.ground_x, gp.ground_y);
+            } else if (sub == 3) {
+                send_mouse_button(st, gp, 0, false, gp.ground_x, gp.ground_y);
+            } else if (sub == 5) {
+                vcall(st, ui, kUiToolMessageVt, {0xb4940de6u, 0}, "UIToolMessage(DoUpgrade)");
+            } else if (sub == 6) {
+                vcall(st, ui, kUiToolMessageVt, {0x96e61631u, 0}, "UIToolMessage(Beautify)");
+            } else if (sub == 7) {
+                vcall(st, ui, kUiToolMessageVt, {0x4f12e6b7u, 0}, "UIToolMessage(Downgrade)");
+            } else if (sub == 9) {
+                vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(PathSelector)");
+                ++gp.tools_exercised;
+            }
+            return;
+        }
+        /* Passos 98..161 (8 ferramentas cToolMetaLotZone x 8 frames: R/C/I + dezone + Cmd flood-fill) */
+        if (step >= 98 && step < 162 && !gp.zone_tools.empty()) {
+            const uint32_t idx = (step - 98) / 8;
+            const uint32_t sub = (step - 98) % 8;
+            if (idx < gp.zone_tools.size()) {
+                const int32_t ti = gp.zone_tools[idx];
+                const int32_t zx0 = std::clamp(gp.ground_x - 80 + int32_t(idx % 4) * 45, 120, 1100);
+                const int32_t zy0 = std::clamp(gp.ground_y - 30 + int32_t(idx / 4) * 45, 120, 600);
+                const int32_t zx1 = std::clamp(zx0 + 160, 140, 1160);
+                const int32_t zy1 = std::clamp(zy0 + 90, 140, 620);
+                if (sub == 0) {
+                    vcall(st, ui, kUiActivateToolVt, {uint64_t(ti)}, "UIActivateTool(zone)");
+                    send_mouse_move(st, gp, zx0, zy0);
+                } else if (sub == 1) {
+                    if (idx == 0) send_key(st, gp, 0x5B, true, 0x10); /* Cmd flood-fill */
+                    send_mouse_button(st, gp, 0, true, zx0, zy0);
+                } else if (sub == 2 || sub == 3 || sub == 4) {
+                    const int32_t k = int32_t(sub - 1);
+                    send_mouse_move(st, gp, zx0 + (zx1 - zx0) * k / 3, zy0 + (zy1 - zy0) * k / 3);
+                } else if (sub == 5) {
+                    send_mouse_button(st, gp, 0, false, zx1, zy1); /* ApplyStack! */
+                    if (idx == 0) send_key(st, gp, 0x5B, false, 0);
+                    ++gp.tools_exercised;
+                } else if (sub == 7) {
+                    vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(zone)");
+                }
+            }
+            return;
+        }
+        /* Passos 162..197 (6 cToolPlop x 6 frames: hover próximo à estrada + clique para CommitPlopTransform) */
+        if (step >= 162 && step < 198 && !gp.plop_tools.empty()) {
+            const uint32_t idx = (step - 162) / 6;
+            const uint32_t sub = (step - 162) % 6;
+            if (idx < gp.plop_tools.size()) {
+                const int32_t px = std::clamp(gp.ground_x - 60 + int32_t(idx) * 35, 120, 1140);
+                const int32_t py = std::clamp(gp.ground_y + 20, 120, 600);
+                if (sub == 0) {
+                    vcall(st, ui, kUiActivateToolVt, {uint64_t(gp.plop_tools[idx])}, "UIActivateTool(plop)");
+                    send_mouse_move(st, gp, px, py);
+                } else if (sub == 2) {
+                    send_mouse_button(st, gp, 0, true, px, py);
+                } else if (sub == 3) {
+                    send_mouse_button(st, gp, 0, false, px, py);
+                    ++gp.tools_exercised;
+                } else if (sub == 5) {
+                    vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(plop)");
+                }
+            }
+            return;
+        }
+        /* Passos 198..211: cToolBulldozer + confirmação (UIToolMessage 0x3d8344be) + cToolSkybridge */
+        if (step >= 198 && step < 208 && gp.doze_tool >= 0) {
+            const uint32_t sub = step - 198;
+            if (sub == 0) {
+                vcall(st, ui, kUiActivateToolVt, {uint64_t(gp.doze_tool)}, "UIActivateTool(bulldozer)");
+                send_mouse_move(st, gp, gp.ground_x, gp.ground_y);
+            } else if (sub == 2) {
+                send_mouse_button(st, gp, 0, true, gp.ground_x, gp.ground_y);
+            } else if (sub == 3) {
+                send_mouse_move(st, gp, gp.ground_x + 40, gp.ground_y + 20);
+            } else if (sub == 4) {
+                send_mouse_button(st, gp, 0, false, gp.ground_x + 40, gp.ground_y + 20);
+            } else if (sub == 5 || sub == 6) {
+                vcall(st, ui, kUiToolMessageVt, {0x3d8344beu, 0}, "UIToolMessage(ConfirmDemolish)");
+            } else if (sub == 8) {
+                vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(bulldozer)");
+                ++gp.tools_exercised;
+            }
+            return;
+        }
+        if (step >= 208 && step < 216 && gp.skybridge_tool >= 0) {
+            const uint32_t sub = step - 208;
+            if (sub == 0) {
+                vcall(st, ui, kUiActivateToolVt, {uint64_t(gp.skybridge_tool)}, "UIActivateTool(skybridge)");
+                send_mouse_move(st, gp, gp.ground_x, gp.ground_y);
+            } else if (sub == 2) {
+                send_mouse_button(st, gp, 0, true, gp.ground_x, gp.ground_y);
+            } else if (sub == 3) {
+                send_mouse_button(st, gp, 0, false, gp.ground_x, gp.ground_y);
+                send_mouse_move(st, gp, gp.ground_x + 120, gp.ground_y + 60);
+            } else if (sub == 5) {
+                send_mouse_button(st, gp, 0, true, gp.ground_x + 120, gp.ground_y + 60);
+            } else if (sub == 6) {
+                send_mouse_button(st, gp, 0, false, gp.ground_x + 120, gp.ground_y + 60);
+                vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(skybridge)");
+                ++gp.tools_exercised;
+            }
+            return;
+        }
+        /* Passos finais: avança 200 SimTicks para zonas desenvolverem e carros/pedestres circularem */
+        if (gp.sim_boost_steps < 10) {
+            vcall(st, city, vt::kEgUpdateBySimTicks, {20}, "cEcoGame::UpdateBySimTicks(build_grow)");
+            gp.extra_simticks += 20;
+            ++gp.sim_boost_steps;
+        }
+        return;
+    }
+
+    /* Fase C2 (--gameplay-script all_disasters): spawna cada um dos 11 desastres reais direto por unit ID
+     * (cDisasterGame::UnitCreate 0x1009f27c0) sem destruí-lo aos 30 frames, + SimTicks para física/destruição! */
+    if (is_all_dis) {
+        static constexpr uint32_t kDirectDisasterIds[] = {
+            0x62D8063Eu, /* 0: cMeteor */
+            0xA5800DC3u, /* 1: cMeteorShower */
+            0xAD947E95u, /* 2: Earthquake (tipo 4) */
+            0x476A98C7u, /* 3: cUFO */
+            0x9A2BAEE8u, /* 4: cTornado */
+            0x6F2F494Bu, /* 5: cUFORaid */
+            0x919112A7u, /* 6: cRobot (Dr. Vu / Giant Robot) */
+            0x98D87D5Bu, /* 7: cZombieNight */
+            0xF4DD2331u, /* 8: cMonster (Big Lizard / Godzilla) */
+            0xABA3E948u, /* 9: cRainCloud */
+            0x16B6745Bu, /* 10: cSpaceRobot */
+        };
+        constexpr int32_t kNumDirect = int32_t(sizeof(kDirectDisasterIds) / sizeof(kDirectDisasterIds[0]));
+        if (gp.disasters_spawned == 0) {
+            const int32_t pick = (st.opt.disaster_idx >= 0 && st.opt.disaster_idx < kNumDirect) ? st.opt.disaster_idx : -1;
+            const int32_t lo = (pick >= 0) ? pick : 0;
+            const int32_t hi = (pick >= 0) ? pick + 1 : kNumDirect;
+            const uint32_t nslots = uint32_t(vcall(st, city, vt::kEgNumUnitSlots, {}, "NumUnitSlots"));
+            uint64_t xf_buf = galloc(st, ga::kSPTransformSize);
+            for (int32_t di = lo; di < hi; ++di) {
+                bool have_xf = false;
+                const uint32_t start = nslots ? uint32_t((di * 11) % nslots) : 0;
+                for (uint32_t off = 0; off < nslots; ++off) {
+                    const uint32_t s = (start + off) % nslots;
+                    if (call_guest_addr(st, ga::kEgUnitIsValid, {city, s}, "UnitIsValid") & 0xFF) {
+                        const uint64_t u = call_guest_addr(st, ga::kEgUnitFromSlot, {city, s}, "UnitFromSlot");
+                        if (u) {
+                            std::memcpy(gptr(xf_buf), gptr(u + ga::kEcoUnitTransformOff), ga::kSPTransformSize);
+                            have_xf = true;
+                            break;
+                        }
+                    }
+                }
+                if (have_xf) {
+                    const int32_t slot = int32_t(vcall(st, city, vt::kEgCreateUnitId, {kDirectDisasterIds[di], xf_buf, 0}, "CreateUnit(direct_disaster)"));
+                    log(st, "scgame all_disasters frame %" PRIu64 ": idx=%d id=0x%08x -> slot=%d", frame, di, kDirectDisasterIds[di], slot);
+                    if (slot >= 0) ++gp.disasters_spawned;
+                }
+            }
+            if (gp.disasters_spawned == 0) gp.disasters_spawned = 1; /* evita loop infinito se falhar */
+        } else if (dt_frame % 2 == 0 && gp.extra_simticks < 600) {
+            vcall(st, city, vt::kEgUpdateBySimTicks, {10}, "cEcoGame::UpdateBySimTicks(all_disasters)");
+            gp.extra_simticks += 10;
+        }
+        return;
+    }
+
+    /* Fase D (--gameplay-script debug): CheatManager, ExecuteGameCommand, EditorUI, ToolRegion, GreatWorks, LocalSaveManager */
+    if (is_debug) {
+        auto run_egc = [&](const char *line, const char *cheat = "") {
+            const uint64_t lbuf = gstr(st, line);
+            const uint64_t cbuf = gstr(st, cheat);
+            const uint64_t r = call_guest_addr(st, kExecGameCommand, {ui, lbuf, cbuf, 0}, "SC::ExecuteGameCommand");
+            if (r & 0xFF) ++gp.debug_cmds_ok;
+        };
+        auto find_valid_slot = [&]() -> int32_t {
+            const uint32_t nslots = uint32_t(vcall(st, city, vt::kEgNumUnitSlots, {}, "NumUnitSlots"));
+            for (uint32_t s = 0; s < nslots; ++s) {
+                if (call_guest_addr(st, ga::kEgUnitIsValid, {city, s}, "UnitIsValid") & 0xFF) return int32_t(s);
+            }
+            return -1;
+        };
+        switch (gp.debug_step++) {
+        case 0: {
+            /* 1. CheatManager: help / option / framemetric / history / clear */
+            const uint64_t cm = call_guest_addr(st, kCheatManager, {}, "SP::CheatManager");
+            if (cm) {
+                for (const char *c : {"help", "help full", "option", "framemetric -Status", "framemetric -Start",
+                                      "history", "framemetric -Stop", "framemetric -Reset", "clear"}) {
+                    vcall(st, cm, kCmRunCheatVt, {gstr(st, c)}, c);
+                    ++gp.debug_cmds_ok;
+                }
+                vcall(st, cm, kCmLastErrorVt, {}, "LastErrorMessage");
+            }
+            run_egc("runCheat", "help");
+            break;
+        }
+        case 1: {
+            /* 2. ExecuteGameCommand: câmera, velocidade, layers, alertas, balões, iluminação */
+            run_egc("setSpeed/3");
+            run_egc("unpause");
+            run_egc("toggleLayer/0/t");
+            run_egc("toggleLayer/0/f");
+            run_egc("showCityRegionData/0");
+            run_egc("showAllSpeechBalloons");
+            run_egc("lockCamera");
+            run_egc("unlockCamera");
+            run_egc("moveCamera/512,64,512/100/0.5/0.5");
+            run_egc("deselectTool");
+            run_egc("deselectUnit");
+            const int32_t s = find_valid_slot();
+            if (s >= 0) {
+                const uint64_t rv = vcall(st, city, vt::kEgRefFromUnitSlot, {uint64_t(s)}, "RefFromUnitSlot");
+                const int32_t slot_id = int32_t(rv & 0xFFFFFFFFu);
+                const uint32_t gen = uint32_t(rv >> 32);
+                const std::string ref_s = fmt("%d,%u", slot_id, gen);
+                vcall(st, ui, kUiSetSelectedUnitVt, {uint64_t(s)}, "SetSelectedUnit");
+                run_egc(("zoomToUnit/" + ref_s).c_str());
+                run_egc("zoomToUnit/selected");
+                run_egc(("setUnitVisibility/" + ref_s + "/true").c_str());
+                run_egc(("zoomToSpeechBalloon/" + ref_s).c_str());
+                run_egc(("setSpeechBalloonTarget/" + ref_s + "/1").c_str());
+                run_egc(("activateVignette/" + ref_s + "/0/0").c_str());
+                run_egc(("deactivateVignette/" + ref_s + "/0").c_str());
+            }
+            break;
+        }
+        case 2: {
+            /* 3. Building editor (SC::cEditorUI): consultar + ativar sobre unidade editável */
+            const uint64_t ed = vcall(st, ui, kUiEditorVt, {}, "cGameUI::Editor");
+            if (ed) {
+                const uint32_t nslots = uint32_t(vcall(st, city, vt::kEgNumUnitSlots, {}, "NumUnitSlots"));
+                const uint64_t ref_buf = galloc(st, 16);
+                bool activated = false;
+                for (uint32_t s = 0; s < nslots && s < 256; ++s) {
+                    if (!(call_guest_addr(st, ga::kEgUnitIsValid, {city, s}, "UnitIsValid") & 0xFF)) continue;
+                    const uint64_t is_ed = call_guest_addr(st, kEdIsEditable, {ed, s}, "cEditorUI::IsEditable");
+                    call_guest_addr(st, kEdCanEditUnit, {ed, s}, "cEditorUI::CanEditUnit");
+                    call_guest_addr(st, kEdCanMoveUnit, {ed, s}, "cEditorUI::CanMoveUnit");
+                    if ((is_ed & 0xFF) && !activated) {
+                        const uint64_t rv = vcall(st, city, vt::kEgRefFromUnitSlot, {s}, "RefFromUnitSlot");
+                        gstore<uint64_t>(ref_buf, rv);
+                        call_guest_addr(st, kEdActivate, {ed, ref_buf}, "cEditorUI::Activate");
+                        call_guest_addr(st, kEdModuleLimit, {ed, 0}, "cEditorUI::GetModuleLimitCount");
+                        activated = true;
+                        ++gp.debug_cmds_ok;
+                    }
+                }
+            }
+            break;
+        }
+        case 3: {
+            const uint64_t ed = vcall(st, ui, kUiEditorVt, {}, "cGameUI::Editor");
+            if (ed) call_guest_addr(st, kEdDeactivate, {ed}, "cEditorUI::Deactivate");
+            break;
+        }
+        case 4: {
+            /* 4. Region tool (SC::cToolRegion) + cGameAppMode getters */
+            vcall(st, gam, kGamRegionVt, {}, "cGameAppMode::Region");
+            vcall(st, gam, kGamOwnedVt, {}, "IsActiveCityOwned");
+            const uint32_t nc = uint32_t(vcall(st, gam, kGamNumCitiesVt, {}, "NumCities"));
+            for (uint32_t i = 0; i < nc && i < 4; ++i) {
+                vcall(st, gam, kGamCityGameVt, {i}, "CityGame");
+                const uint32_t uid = uint32_t(vcall(st, gam, kGamCityUidVt, {i}, "CityUID"));
+                vcall(st, gam, kGamCityIdxFromUidVt, {uid}, "CityIndexFromUID");
+            }
+            vcall(st, gam, kGamLastCityUidVt, {}, "LastActiveCityUID");
+            vcall(st, gam, kGamLastBoxIdVt, {}, "LastActiveCityBoxID");
+            vcall(st, gam, kGamRegionIdVt, {}, "RegionID");
+            vcall(st, gam, kGamActiveCityUidVt, {}, "ActiveCityUID");
+            vcall(st, gam, kGamActiveCityBoxVt, {}, "ActiveCityBoxID");
+            const uint64_t vp_reg = st.host(kVtblToolRegion + 0x10);
+            for (uint32_t i = 0; i < gp.num_tools; ++i) {
+                const uint64_t t = vcall(st, ui, kUiToolFromIndexVt, {i}, "ToolFromIndex");
+                if (t && gload<uint64_t>(t) == vp_reg) {
+                    gp.region_tool_idx = int32_t(i);
+                    vcall(st, ui, kUiActivateToolVt, {i}, "UIActivateTool(cToolRegion)");
+                    ++gp.debug_cmds_ok;
+                    break;
+                }
+            }
+            break;
+        }
+        case 5: {
+            if (gp.region_tool_idx >= 0) {
+                const uint64_t t = vcall(st, ui, kUiToolFromIndexVt, {uint64_t(gp.region_tool_idx)}, "ToolFromIndex(reg)");
+                if (t) {
+                    const uint64_t n = call_guest_addr(st, kVecBBoxSize, {t + kTrUnitsOff}, "cToolRegion::units.size");
+                    const uint64_t box_ids_ptr = gload<uint64_t>(t + kTrBoxIdsOff);
+                    const uint64_t out_idx = galloc(st, 8);
+                    for (uint64_t i = 0; i < n && i < 4; ++i) {
+                        call_guest_addr(st, kTrSetSelected, {t, i}, "cToolRegion::SetSelectedRegionUnit");
+                        call_guest_addr(st, kTrSendZoom, {t, i}, "cToolRegion::SendZoomToRegionUnitMessage");
+                        if (box_ids_ptr) {
+                            const uint32_t bid = gload<uint32_t>(box_ids_ptr + 4 * i);
+                            call_guest_addr(st, kTrIdxFromBoxId, {t, bid, out_idx}, "GetRegionUnitIndexFromRegionBoxID");
+                        }
+                    }
+                    call_guest_addr(st, kTrDeselect, {t}, "cToolRegion::DeselectRegionUnit");
+                }
+                vcall(st, ui, kUiDeactivateToolVt, {1}, "UIDeactivateTool(cToolRegion)");
+                gp.region_tool_idx = -1;
+            }
+            break;
+        }
+        case 6: {
+            /* 5. Great Works contributors (reload=0 e reload=1) */
+            call_guest_addr(st, kGamRequestGreatWorks, {gam, 0}, "RequestGreatWorksContributors(0)");
+            run_egc("requestGreatWorksContributors");
+            call_guest_addr(st, kGamRequestGreatWorks, {gam, 1}, "RequestGreatWorksContributors(1)");
+            ++gp.debug_cmds_ok;
+            break;
+        }
+        case 7: {
+            /* 6. LocalSaveManager: consultas, metadata JSON roundtrip, CommitGame, CopyGame + DeleteGame */
+            const uint64_t lsm = call_guest_addr(st, kLocalSaveManager, {}, "LocalSaveManager");
+            if (lsm && gload<uint64_t>(lsm) == st.host(kLsmVtbl + 0x10)) {
+                const uint64_t pi = galloc(st, 32);
+                vcall(st, lsm, kLsmCurGameIdVt, {pi}, "GetCurrentGameId");
+                const int32_t gid = gload<int32_t>(pi);
+                vcall(st, lsm, kLsmGameGroupVt, {uint32_t(gid), pi + 4}, "GetGameGroupId");
+                const int32_t grp = gload<int32_t>(pi + 4);
+                vcall(st, lsm, kLsmGameFromGroupVt, {uint32_t(grp)}, "GetGameFromGroupId");
+                vcall(st, lsm, kLsmTemplateTypeVt, {uint32_t(gid), pi + 8}, "GetGameTemplateType");
+                if (g_run.city_box_id) {
+                    vcall(st, lsm, kLsmBoxMetaVt, {uint32_t(gid), g_run.city_box_id}, "GetGameBoxMetaData");
+                    vcall(st, lsm, kLsmBoxUidGBVt, {uint32_t(gid), g_run.city_box_id}, "GetBoxUIDFromBoxId");
+                }
+                const uint64_t dir_sz = galloc(st, 8);
+                vcall(st, lsm, kLsmDirSizeVt, {uint32_t(gid), dir_sz}, "GetGameDirectorySize");
+                /* Metadata JSON roundtrip + GetGameList */
+                const uint64_t js = galloc(st, 0x80), rdr = galloc(st, 0x100), alloc = galloc(st, 0x20), out = galloc(st, 0x40);
+                call_guest_addr(st, kJsonCtor, {js, 0}, "cJSONValue::ctor");
+                call_guest_addr(st, kJsonReaderCtor, {rdr}, "cJSONReader::ctor");
+                call_guest_addr(st, kJsonReaderParse, {rdr, gstr(st, "{\"sc\":1}"), js, 0}, "cJSONReader::Parse");
+                vcall(st, lsm, kLsmSetActiveMetaVt, {0xd818bb7du, js}, "SetActiveBoxMetaData");
+                call_guest_addr(st, kAllocatorCtor, {alloc, 0}, "allocator::ctor");
+                call_guest_addr(st, kStringCtor, {out, gstr(st, ""), alloc}, "string::ctor");
+                vcall(st, lsm, kLsmGetActiveMetaVt, {0xd818bb7du, out}, "GetActiveBoxMetaData");
+                vcall(st, lsm, kLsmGameListVt, {js}, "GetGameList");
+                call_guest_addr(st, kStringDtor, {out}, "string::dtor");
+                call_guest_addr(st, kJsonReaderDtor, {rdr}, "cJSONReader::dtor");
+                call_guest_addr(st, kJsonDtor, {js}, "cJSONValue::dtor");
+                /* SetBoxName / SetRegionName */
+                const uint64_t nm = galloc(st, 0x40);
+                call_guest_addr(st, kStringCtor, {nm, gstr(st, "open-sc-test"), alloc}, "string::ctor(name)");
+                if (g_run.city_box_id) vcall(st, lsm, kLsmSetBoxNameVt, {uint32_t(gid), g_run.city_box_id, nm}, "SetBoxName");
+                vcall(st, lsm, kLsmSetRegionNameVt, {uint32_t(gid), nm}, "SetRegionName");
+                call_guest_addr(st, kStringDtor, {nm}, "string::dtor(name)");
+                /* CommitGame + CopyGame + DeleteGame */
+                const uint64_t gm = call_guest_addr(st, kGameManager, {}, "GB::GameManager");
+                if (gm) vcall(st, gm, kGmCommitGameVt, {city}, "CommitGame");
+                run_egc("save");
+                uint64_t before_mask = 0;
+                for (int32_t k = 0; k < 64; ++k)
+                    if (vcall(st, lsm, kLsmGetGameVt, {uint32_t(k)}, "GetGame(before)")) before_mask |= (1ull << k);
+                vcall(st, lsm, kLsmCopyGameVt, {uint32_t(grp)}, "CopyGame");
+                for (int32_t k = 0; k < 64; ++k) {
+                    if (!(before_mask & (1ull << k)) && vcall(st, lsm, kLsmGetGameVt, {uint32_t(k)}, "GetGame(after)")) {
+                        vcall(st, lsm, kLsmDeleteGameVt, {uint32_t(k)}, "DeleteGame");
+                    }
+                }
+                ++gp.debug_cmds_ok;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        return;
+    }
 
     /* Fase A (deep: 1 layer/frame para sobrar tempo para arrastes e ciclo dia/noite) */
     const uint64_t layer_stride = is_deep ? 1 : 2;
@@ -1871,10 +2477,11 @@ inline void gameplay_step(State &st, uint64_t frame) {
             }
         }
         if (gp.camera_ops < 4) {
-            const char *cam_arg = (gp.camera_ops % 2 == 0) ? "1" : "-1";
-            call_guest_addr(st, kExecZoomCamera, {ui, gstr(st, cam_arg)}, "ExecuteZoomCamera");
-            call_guest_addr(st, kExecRotateCamera, {ui, gstr(st, cam_arg)}, "ExecuteRotateCamera");
-            call_guest_addr(st, kExecRotateStop, {ui, gstr(st, "")}, "ExecuteRotateCameraStop");
+            /* ExecuteZoomCamera / ExecuteRotateCamera / ExecuteRotateCameraStop recebem só (char* cmdStr) em rdi */
+            const char *cam_arg = (gp.camera_ops % 2 == 0) ? "t" : "f";
+            call_guest_addr(st, kExecZoomCamera, {gstr(st, cam_arg)}, "ExecuteZoomCamera");
+            call_guest_addr(st, kExecRotateCamera, {gstr(st, cam_arg)}, "ExecuteRotateCamera");
+            call_guest_addr(st, kExecRotateStop, {gstr(st, cam_arg)}, "ExecuteRotateCameraStop");
             ++gp.camera_ops;
         }
         return;
@@ -2240,9 +2847,9 @@ inline void stage_scgame(State &st) {
     if (!o.gameplay_script.empty()) {
         const auto &gp = scg::g_run.gp;
         fact(st, "scgame.gameplay.summary",
-             fmt("mode=%s layers_toggled=%u/%u tools_exercised=%u/%zu mouse_events=%u extra_simticks=%u disasters_spawned=%u/%zu units_inspected=%u camera_ops=%u",
+             fmt("mode=%s layers_toggled=%u/%u tools_exercised=%u/%zu mouse_events=%u extra_simticks=%u disasters_spawned=%u/%zu units_inspected=%u camera_ops=%u debug_cmds=%u",
                  o.gameplay_script.c_str(), gp.layers_toggled, gp.num_layers, gp.tools_exercised, gp.unique_tool_indices.size(),
-                 gp.mouse_events_sent, gp.extra_simticks, gp.disasters_spawned, gp.disaster_entries.size(), gp.units_inspected, gp.camera_ops));
+                 gp.mouse_events_sent, gp.extra_simticks, gp.disasters_spawned, gp.disaster_entries.size(), gp.units_inspected, gp.camera_ops, gp.debug_cmds_ok));
     }
     fact(st, "scgame.webview_calls", fmt("%" PRIu64, s.webview_calls));
     fact(st, "scgame.audio_hal_srnd_fixed", fmt("%" PRIu64, scg::g_srnd_fixed.load()));

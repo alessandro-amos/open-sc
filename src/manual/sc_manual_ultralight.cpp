@@ -2482,10 +2482,20 @@ void ul_image_update(CpuCtx *ctx) {
 }
 
 /* InputUpdate(): atualiza o Ultralight (com teto de ~120 Hz) e marca o retângulo sujo */
+void sync_text_input_focus(const ViewRef &v) {
+    if (!v || !v->alive || !v->view || !v->guest_this) return;
+    const bool has_input = v->view->HasInputFocus();
+    st<uint8_t>(v->guest_this + 0x179, has_input ? 1 : 0);
+    if (has_input) st<uint8_t>(v->guest_this + 0x178, 1);
+}
+
 void ul_input_update(CpuCtx *ctx) {
     CtxGuard cg(ctx);
     pump(ctx, false);
-    if (ViewRef v = self_this(ctx); v && v->alive) collect_dirty(v);
+    if (ViewRef v = self_this(ctx); v && v->alive) {
+        collect_dirty(v);
+        sync_text_input_focus(v);
+    }
     ret_u64(ctx, 1);
 }
 
@@ -2585,6 +2595,7 @@ void ul_mouse_down(CpuCtx *ctx) {
     fire_mouse(v, ul::MouseEvent::kType_MouseDown, lx, ly, ul_button(button));
     v->ui_capture = true;
     remember_mouse(self, lx, ly, mods);
+    sync_text_input_focus(v);
     ret_u64(ctx, 1);
 }
 void ul_mouse_up(CpuCtx *ctx) {
@@ -2599,6 +2610,7 @@ void ul_mouse_up(CpuCtx *ctx) {
     fire_mouse(v, ul::MouseEvent::kType_MouseUp, lx, ly, ul_button(button));
     v->ui_capture = false;
     remember_mouse(self, lx, ly, mods);
+    sync_text_input_focus(v);
     ret_u64(ctx, 1);
 }
 void ul_mouse_move(CpuCtx *ctx) {
@@ -2638,12 +2650,18 @@ void fire_key(const ViewRef &v, ul::KeyEvent::Type type, uint32_t vk, uint32_t m
 }
 void ul_key_down(CpuCtx *ctx) {
     CtxGuard cg(ctx);
-    if (ViewRef v = self_this(ctx); v && v->view) fire_key(v, ul::KeyEvent::kType_RawKeyDown, uint32_t(ctx->rsi), uint32_t(ctx->rdx));
+    if (ViewRef v = self_this(ctx); v && v->view) {
+        fire_key(v, ul::KeyEvent::kType_RawKeyDown, uint32_t(ctx->rsi), uint32_t(ctx->rdx));
+        sync_text_input_focus(v);
+    }
     ret_u64(ctx, 1);
 }
 void ul_key_up(CpuCtx *ctx) {
     CtxGuard cg(ctx);
-    if (ViewRef v = self_this(ctx); v && v->view) fire_key(v, ul::KeyEvent::kType_KeyUp, uint32_t(ctx->rsi), uint32_t(ctx->rdx));
+    if (ViewRef v = self_this(ctx); v && v->view) {
+        fire_key(v, ul::KeyEvent::kType_KeyUp, uint32_t(ctx->rsi), uint32_t(ctx->rdx));
+        sync_text_input_focus(v);
+    }
     ret_u64(ctx, 1);
 }
 void ul_char(CpuCtx *ctx) {
@@ -2668,6 +2686,7 @@ void ul_focus(CpuCtx *ctx) {
             v->view->Focus();
         else
             v->view->Unfocus();
+        sync_text_input_focus(v);
     }
     ret(ctx);
 }

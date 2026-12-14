@@ -38,6 +38,7 @@
 #include "sc_manual.h"
 #include "sc_manual_sdl3.h"
 #include "sc_runtime.h"
+#include "sc_shims.h"
 
 #if defined(SC_HAVE_SDL3)
 #ifndef GL_SILENCE_DEPRECATION
@@ -1302,6 +1303,53 @@ bool window_init(CpuCtx *ctx, uint64_t self) {
             SDL_RaiseWindow(w.sdl);
             SDL_PumpEvents();
             SDL_StartTextInput(w.sdl);
+            /* Expõe resoluções reais do monitor ao menu Opções -> Gráficos (CGDisplayCopyAllDisplayModes). */
+            const SDL_DisplayID d = SDL_GetDisplayForWindow(w.sdl);
+            const SDL_DisplayMode *desk = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
+            double hz = (desk && desk->refresh_rate > 0.0f) ? double(desk->refresh_rate) : 60.0;
+            uint32_t max_w = desk ? uint32_t(desk->w * (desk->pixel_density > 1.0f ? desk->pixel_density : 1.0f)) : 1920u;
+            uint32_t max_h = desk ? uint32_t(desk->h * (desk->pixel_density > 1.0f ? desk->pixel_density : 1.0f)) : 1080u;
+            std::vector<ScDisplayMode> modes;
+            auto add_mode = [&](uint32_t mw, uint32_t mh, double mhz) {
+                if (mw < 1024 || mh < 720) return;
+                for (const auto &e : modes)
+                    if (e.width == mw && e.height == mh) return;
+                modes.push_back({mw, mh, mhz > 0.0 ? mhz : hz});
+            };
+            int n_fs = 0;
+            if (SDL_DisplayMode **fs = d ? SDL_GetFullscreenDisplayModes(d, &n_fs) : nullptr) {
+                for (int i = 0; i < n_fs; ++i) {
+                    if (!fs[i]) continue;
+                    const double mhz = fs[i]->refresh_rate > 0.0f ? double(fs[i]->refresh_rate) : hz;
+                    add_mode(uint32_t(fs[i]->w), uint32_t(fs[i]->h), mhz);
+                    if (fs[i]->pixel_density > 1.0f) {
+                        const uint32_t pw2 = uint32_t(fs[i]->w * fs[i]->pixel_density);
+                        const uint32_t ph2 = uint32_t(fs[i]->h * fs[i]->pixel_density);
+                        add_mode(pw2, ph2, mhz);
+                        if (pw2 > max_w) max_w = pw2;
+                        if (ph2 > max_h) max_h = ph2;
+                    }
+                }
+                SDL_free(fs);
+            }
+            if (desk) {
+                add_mode(uint32_t(desk->w), uint32_t(desk->h), hz);
+                if (desk->pixel_density > 1.0f)
+                    add_mode(uint32_t(desk->w * desk->pixel_density), uint32_t(desk->h * desk->pixel_density), hz);
+            }
+            static constexpr uint32_t kCommon[][2] = {
+                {1024, 768}, {1280, 720}, {1280, 800}, {1440, 900}, {1600, 900}, {1680, 1050},
+                {1920, 1080}, {1920, 1200}, {2560, 1440}, {2560, 1600}, {3840, 2160},
+            };
+            for (const auto &r : kCommon)
+                if (r[0] <= max_w && r[1] <= max_h) add_mode(r[0], r[1], hz);
+            std::sort(modes.begin(), modes.end(), [](const ScDisplayMode &a, const ScDisplayMode &b) {
+                return a.width != b.width ? a.width < b.width : a.height < b.height;
+            });
+            int cur_w = cfg.width, cur_h = cfg.height;
+            SDL_GetWindowSizeInPixels(w.sdl, &cur_w, &cur_h);
+            add_mode(uint32_t(cur_w), uint32_t(cur_h), hz);
+            sc_shims_set_display_modes(modes.data(), modes.size(), {uint32_t(cur_w), uint32_t(cur_h), hz});
         }
         sc_gl_real_set_pre_swap_hook(&pre_swap_hook, nullptr);
     }
@@ -1698,7 +1746,10 @@ void sc_fn_100232940(CpuCtx *ctx) {
 #if defined(SC_HAVE_SDL3)
     Window &win = W();
     if (win.sdl && w > 0 && h > 0 && !c.fullscreen) {
-        SDL_SetWindowSize(win.sdl, w, h);
+        const float dens = c.want_high_dpi ? pixel_density() : 1.0f;
+        const int lw = std::max(320, int(w / (dens > 0.0f ? dens : 1.0f)));
+        const int lh = std::max(240, int(h / (dens > 0.0f ? dens : 1.0f)));
+        SDL_SetWindowSize(win.sdl, lw, lh);
         int pw = w, ph = h;
         SDL_GetWindowSizeInPixels(win.sdl, &pw, &ph);
         if (pw != c.pw || ph != c.ph) {

@@ -35,39 +35,40 @@ Every deterministic test compares our build directly against the **original x86_
 | **Instruction-Level Differential (D2)** | 188 core ISA forms × 10,000 vectors × 3 ARM64 variants + `rcp`/`rsqrt` LUT ($8 \times 2^{32}$) | **5,640,000 executions, 0 divergences** (18/18 mutants caught) |
 | **PoC Function Differential (D9)** | 20 real game functions (`--transitive` = 54 fns) × 10,000 inputs × 3 variants | **600,000 executions, 0 divergences** |
 | **Multi-City GlassBox Oracle (`sc_multi_city_gate.sh`)** | 20 stratified cities across 11 regions + `--script-actions` + roundtrip, both MXCSR `0x1F80` & `0x9F80` (FTZ/DAZ) | **65 / 65 pairs**, **265 / 265 checkpoints byte-for-byte identical** (`9.45 ms/tick`) |
-| **Full `SC::` App & Gameplay Oracle (`sc_scgame_gate.sh`, `sc_gameplay_gate.sh`)** | 6 cities (300 frames) + 8 deterministic gameplay/disaster scenarios (159 data maps, 10 `SCTool*` classes, disasters, Cheetah speed) | **6/6 cities + 8/8 gameplay scenarios byte-for-byte identical** vs Rosetta 2 |
+| **Full `SC::` App & Gameplay Oracle (`sc_scgame_gate.sh`, `sc_gameplay_gate.sh`)** | 6 cities (300 frames) + deterministic gameplay, construction (`build_det`), debug/cheat/save/region (`debug`), `deep` (day→night), and direct disaster scenarios (`cMeteor`, `cRobot`, `cZombieNight`, `cMonster`, `cRainCloud`) | **100% byte-for-byte identical** city saves vs Rosetta 2 |
 | **`--typed` × `--native-sig` Mass Diff (`sc_native_mass_diff`)** | 159 real functions across 17 modules (dual-base arenas, `__DATA`/`__bss`, heap sequence, `xmm`, virtual spies) | **275,427 valid cases (1.10M executions), 0 divergences** (4/4 reachable mutants caught) |
 | **Shadow Mode & FFI Guard (`sc_shadow`)** | Record/Replay + live Shadow comparison + C++ `GuestException` FFI guard for Rust crates | **742 checks (`arm64`/`x86_64`), 7/7 mutations caught** |
 
 ### Real Coverage & Static Tree-Shaking (`sc-analyze reachability` + `SC_COV`)
 
-Static call-graph reachability analysis over all **128,474** binary functions (validated with **0 false negatives across 64,760 executed functions**):
+Static call-graph reachability analysis over all **128,474** binary functions (validated with **0 game-reachable false negatives across 69,344 executed functions**):
 
-| Scope | Functions | Covered under Rosetta 2 Oracle | Coverage |
+| Scope | Functions | Covered under `SC_COV` Union | Coverage |
 |---|---:|---:|---:|
-| **Raw Binary Total** (includes dead code, OpenSSL 1.0.2t, OriginSDK, WebKit) | 128,474 | 64,760 | **50.41%** |
-| **Conservative Live Code** (18,128 provably unreachable functions pruned; keeps `SCNetwork`) | 110,346 | 64,760 | **58.69%** |
-| **Offline Live Code** (excludes dead OpenSSL, OriginSDK, Blaze/Net, WebKit, Apple glue) | 101,072 | 61,688 | **61.03%** |
-| **Pure Game Live Code (`SimCity/*` + `GlassBox`)** | 53,174 | 35,437 | **66.64%** |
+| **Raw Binary Total** (includes dead code, OpenSSL 1.0.2t, OriginSDK, WebKit) | 128,474 | 69,345 | **53.98%** |
+| **Conservative Live Code** (18,128 provably unreachable functions pruned; keeps `SCNetwork`) | 110,346 | 69,344 | **62.84%** |
+| **Offline Live Code** (excludes dead OpenSSL, OriginSDK, Blaze/Net, WebKit, Apple glue) | 101,072 | 66,263 | **65.56%** |
+| **Pure Game Live Code (`SimCity/*` + `GlassBox`)** | 53,174 | 38,995 | **73.33%** |
 
 #### Coverage by Game Module (over live reachable code)
 
 | Module | Total | Live (Offline) | Covered | % Live Covered |
 |---|---:|---:|---:|---:|
-| `SimCity/SimCity` | 552 | 535 | 479 | **89.53%** |
-| `SimCity/SCTerrain` | 4,491 | 4,241 | 3,761 | **88.68%** |
-| `SimCity/SCAudio` | 527 | 526 | 384 | **73.00%** |
-| `SimCity/SCTransport` | 5,619 | 5,592 | 4,059 | **72.59%** |
-| `SimCity/SCGraphics` | 14,470 | 14,080 | 10,104 | **71.76%** |
-| `SimCity/SCLib` | 479 | 407 | 292 | **71.74%** |
-| `Spark` (engine) | 32,245 | 26,463 | 18,145 | **65.71%** |
-| `SimCity/SCZoning` | 4,312 | 4,175 | 2,682 | **64.24%** |
-| `SimCity/SCUI` | 7,435 | 7,217 | 4,512 | **62.37%** |
+| `SimCity/SimCity` | 552 | 535 | 484 | **90.47%** |
+| `SimCity/SCTerrain` | 4,491 | 4,241 | 3,791 | **89.39%** |
+| `SimCity/SCZoning` | 4,312 | 4,175 | 3,378 | **80.91%** |
+| `SimCity/SCLib` | 479 | 407 | 321 | **78.87%** |
+| `SimCity/SCTransport` | 5,619 | 5,592 | 4,405 | **78.77%** |
+| `SimCity/SCGraphics` | 14,470 | 14,080 | 10,743 | **76.30%** |
+| `SimCity/SCAudio` | 527 | 526 | 401 | **76.24%** |
+| `SimCity/SCTool` | 5,894 | 5,682 | 4,169 | **73.37%** |
+| `SimCity/SCDisaster` | 1,656 | 1,648 | 1,152 | **69.90%** |
+| `Spark` (engine) | 32,245 | 26,463 | 17,746 | **67.06%** |
+| `SimCity/SCApp` | 3,332 | 3,237 | 2,127 | **65.71%** |
+| `SimCity/SCUI` | 7,435 | 7,217 | 4,698 | **65.10%** |
 | `SimCity/SCBullet` | 38 | 37 | 22 | **59.46%** |
-| `SimCity/SCApp` | 3,332 | 3,237 | 1,911 | **59.04%** |
-| `SimCity/SCDisaster` | 1,656 | 1,648 | 956 | **58.01%** |
-| `GlassBox` (`GBLib` + `GBApp`) | 7,269 | 5,797 | 3,289 | **54.82%** |
-| `SimCity/SCTool` | 5,894 | 5,682 | 3,108 | **54.70%** |
+| `GlassBox` (`GBLib` + `GBApp`) | 7,269 | 5,797 | 3,304 | **56.99%** |
+| `Wwise` (audio engine) | 4,600 | 3,137 | 1,695 | **54.03%** |
 
 *(Per-module Rust migration targets ~95–100% coverage on each target subsystem using `sc_diff_fn` function-level fuzzing + `sc_shadow` live Shadow Mode before switching over.)*
 

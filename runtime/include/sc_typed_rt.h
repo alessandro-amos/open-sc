@@ -163,7 +163,8 @@ SC_ALWAYS_INLINE uint64_t call(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, const A 
 template <class... A>
 SC_ALWAYS_INLINE uint64_t call_tso(CpuCtx *ctx, FnPtr fn, uint64_t ret_off, const A &...args) {
     detail::set_args(ctx, args...);
-    sc_push64(ctx, sc_img(ctx, ret_off));
+    /* Tier 0a: slot de retorno abaixo de rsp é estritamente thread-local (nenhuma outra thread lê). */
+    sc_push64_stack(ctx, sc_img(ctx, ret_off));
     fn(ctx);
     return ctx->rax;
 }
@@ -178,7 +179,7 @@ SC_ALWAYS_INLINE uint64_t icall(CpuCtx *ctx, uint64_t target, uint64_t ret_off, 
 template <class... A>
 SC_ALWAYS_INLINE uint64_t icall_tso(CpuCtx *ctx, uint64_t target, uint64_t ret_off, const A &...args) {
     detail::set_args(ctx, args...);
-    sc_push64(ctx, sc_img(ctx, ret_off));
+    sc_push64_stack(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
     return ctx->rax;
 }
@@ -190,7 +191,7 @@ SC_ALWAYS_INLINE void vcall(CpuCtx *ctx, uint64_t vtbl, uint64_t slot_off, uint6
 }
 SC_ALWAYS_INLINE void vcall_tso(CpuCtx *ctx, uint64_t vtbl, uint64_t slot_off, uint64_t ret_off) {
     const uint64_t target = sc_load64(vtbl + slot_off);
-    sc_push64(ctx, sc_img(ctx, ret_off));
+    sc_push64_stack(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
 }
 
@@ -214,7 +215,7 @@ SC_ALWAYS_INLINE uint64_t vcall_tso(CpuCtx *ctx, uint64_t obj, uint64_t slot_off
     const uint64_t vtbl = sc_load64(obj);
     ctx->rax = vtbl;
     const uint64_t target = sc_load64(vtbl + slot_off);
-    sc_push64(ctx, sc_img(ctx, ret_off));
+    sc_push64_stack(ctx, sc_img(ctx, ret_off));
     sc_dispatch(ctx, target);
     return ctx->rax;
 }

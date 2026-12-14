@@ -597,15 +597,19 @@ struct ModeInfo {
 constexpr uint32_t kModeMagic = 0x5CD15B1Au;
 
 #if defined(__APPLE__)
-/* CGDisplayModeRef virtual: um CFData imortal (CFRetain a cada Copy; o guest libera com CFRelease
+/* CGDisplayModeRef virtual: um CFData (CFRetain a cada Copy; o guest libera com CFRelease
  * ou dentro do CFArray) com o ModeInfo no conteúdo. */
+CFDataRef make_mode_data(uint64_t w, uint64_t h, double hz) {
+    const ModeInfo mi{kModeMagic, 0, w, h, hz > 0.0 ? hz : kRefreshHz};
+    return CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(&mi), sizeof mi);
+}
 CFDataRef virtual_mode() {
-    static CFDataRef m = [] {
-        const ModeInfo mi{kModeMagic, 0, kDisplayWidth, kDisplayHeight, kRefreshHz};
-        return CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(&mi), sizeof mi);
-    }();
+    static CFDataRef m = make_mode_data(kDisplayWidth, kDisplayHeight, kRefreshHz);
     return m;
 }
+std::mutex g_display_mu;
+std::vector<CFDataRef> g_display_modes;
+CFDataRef g_current_display_mode = nullptr;
 const ModeInfo *mode_info(uint64_t mode) {
     if (!mode) return nullptr;
     CFTypeRef t = cf(mode);
@@ -634,7 +638,10 @@ void s_CGGetActiveDisplayList(CpuCtx *ctx) {
 /* CGDisplayModeRef CGDisplayCopyDisplayMode(CGDirectDisplayID) */
 void s_CGDisplayCopyDisplayMode(CpuCtx *ctx) {
 #if defined(__APPLE__)
-    ret_u64(ctx, u32(a0(ctx)) == kMainDisplay ? addr(CFRetain(virtual_mode())) : 0);
+    if (u32(a0(ctx)) != kMainDisplay) return ret_u64(ctx, 0);
+    std::lock_guard<std::mutex> lk(g_display_mu);
+    CFDataRef cur = g_current_display_mode ? g_current_display_mode : virtual_mode();
+    ret_u64(ctx, addr(CFRetain(cur)));
 #else
     ret_u64(ctx, u32(a0(ctx)) == kMainDisplay ? addr(&g_mode) : 0);
 #endif
@@ -643,6 +650,12 @@ void s_CGDisplayCopyDisplayMode(CpuCtx *ctx) {
 void s_CGDisplayCopyAllDisplayModes(CpuCtx *ctx) {
 #if defined(__APPLE__)
     if (u32(a0(ctx)) != kMainDisplay) return ret_u64(ctx, 0);
+    std::lock_guard<std::mutex> lk(g_display_mu);
+    if (!g_display_modes.empty()) {
+        std::vector<const void *> vals(g_display_modes.begin(), g_display_modes.end());
+        ret_u64(ctx, addr(CFArrayCreate(kCFAllocatorDefault, vals.data(), CFIndex(vals.size()), &kCFTypeArrayCallBacks)));
+        return;
+    }
     const void *vals[1] = {virtual_mode()};
     ret_u64(ctx, addr(CFArrayCreate(kCFAllocatorDefault, vals, 1, &kCFTypeArrayCallBacks)));
 #else
@@ -1154,4 +1167,30 @@ void sc_platform_headless_reset() {
     graphs().clear();
     units().clear();
     links().clear();
+}
+
+void sc_shims_set_display_modes(const ScDisplayMode *modes, size_t count, ScDisplayMode current) {
+#if defined(__APPLE__)
+    using namespace sc_shim;
+    std::lock_guard<std::mutex> lk(g_display_mu);
+    for (CFDataRef m : g_display_modes) CFRelease(m);
+    g_display_modes.clear();
+    if (g_current_display_mode) {
+        CFRelease(g_current_display_mode);
+        g_current_display_mode = nullptr;
+    }
+    if (modes && count > 0) {
+        g_display_modes.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (modes[i].width > 0 && modes[i].height > 0)
+                g_display_modes.push_back(make_mode_data(modes[i].width, modes[i].height, modes[i].refresh_hz));
+        }
+    }
+    if (current.width > 0 && current.height > 0)
+        g_current_display_mode = make_mode_data(current.width, current.height, current.refresh_hz);
+#else
+    (void)modes;
+    (void)count;
+    (void)current;
+#endif
 }
