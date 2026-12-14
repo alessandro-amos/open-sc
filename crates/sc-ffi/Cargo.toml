@@ -1,0 +1,16 @@
+[package]
+name = "sc-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Unified single Rust staticlib C-ABI bridge for open-sc (refpack, wgpu, glassbox, audio-dsp, openscp)"
+
+[lib]
+name = "sc_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+sc-gl2wgpu = { path = "../sc-gl2wgpu" }
+sc-imgdiff = { path = "../sc-imgdiff" }
+sc-refpack = { path = "../sc-refpack" }
+sc-shader = { path = "../sc-shader" }

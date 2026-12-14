@@ -1,0 +1,24 @@
+[package]
+name = "sc-gl2wgpu"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Clean-room OpenGL 3.2 Core -> wgpu 31 renderer (Metal/Vulkan/DX12) for open-sc"
+
+[dependencies]
+bitflags = "2"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+rustc-hash = "2"
+sc-shader = { path = "../sc-shader" }
+wgpu = { version = "31.0.1", default-features = false, features = ["wgsl", "naga-ir"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["metal", "wgsl", "naga-ir"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12", "vulkan", "wgsl", "naga-ir"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "wgsl", "naga-ir"] }

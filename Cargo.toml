@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sc-analyze", "crates/sc-recomp", "crates/sc-refpack", "crates/sc-imgdiff", "crates/sc-shader"]
+members = ["crates/sc-analyze", "crates/sc-recomp", "crates/sc-refpack", "crates/sc-imgdiff", "crates/sc-shader", "crates/sc-gl2wgpu", "crates/sc-ffi"]
 
 [profile.release]
 debug = 1
