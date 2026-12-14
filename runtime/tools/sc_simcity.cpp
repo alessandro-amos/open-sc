@@ -52,6 +52,9 @@
 #include "sc_gl_backend.h"
 #include "sc_loader.h"
 #include "sc_manual_sdl3.h"
+#if defined(SC_HAVE_ULTRALIGHT)
+#include "sc_manual_ultralight.h"
+#endif
 #include "sc_recomp.h"
 #include "sc_runtime.h"
 #include "sc_shims.h"
@@ -94,6 +97,18 @@ struct Options {
     int framerate_cap = 2; /* padrão de instalação nova do jogo; -1 (--framerate-cap keep) = não mexe */
     int game_vsync = 1;    /* OptionVsync; padrão de instalação nova do jogo; -1 (keep) = não mexe */
     std::vector<std::string> game_args;
+    /* UI HTML original via Ultralight (só com SC_HAVE_ULTRALIGHT): ligada por padrão; o overlay ImGui
+     * começa fechado (F1 abre) a menos que --imgui. */
+    bool no_ultralight = false, imgui = false;
+#if defined(SC_HAVE_ULTRALIGHT)
+    std::string ultralight_sdk = SC_ULTRALIGHT_SDK_DIR;
+#else
+    std::string ultralight_sdk;
+#endif
+    std::string ultralight_log_dir = SC_SIMCITY_REPO_ROOT "/out/ultralight_poc";
+    std::string ultralight_inject;
+    bool ultralight_no_offline_session = false;
+    double ultralight_snapshots = 0;
 };
 
 void usage() {
@@ -106,6 +121,9 @@ void usage() {
                  "                [--flythrough-seconds S] [--flythrough-settle S] [--flythrough-dir DIR]\n"
                  "                [--flythrough-slow-ms MS] [--flythrough-load-timeout S] [--flythrough-segment-shots]\n"
                  "                [--no-png] [--framerate-cap 0|1|2|keep] [--game-vsync 0|1|keep]\n"
+                 "                [--no-ultralight] [--imgui] [--ultralight-sdk DIR] [--ultralight-log-dir DIR]\n"
+                 "                [--ultralight-inject file.js] [--ultralight-no-offline-session]\n"
+                 "                [--ultralight-snapshots S]\n"
                  "                [--gl-check] [--verbose] [--quiet] [-- <argumentos do jogo>]\n");
 }
 
@@ -175,6 +193,17 @@ bool parse(int argc, char **argv, Options *o) {
         else if (a == "--high-dpi") o->high_dpi = true;
         else if (a == "--no-overlay") o->no_overlay = true;
         else if (a == "--overlay-hidden") o->overlay_hidden = true;
+        else if (a == "--no-ultralight") o->no_ultralight = true;
+        else if (a == "--imgui") o->imgui = true;
+        else if (a == "--ultralight-sdk") { if (!val(&o->ultralight_sdk)) return false; }
+        else if (a == "--ultralight-log-dir") { if (!val(&o->ultralight_log_dir)) return false; }
+        else if (a == "--ultralight-inject") { if (!val(&o->ultralight_inject)) return false; }
+        else if (a == "--ultralight-no-offline-session") o->ultralight_no_offline_session = true;
+        else if (a == "--ultralight-snapshots") {
+            std::string v;
+            if (!val(&v)) return false;
+            o->ultralight_snapshots = std::atof(v.c_str());
+        }
         else if (a == "--gl-check") o->gl_check = true;
         else if (a == "--flythrough-segment-shots") o->flythrough_segment_shots = true;
         else if (a == "--no-png") o->no_png = true;
@@ -426,6 +455,16 @@ int main(int argc, char **argv) {
     mc.high_dpi = o.high_dpi;
     mc.overlay = !o.no_overlay;
     mc.overlay_visible = !o.overlay_hidden;
+#if defined(SC_HAVE_ULTRALIGHT)
+    const bool want_ultralight = !o.no_ultralight;
+#else
+    const bool want_ultralight = false;
+#endif
+    if (want_ultralight) {
+        /* a UI do jogo é a HTML: ImGui fechado (F1 abre; --imgui abre já), Tab fica para o jogo */
+        mc.overlay_visible = o.imgui && !o.overlay_hidden;
+        mc.overlay_tab_toggle = false;
+    }
     mc.data_dir = absolute(o.data_dir);
     mc.ref_city_save = std::string(SC_SIMCITY_REPO_ROOT) + "/tests/ref-city.save";
     mc.max_frames = o.max_frames;
@@ -485,6 +524,30 @@ int main(int argc, char **argv) {
     const std::vector<std::string> missing = sc_shims_unregistered_imports(*rt);
     if (!missing.empty()) die(std::to_string(missing.size()) + " imports de função sem shim (primeiro: " + missing[0] + ")");
     rt->install();
+#if defined(SC_HAVE_ULTRALIGHT)
+    if (want_ultralight) {
+        ScUltralightConfig uc;
+        uc.sdk_dir = o.ultralight_sdk;
+        uc.data_dir = absolute(o.data_dir);
+        uc.user_data_dir = udd + "/SimCityUserData";
+        uc.locale = mc.locale;
+        if (!o.ultralight_log_dir.empty()) {
+            mkdirs(o.ultralight_log_dir);
+            uc.log_dir = absolute(o.ultralight_log_dir);
+        }
+        uc.verbose = o.verbose;
+        if (!o.ultralight_inject.empty()) uc.inject_js = absolute(o.ultralight_inject);
+        uc.cookie_file = udd + "/ultralight_cookies.txt";
+        uc.offline_session = !o.ultralight_no_offline_session;
+        uc.snapshot_every_s = o.ultralight_snapshots;
+        set_progress("ultralight");
+        std::string uerr;
+        if (sc_ultralight_enable(uc, loader.get(), rt.get(), &uerr))
+            std::fprintf(stderr, "sc_simcity: UI HTML via Ultralight ligada (logs em %s)\n", uc.log_dir.c_str());
+        else
+            std::fprintf(stderr, "sc_simcity: Ultralight indisponível (%s) - seguindo com o corte do EAWebKit\n", uerr.c_str());
+    }
+#endif
     std::fprintf(stderr, "sc_simcity: imagem em 0x%" PRIx64 " (slide 0x%" PRIx64 "), %u imports, %u __mod_init_func\n",
                  loader->base_host(), loader->slide(), loader->stats().imports, loader->stats().init_funcs);
 
@@ -590,6 +653,21 @@ int main(int argc, char **argv) {
         std::printf("screenshot=não gravado\n");
     std::printf("city.requests=%d status=%s\n", s.city_load_requests, s.city_load_status.c_str());
     std::printf("webview.calls=%" PRIu64 " dlsym_neutral=%" PRIu64 "\n", s.webview_calls, sc_shims_dlsym_neutral_calls_total());
+#if defined(SC_HAVE_ULTRALIGHT)
+    {
+        const ScUltralightStats u = sc_ultralight_stats();
+        std::printf("ultralight.enabled=%d views=%" PRIu64 " child_views=%" PRIu64 " updates=%" PRIu64 " image_updates=%" PRIu64
+                    " input_events=%" PRIu64 "\n",
+                    u.enabled ? 1 : 0, u.views_created, u.child_views, u.frames_updated, u.image_updates, u.input_events);
+        std::printf("ultralight.client_calls=%" PRIu64 " unhandled=%" PRIu64 " js_evals=%" PRIu64 " js_calls=%" PRIu64
+                    " console=%" PRIu64 " console_errors=%" PRIu64 " fs_opened=%" PRIu64 " fs_missing=%" PRIu64 " unknown_slots=%" PRIu64
+                    " main_url=%s\n",
+                    u.client_calls, u.client_calls_unhandled, u.js_evals, u.js_calls, u.console_messages, u.console_errors, u.fs_opened,
+                    u.fs_missing, u.unknown_slot_calls, u.main_url.c_str());
+    }
+#else
+    std::printf("ultralight.enabled=0 (sem SDK no build)\n");
+#endif
     if (!o.no_audio) {
         const ScAudioSdl3Stats as = sc_audio_sdl3_stats();
         std::printf("audio.driver=%s graphs_running=%u guest_calls=%" PRIu64 " frames=%" PRIu64 " errors=%" PRIu64 "\n",

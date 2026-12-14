@@ -50,6 +50,9 @@
 #include "sc_ui_overlay.h"
 #endif
 
+/* backend do EAWebKit (sc_manual_sdl3_set_webkit_backend; nulo = corte neutro) */
+static ScWebkitBackendResolver g_webkit_backend = nullptr;
+
 namespace {
 
 constexpr uint64_t kImageBase = 0x100000000ull;
@@ -1284,6 +1287,7 @@ bool window_init(CpuCtx *ctx, uint64_t self) {
             w.overlay = std::make_unique<ScUiOverlay>();
             ScUiOverlayConfig oc;
             oc.start_visible = cfg.overlay_visible;
+            oc.enable_tab_toggle = cfg.overlay_tab_toggle;
             oc.force_default_framebuffer = true;
             if (!w.overlay->init(w.sdl, static_cast<SDL_GLContext>(w.win.sdl_gl_context), "#version 150", oc)) {
                 std::fprintf(stderr, "sc: Canvas::Init: ScUiOverlay::init falhou (seguindo sem overlay)\n");
@@ -1428,6 +1432,8 @@ void sc_manual_sdl3_configure(const ScManualSdl3Config &cfg) {
 }
 
 const ScManualSdl3Config &sc_manual_sdl3_config() { return G().cfg; }
+
+void sc_manual_sdl3_set_webkit_backend(ScWebkitBackendResolver resolve) { g_webkit_backend = resolve; }
 
 bool sc_manual_sdl3_has_window() {
 #if defined(SC_HAVE_SDL3)
@@ -1888,20 +1894,32 @@ void sc_fn_100233830(CpuCtx *ctx) {
     ret(ctx);
 }
 
+/* Backend opcional (sc_manual_ultralight.cpp, só no sc_simcity com o SDK): quando registrado e ele
+ * resolve o endereço, o override delega por inteiro; sem backend, o corte neutro abaixo (sc_headless,
+ * sc_oracle e testes ficam idênticos). */
+#define SC_WEBKIT_BACKEND(addr)                                     \
+    do {                                                            \
+        if (g_webkit_backend)                                       \
+            if (const ScFn sc_be_fn_ = g_webkit_backend(addr)) {    \
+                sc_be_fn_(ctx);                                     \
+                return;                                             \
+            }                                                       \
+    } while (0)
+
 /* ==== EAWebKit (D8, 3 + 21 de cEAWebKitWebView abaixo) =============================================================================== */
 
 /* bool SP::InitWebKit() — corte: true sem carregar EAWebKit.so (senão cSimCityApp::Init aborta). */
-void sc_fn_1008a6170(CpuCtx *ctx) {
+void sc_fn_1008a6170(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a6170);
     log_once(G().logged_webkit, "SP::InitWebKit: EAWebKit cortado (D8) — UI HTML substituída pelo overlay ImGui");
     ret_bool(ctx, true);
 }
 /* bool SP::cEAWebKitWebView::Init(bool, bool) — view inerte. */
-void sc_fn_1008a75f0(CpuCtx *ctx) {
+void sc_fn_1008a75f0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a75f0);
     G().webview_calls.fetch_add(1, std::memory_order_relaxed);
     ret_bool(ctx, false);
 }
 /* void SP::ShutdownWebKit() */
-void sc_fn_1008a6ad0(CpuCtx *ctx) { ret(ctx); }
+void sc_fn_1008a6ad0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a6ad0); ret(ctx); }
 
 /* int rw::core::arena::Arena::DestructNext(ArenaIterator*) — mesma lógica do original (0x1005c34e0),
  * mas tolerante a tipo rw já desregistrado: cSimCityApp::Shutdown → cGraphicsSystem::Shutdown →
@@ -1937,7 +1955,7 @@ void sc_fn_1005c34e0(CpuCtx *ctx) {
  * cUIManager::Update/MinimalUpdate constroem cWebViewJavaScriptValueRef(view) a cada frame, que exige
  * cEAWebKitJavaScriptBindings (criado só por um Init bem-sucedido) e EAWebKitLib (GetEAWebKitLibInstance
  * == nulo). Sem views, IsActive (vt+0x30 = !views.empty()) é false e os laços de views ficam vazios. */
-void sc_fn_10089ff70(CpuCtx *ctx) {
+void sc_fn_10089ff70(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x10089ff70);
     static bool logged = false;
     const char *page = ctx->rsi ? reinterpret_cast<const char *>(static_cast<uintptr_t>(ctx->rsi)) : "";
     if (!logged || G().cfg.verbose) std::fprintf(stderr, "sc: manual sdl3: cUIManager::Activate(\"%s\") ignorado (D8: sem UI HTML)\n", page);
@@ -1978,43 +1996,43 @@ static void webview_ret(CpuCtx *ctx, uint64_t rax) {
 constexpr uint64_t kWebViewBaseResize = 0x1008b46c0; /* SP::cWebView::Resize(int, int) */
 const char kEmptyUrl[1] = {0};
 
-void sc_fn_1008a7ab0(CpuCtx *ctx) { webview_ret(ctx, 0); } // ImageUpdate(void*, int, bool, bool, RectT<int>*)
-void sc_fn_1008a7d60(CpuCtx *ctx) { webview_ret(ctx, 0); } // InputUpdate()
-void sc_fn_1008a7fb0(CpuCtx *ctx) {                        // Resize(int, int): só a base cWebView
+void sc_fn_1008a7ab0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a7ab0); webview_ret(ctx, 0); } // ImageUpdate(void*, int, bool, bool, RectT<int>*)
+void sc_fn_1008a7d60(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a7d60); webview_ret(ctx, 0); } // InputUpdate()
+void sc_fn_1008a7fb0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a7fb0);                        // Resize(int, int): só a base cWebView
     {
         GuestScope g(ctx);
         g.call(img(ctx, kWebViewBaseResize), ctx->rdi, ctx->rsi, ctx->rdx);
     }
     webview_ret(ctx, 0);
 }
-void sc_fn_1008a8000(CpuCtx *ctx) { webview_ret(ctx, 0); } // SetZoomFactor(float)
-void sc_fn_1008a8060(CpuCtx *ctx) {                        // GetZoomFactor() const → 1.0f
+void sc_fn_1008a8000(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8000); webview_ret(ctx, 0); } // SetZoomFactor(float)
+void sc_fn_1008a8060(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8060);                        // GetZoomFactor() const → 1.0f
     const float one = 1.0f;
     std::memset(&ctx->xmm[0], 0, sizeof ctx->xmm[0]);
     std::memcpy(&ctx->xmm[0], &one, sizeof one);
     webview_ret(ctx, 0);
 }
-void sc_fn_1008a82e0(CpuCtx *ctx) { webview_ret(ctx, 0); } // ExecuteJavascript(...) → false
-void sc_fn_1008a8380(CpuCtx *ctx) { webview_ret(ctx, 0); } // OnChar(int)
-void sc_fn_1008a8430(CpuCtx *ctx) {                        // OnFocusChange(bool): só o campo de foco
+void sc_fn_1008a82e0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a82e0); webview_ret(ctx, 0); } // ExecuteJavascript(...) → false
+void sc_fn_1008a8380(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8380); webview_ret(ctx, 0); } // OnChar(int)
+void sc_fn_1008a8430(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8430);                        // OnFocusChange(bool): só o campo de foco
     st<uint8_t>(ctx->rdi + 0x178, uint8_t(ctx->rsi & 0xFF));
     webview_ret(ctx, 0);
 }
-void sc_fn_1008a8470(CpuCtx *ctx) { webview_ret(ctx, 0); } // OnKeyDown(unsigned, unsigned)
-void sc_fn_1008a84b0(CpuCtx *ctx) { webview_ret(ctx, 0); } // OnKeyUp(unsigned, unsigned)
-void sc_fn_1008a84f0(CpuCtx *ctx) { webview_ret(ctx, 0); } // OnMouseDown(unsigned, float, float, unsigned)
-void sc_fn_1008a8680(CpuCtx *ctx) { webview_ret(ctx, 0); } // OnMouseUp(unsigned, float, float, unsigned)
-void sc_fn_1008a8730(CpuCtx *ctx) { webview_ret(ctx, 0); } // OnMouseMove(float, float, unsigned)
-void sc_fn_1008a88d0(CpuCtx *ctx) { webview_ret(ctx, 0); } // OnMouseLeave()
-void sc_fn_1008a8930(CpuCtx *ctx) { webview_ret(ctx, 1); } // LoadURL(const char*) → true (original: true)
-void sc_fn_1008a8970(CpuCtx *ctx) { webview_ret(ctx, 1); } // LoadFile(const char*) → true
-void sc_fn_1008a8d60(CpuCtx *ctx) {                        // GetURL() → ""
+void sc_fn_1008a8470(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8470); webview_ret(ctx, 0); } // OnKeyDown(unsigned, unsigned)
+void sc_fn_1008a84b0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a84b0); webview_ret(ctx, 0); } // OnKeyUp(unsigned, unsigned)
+void sc_fn_1008a84f0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a84f0); webview_ret(ctx, 0); } // OnMouseDown(unsigned, float, float, unsigned)
+void sc_fn_1008a8680(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8680); webview_ret(ctx, 0); } // OnMouseUp(unsigned, float, float, unsigned)
+void sc_fn_1008a8730(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8730); webview_ret(ctx, 0); } // OnMouseMove(float, float, unsigned)
+void sc_fn_1008a88d0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a88d0); webview_ret(ctx, 0); } // OnMouseLeave()
+void sc_fn_1008a8930(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8930); webview_ret(ctx, 1); } // LoadURL(const char*) → true (original: true)
+void sc_fn_1008a8970(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8970); webview_ret(ctx, 1); } // LoadFile(const char*) → true
+void sc_fn_1008a8d60(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8d60);                        // GetURL() → ""
     webview_ret(ctx, reinterpret_cast<uint64_t>(kEmptyUrl));
 }
-void sc_fn_1008a8de0(CpuCtx *ctx) { webview_ret(ctx, 0); } // Refresh()
-void sc_fn_1008a8e20(CpuCtx *ctx) { webview_ret(ctx, 0); } // ShowInspector(bool)
-void sc_fn_1008a8e80(CpuCtx *ctx) { webview_ret(ctx, 0); } // HideInspector()
-void sc_fn_1008a9780(CpuCtx *ctx) { webview_ret(ctx, 0); } // SetDebugRendering(bool)
+void sc_fn_1008a8de0(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8de0); webview_ret(ctx, 0); } // Refresh()
+void sc_fn_1008a8e20(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8e20); webview_ret(ctx, 0); } // ShowInspector(bool)
+void sc_fn_1008a8e80(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a8e80); webview_ret(ctx, 0); } // HideInspector()
+void sc_fn_1008a9780(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a9780); webview_ret(ctx, 0); } // SetDebugRendering(bool)
 
 /* ==== boot: EAMain / cAppSystem::PreInit / SPSystemInfo (15) ====================================== */
 

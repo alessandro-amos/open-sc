@@ -59,6 +59,7 @@ struct ScManualSdl3Config {
     bool high_dpi = false;       /* SDL_WINDOW_HIGH_PIXEL_DENSITY */
     bool overlay = true;         /* Dear ImGui por cima do frame */
     bool overlay_visible = true; /* começa com o painel aberto (F1/Tab alterna) */
+    bool overlay_tab_toggle = true; /* Tab também alterna o painel (desligado com a UI HTML: Tab é do jogo) */
     std::string data_dir;        /* SimCityData: lista de cidades do overlay (<data-dir>/Cities) */
     std::string ref_city_save;   /* tests/ref-city.save (opcional, topo da lista) */
 
@@ -119,6 +120,13 @@ const ScManualSdl3Config &sc_manual_sdl3_config();
 /* 88 overrides em ordem de endereço: 44 EA::App::Canvas, 3 EAWebKit + 21 cEAWebKitWebView +
  * cUIManager::Activate, cUpdateAppMode::HandleSimulationUpdate, 17 boot e Arena::DestructNext. */
 std::span<const ScManualOverride> sc_manual_sdl3_overrides();
+
+/* Backend do EAWebKit (D8). Por padrão os 25 overrides do corte (SP::InitWebKit/ShutdownWebKit,
+ * cUIManager::Activate e 22 de cEAWebKitWebView) são neutros. Um resolver registrado aqui (ex.:
+ * sc_manual_ultralight.cpp no sc_simcity) recebe o endereço guest do override e, se devolver uma função,
+ * ela trata a chamada inteira. nullptr = volta ao corte neutro. */
+using ScWebkitBackendResolver = ScFn (*)(uint64_t guest_addr);
+void sc_manual_sdl3_set_webkit_backend(ScWebkitBackendResolver resolve);
 
 /* true quando compilado com SC_HAVE_SDL3 (janela real). */
 bool sc_manual_sdl3_has_window();
