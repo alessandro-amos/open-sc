@@ -18,6 +18,7 @@
 //! 3. Qualquer pré-condição que não fecha (setjmp D6, instrução não suportada, verificação
 //!    estrutural) → a função sai do emissor clássico, byte a byte igual ao `emit` sem `--typed`.
 
+pub mod local_renames;
 pub mod magic;
 pub mod native;
 pub mod simplify;
@@ -68,6 +69,9 @@ pub struct TypedCtx {
     /// Acabamento visual: divisão inteira por constante (idioma `imul` mágico do clang) revertida
     /// para `x / D` quando a identidade é exata em todo o domínio ([`magic`]).
     pub magic_div: bool,
+    /// Passo 5.4b: nomes legíveis aprovados para os locais de registrador das funções nativas
+    /// (`--local-renames metadata/local_renames.toml`); `None` = saída idêntica à anterior.
+    pub local_renames: Option<Arc<local_renames::LocalRenames>>,
 }
 
 const CPP_KEYWORDS: &[&str] = &[
@@ -146,7 +150,7 @@ impl TypedCtx {
                 fields.push(m);
             }
         }
-        TypedCtx { ann, ns, fields, range, alias_regs: true, native_sig: false, native: None, ffi_boundary: BTreeSet::new(), field_views: true, magic_div: true }
+        TypedCtx { ann, ns, fields, range, alias_regs: true, native_sig: false, native: None, ffi_boundary: BTreeSet::new(), field_views: true, magic_div: true, local_renames: None }
     }
 }
 
@@ -228,6 +232,11 @@ pub struct TypedStats {
     pub view_writes: usize,
     pub view_addrs: usize,
     pub view_kept_off: usize,
+    /// Passo 5.4b (`--local-renames`): funções nativas com locais renomeados, locais renomeados e
+    /// entradas aprovadas recusadas pela guarda do emissor (colisão etc.).
+    pub local_fns: usize,
+    pub local_vars: usize,
+    pub local_refused: usize,
 }
 
 impl TypedStats {
@@ -260,6 +269,9 @@ impl TypedStats {
         self.view_writes += o.view_writes;
         self.view_addrs += o.view_addrs;
         self.view_kept_off += o.view_kept_off;
+        self.local_fns += o.local_fns;
+        self.local_vars += o.local_vars;
+        self.local_refused += o.local_refused;
         self.self_fns += o.self_fns;
         self.calls_direct += o.calls_direct;
         self.calls_vcall += o.calls_vcall;
@@ -2203,8 +2215,26 @@ fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<
     let sig_new = format!("static {ret_ty} {name}({}) {{\n", ps.join(", "));
     let mut out = String::with_capacity(code.len() + 256);
     out.push_str(&code[..k]);
-    out.push_str(&sig_new);
-    out.push_str(after);
+    // Passo 5.4b: renomeio alfa dos locais/parâmetros de registrador (só a função `static`; o
+    // adaptador abaixo continua lendo `ctx->reg`).
+    let mut local_note = String::new();
+    match tcx.local_renames.as_ref().and_then(|lr| lr.by_fn.get(&cfg.entry)) {
+        Some(map) => {
+            let (txt, ap) = local_renames::apply(&format!("{sig_new}{after}"), map);
+            out.push_str(&txt);
+            if !ap.renamed.is_empty() {
+                t.st.local_fns = 1;
+                t.st.local_vars = ap.renamed.len();
+                let r: Vec<String> = ap.renamed.iter().map(|(a, b)| format!("{a}→{b}")).collect();
+                local_note = format!("// [5.4b] locais nomeados (metadata/local_renames.toml): {}\n", r.join(", "));
+            }
+            t.st.local_refused = ap.refused.len();
+        }
+        None => {
+            out.push_str(&sig_new);
+            out.push_str(after);
+        }
+    }
     // adaptador de borda (mesmo símbolo do clássico)
     let call = format!("{name}({})", args.join(", "));
     let _ = writeln!(out, "extern \"C\" void {sym}(CpuCtx *ctx) {{");
@@ -2291,6 +2321,7 @@ fn native_finish(mut t: TEm, mut lines: Vec<String>, eh_struct: bool) -> Result<
     if let Some(sig) = tcx.ann.as_ref().and_then(|a| a.sigs.get(&cfg.entry)) {
         let _ = writeln!(head, "// [5.1] assinatura: {}", comment(sig));
     }
+    head.push_str(&local_note);
     let code = head + &out;
     let st = t.st;
     let lifted = lemit::finish(t.em, code, entry_live);

@@ -11,7 +11,7 @@ fn usage() -> ! {
          \x20 sc-recomp emit [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups out/phase1/fixups.bin]\n\
          \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
          \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
-         \x20                [--renames metadata/renames.toml] [--typed [--typed-range LO:HI] [--native-sig]] [--split-by-class]\n\
+         \x20                [--renames metadata/renames.toml] [--typed [--typed-range LO:HI] [--native-sig [--local-renames metadata/local_renames.toml]]] [--split-by-class]\n\
          \x20                [--file-layout metadata/file_layout.toml]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
@@ -185,6 +185,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let mut ffi_boundary: Option<PathBuf> = None;
     let mut field_views = true;
     let mut magic_div = true;
+    let mut local_renames: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -196,6 +197,7 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             "--ffi-boundary" => ffi_boundary = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--no-field-views" => field_views = false,
             "--no-magic-div" => magic_div = false,
+            "--local-renames" => local_renames = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--jobs" | "-j" => {
                 opts.jobs = it.next().unwrap_or_else(|| usage()).parse().context("--jobs")?;
                 if opts.jobs == 0 {
@@ -260,11 +262,26 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     if native_sig && !typed {
         bail!("--native-sig exige --typed");
     }
+    if local_renames.is_some() && !native_sig {
+        bail!("--local-renames exige --native-sig");
+    }
     if typed {
         let mut t = sc_recomp::typed::TypedCtx::new(opts.annotate.clone(), typed_range);
         t.native_sig = native_sig;
         t.field_views = field_views;
         t.magic_div = magic_div;
+        if let Some(p) = &local_renames {
+            let lr = sc_recomp::typed::local_renames::LocalRenames::load(p)?;
+            println!(
+                "Fase 5.4b --local-renames {}: {} locais aprovados (high/medium) em {} funções | {} não aprovados (low/proposed/rejected) ignorados | {} recusados na carga",
+                p.display(),
+                lr.approved,
+                lr.by_fn.len(),
+                lr.not_approved,
+                lr.refused_on_load
+            );
+            t.local_renames = Some(std::sync::Arc::new(lr));
+        }
         // N3: `sc_fn_<hex>` citados por código fora do conjunto provado (padrão: src/manual)
         let dir = ffi_boundary.clone().unwrap_or_else(|| PathBuf::from("src/manual"));
         if native_sig && (ffi_boundary.is_some() || dir.is_dir()) {
@@ -342,6 +359,9 @@ fn emit_cmd(args: &[String]) -> Result<()> {
                 "Acabamento visual: divisões por constante revertidas: {} sem sinal + {} com sinal + {} restos ({} auxiliares mortos omitidos) | self->campo em {} funções ({} leituras, {} escritas, {} .addr()) | {} funções mantiveram off::",
                 t.magic_udiv, t.magic_sdiv, t.magic_urem, t.magic_aux_dead, t.view_fns, t.view_reads, t.view_writes, t.view_addrs, t.view_kept_off
             );
+            if local_renames.is_some() {
+                println!("Fase 5.4b --local-renames: {} locais de registrador renomeados em {} funções nativas | {} aprovados recusados pela guarda do emissor", t.local_vars, t.local_fns, t.local_refused);
+            }
             let mut nf: Vec<_> = s.native_fallback.iter().collect();
             nf.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
             for (k, (n, ex)) in nf.iter().take(40) {

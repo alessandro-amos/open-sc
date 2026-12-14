@@ -441,3 +441,118 @@ fn native_executa_igual_ao_typed() {
     }
     assert!(o.contains("call: ") && o.lines().find(|l| l.starts_with("call:")).unwrap().contains(" x0=0.40400000 "), "xmm0 = 1.5f + 1.5f = 3.0f: {o}");
 }
+
+/// Passo 5.4b (`--local-renames`): renomeio alfa dos locais de registrador.
+fn opts_lr(jobs: usize, lr: &str) -> EmitOptions {
+    let ann = annotations();
+    let mut t = TypedCtx::new(Some(ann.clone()), None);
+    t.native_sig = true;
+    t.local_renames = Some(Arc::new(sc_recomp::typed::local_renames::LocalRenames::parse(lr).unwrap()));
+    EmitOptions { jobs, annotate: Some(ann), typed: Some(Arc::new(t)), ..EmitOptions::default() }
+}
+
+fn lr_entry(a: u64, reg: &str, name: &str, conf: &str, status: &str) -> String {
+    format!("[[local]]\naddr = \"0x{a:x}\"\nreg = \"{reg}\"\nname = \"{name}\"\nconfidence = \"{conf}\"\nstatus = \"{status}\"\n\n")
+}
+
+#[test]
+fn local_renames_alfa_d1_colisao_e_execucao() {
+    use sc_recomp::typed::local_renames::code_idents;
+    let (inp, prog, ovs) = inputs();
+    let base = game::generate(&inp, &prog, &ovs, &opts(1, true)).unwrap();
+    // arquivo vazio = saída idêntica à sem --local-renames
+    let empty = game::generate(&inp, &prog, &ovs, &opts_lr(1, "")).unwrap();
+    assert_eq!(base.files, empty.files, "--local-renames vazio mudou a saída");
+    let lr = [
+        lr_entry(F_G, "rdi", "lhs", "high", "approved"),
+        lr_entry(F_G, "rsi", "rhs", "medium", "approved"),
+        lr_entry(F_G, "xmm0", "scale", "high", "approved"),
+        lr_entry(F_PAIR, "rdi", "first", "low", "proposed"),    // low: nunca aplicado
+        lr_entry(F_PAIR, "rsi", "second", "low", "approved"),   // low "approved": barrado na carga
+        lr_entry(F_CALL, "rdi", "ctx", "high", "approved"),     // reservado: barrado na carga
+        lr_entry(F_CALL, "rax", "lhs", "high", "approved"),     // ok (escopo próprio)
+        lr_entry(F_VCALL, "rdi", "vcall", "high", "approved"),  // colide com sc::vcall citado no corpo → guarda do emissor
+    ]
+    .concat();
+    let n1 = game::generate(&inp, &prog, &ovs, &opts_lr(1, &lr)).unwrap();
+    let n4 = game::generate(&inp, &prog, &ovs, &opts_lr(4, &lr)).unwrap();
+    assert_eq!(n1.files, n4.files, "D1: --local-renames com 4 threads ≠ com 1");
+    for (p, t) in &base.files {
+        if p != FILE {
+            assert_eq!(&n1.files[p], t, "fora do .cpp de funções nada muda: {p}");
+        }
+    }
+    let (t0, t) = (&base.files[FILE], &n1.files[FILE]);
+    let s = &n1.stats.typed;
+    assert_eq!(s.local_refused, 1, "vcall deve ser recusado pela guarda do emissor");
+    // adaptadores (ctx->reg) idênticos
+    for a in [F_LEAF, F_G, F_CALL, F_PAIR, F_USEPAIR, F_EARLY, F_FRAME, F_VCALL] {
+        assert_eq!(adapter(t, a), adapter(t0, a), "adaptador 0x{a:x} mudou");
+    }
+    let g = native_fn(t, "fn_soma2");
+    assert!(g.starts_with("static uint64_t fn_soma2(CpuCtx *ctx, uint64_t lhs, uint64_t rhs) {\n"), "{g}");
+    assert!(g.contains("ScXmm &scale = ctx->xmm[0];"), "{g}");
+    for x in code_idents(&g) {
+        let w = &g[x.start..x.end];
+        assert!(x.member || !matches!(w, "rdi" | "rsi" | "xmm0"), "sobrou {w}: {g}");
+    }
+    assert!(t.contains("// [5.4b] locais nomeados (metadata/local_renames.toml): rdi→lhs, rsi→rhs, xmm0→scale\n"), "{t}");
+    // low (proposed ou "approved") e recusados: função byte a byte igual
+    for f in ["fn_par", "fn_vcall"] {
+        assert_eq!(native_fn(t, f), native_fn(t0, f), "{f} não devia mudar");
+    }
+    let c = native_fn(t, "fn_chama");
+    assert!(code_idents(&c).iter().all(|x| x.member || &c[x.start..x.end] != "rax"), "{c}");
+    assert!(c.contains("lhs"), "{c}");
+    // renomeio alfa: mesmo texto depois de desfazer a troca
+    let undo = |s: &str| {
+        let ids = code_idents(s);
+        let mut o = String::new();
+        let mut last = 0;
+        for x in ids {
+            let w = &s[x.start..x.end];
+            let r = match (x.member, w) {
+                (false, "lhs") if s.contains(" fn_soma2(") => "rdi",
+                (false, "lhs") => "rax",
+                (false, "rhs") => "rsi",
+                (false, "scale") => "xmm0",
+                _ => continue,
+            };
+            o.push_str(&s[last..x.start]);
+            o.push_str(r);
+            last = x.end;
+        }
+        o.push_str(&s[last..]);
+        o
+    };
+    assert_eq!(undo(&g), native_fn(t0, "fn_soma2"));
+    assert_eq!(undo(&c), native_fn(t0, "fn_chama"));
+
+    if !clang() {
+        eprintln!("clang++ ausente; pulando compilação/execução");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sc-native-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut outs = Vec::new();
+    for (tag, src_txt) in [("lr_base", t0), ("lr_named", t)] {
+        let src = dir.join(format!("exec_{tag}.cpp"));
+        std::fs::write(&src, format!("{src_txt}{DRIVER}")).unwrap();
+        let exe = dir.join(format!("exec_{tag}"));
+        let out = Command::new("clang++")
+            .args(["-std=c++20", "-O2", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-DSC_TSO=1", "-Wall", "-Wextra", "-Wpedantic", "-Werror"])
+            .args(["-Wno-unused-function"])
+            .arg("-I")
+            .arg(inc())
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{tag}: status {:?}", run.status);
+        outs.push(String::from_utf8(run.stdout).unwrap());
+    }
+    assert_eq!(outs[0], outs[1], "estado observável mudou com --local-renames");
+}
