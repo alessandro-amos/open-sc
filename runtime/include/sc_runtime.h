@@ -112,7 +112,7 @@ inline constexpr uint64_t kScGuestReturnSentinel = 0x5C5C5C5C5C5C5C50ull;
 /* Runtime → guest: empurra o endereço de retorno sentinela e despacha. O `ret` guest desfaz o
  * push (D6), então ao voltar ctx->rsp é o de antes da chamada. */
 inline void sc_call_guest(CpuCtx *ctx, uint64_t addr) {
-    sc_push64(ctx, kScGuestReturnSentinel);
+    sc_push64_stack(ctx, kScGuestReturnSentinel);
     sc_dispatch(ctx, addr);
 }
 

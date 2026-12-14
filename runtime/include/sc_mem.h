@@ -62,13 +62,20 @@ enum class ScMemMode : uint8_t {
 
 #if SC_MEM_PLAIN
 #define SC_MEM_DEFAULT_MODE ScMemMode::Plain
+#define SC_MEM_ABI_NS sc_mem_plain
 #elif SC_TSO || defined(__x86_64__)
 #define SC_MEM_DEFAULT_MODE ScMemMode::Tso
+#define SC_MEM_ABI_NS sc_mem_tso1
 #else
 #define SC_MEM_DEFAULT_MODE ScMemMode::Relaxed
+#define SC_MEM_ABI_NS sc_mem_relaxed
 #endif
 
+/* Isola símbolos dependentes do modo em inline namespace distinto por modo (higiene ODR C++20
+ * ao misturar TUs compiladas com SC_TSO=1 e SC_MEM_PLAIN=1 no mesmo binário). */
+inline namespace SC_MEM_ABI_NS {
 inline constexpr ScMemMode kScMemMode = SC_MEM_DEFAULT_MODE;
+} // namespace SC_MEM_ABI_NS
 
 /* ---- núcleo ------------------------------------------------------------------------------- */
 
@@ -121,7 +128,9 @@ SC_ALWAYS_INLINE void sc_mem_store128(uint64_t addr, const ScXmm &v) {
     std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(addr)), &v, sizeof v);
 }
 
-/* ---- API do código levantado (modo da unidade) ------------------------------------------- */
+/* ---- API do código levantado (modo da unidade; isolada por SC_MEM_ABI_NS para ODR) -------- */
+
+inline namespace SC_MEM_ABI_NS {
 
 SC_ALWAYS_INLINE uint8_t sc_load8(uint64_t a) { return sc_mem_load<kScMemMode, uint8_t>(a); }
 SC_ALWAYS_INLINE uint16_t sc_load16(uint64_t a) { return sc_mem_load<kScMemMode, uint16_t>(a); }
@@ -141,6 +150,8 @@ SC_ALWAYS_INLINE void sc_store_f64(uint64_t a, double v) { sc_store64(a, std::bi
 SC_ALWAYS_INLINE ScXmm sc_load128(uint64_t a) { return sc_mem_load128<kScMemMode>(a); }
 SC_ALWAYS_INLINE void sc_store128(uint64_t a, ScXmm v) { sc_mem_store128<kScMemMode>(a, v); }
 
+} // namespace SC_MEM_ABI_NS
+
 /* ---- pilha segura (D5): sem barreira, sem __atomic, zero UB -------------------------------- */
 
 SC_ALWAYS_INLINE uint8_t sc_load_stack8(uint64_t a) { return sc_mem_load<ScMemMode::Plain, uint8_t>(a); }
@@ -159,6 +170,7 @@ SC_ALWAYS_INLINE void sc_store_stack128(uint64_t a, ScXmm v) { sc_mem_store128<S
  * para a pilha segura. `call` guest = sc_push64(ctx, endereço de retorno guest) + chamada C++;
  * `ret` guest = ctx->rsp += 8 + return C++ (D6). */
 
+inline namespace SC_MEM_ABI_NS {
 SC_ALWAYS_INLINE void sc_push64(CpuCtx *ctx, uint64_t v) {
     ctx->rsp -= 8;
     sc_store64(ctx->rsp, v);
@@ -168,6 +180,7 @@ SC_ALWAYS_INLINE uint64_t sc_pop64(CpuCtx *ctx) {
     ctx->rsp += 8;
     return v;
 }
+} // namespace SC_MEM_ABI_NS
 SC_ALWAYS_INLINE void sc_push64_stack(CpuCtx *ctx, uint64_t v) {
     ctx->rsp -= 8;
     sc_store_stack64(ctx->rsp, v);

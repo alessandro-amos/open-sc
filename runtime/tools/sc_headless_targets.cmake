@@ -117,6 +117,11 @@ if(NOT SC_HEADLESS_X86_64)
     # (código levantado ↔ sc_manual ↔ sc_runtime).
     target_link_libraries(sc_headless PRIVATE ${_sc_recomp_game} ${SC_HEADLESS_LIBS})
     set_property(TARGET sc_headless APPEND PROPERTY LINK_DEPENDS "${SC_RECOMP_GAME_LIB}")
+    set(SC_RUST_REFPACK_LIB "${SC_REPO_ROOT}/target/release/libsc_refpack.a")
+    if(EXISTS "${SC_RUST_REFPACK_LIB}")
+      target_link_libraries(sc_headless PRIVATE "${SC_RUST_REFPACK_LIB}")
+      set_property(TARGET sc_headless APPEND PROPERTY LINK_DEPENDS "${SC_RUST_REFPACK_LIB}")
+    endif()
     if(EXISTS "${SC_BINARY_PATH}" AND EXISTS "${SC_FIXUPS_PATH}")
       add_test(NAME sc_headless_init
                COMMAND sc_headless --stage init --deterministic --quiet --bin ${SC_BINARY_PATH} --fixups ${SC_FIXUPS_PATH})

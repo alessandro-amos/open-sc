@@ -1,0 +1,10 @@
+[package]
+name = "sc-refpack"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Clean-room Rust EA RefPack (QFS) decompressor for open-sc"
+
+[lib]
+name = "sc_refpack"
+crate-type = ["rlib", "staticlib"]

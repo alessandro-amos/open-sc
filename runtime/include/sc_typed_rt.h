@@ -46,6 +46,7 @@
 #include <type_traits>
 
 namespace sc {
+inline namespace SC_MEM_ABI_NS {
 
 using FnPtr = void (*)(CpuCtx *);
 
@@ -291,6 +292,7 @@ SC_ALWAYS_INLINE bool jcc_ge(uint64_t f) { return ((f & SC_SF) != 0) == ((f & SC
 SC_ALWAYS_INLINE bool jcc_le(uint64_t f) { return (f & SC_ZF) != 0 || ((f & SC_SF) != 0) != ((f & SC_OF) != 0); }
 SC_ALWAYS_INLINE bool jcc_g(uint64_t f) { return (f & SC_ZF) == 0 && ((f & SC_SF) != 0) == ((f & SC_OF) != 0); }
 
+} // namespace SC_MEM_ABI_NS
 } // namespace sc
 
 #endif /* SC_TYPED_RT_H */
