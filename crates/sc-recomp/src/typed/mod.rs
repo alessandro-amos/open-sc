@@ -1,0 +1,1034 @@
+//! Fase 5, Passo 5.2 — `sc-recomp emit --typed`: C++ estruturado e legível sobre o mesmo
+//! IR/CFG do lifter clássico (D2/D4/D5/D6/D7), função por função, com fallback automático.
+//!
+//! Por função:
+//! 1. CFG ([`cfg::build`]) e o emissor clássico ([`lemit::setup_emitter`]: liveness de flags,
+//!    pilha segura D5, seletores de jump table D4, snapshots D7). A semântica de cada instrução de
+//!    dados continua vindo de `ops_*.rs` (fonte única); aqui só muda a forma:
+//!    - corpo de instrução simplificado ([`simplify`]): temporários substituídos sob regras que
+//!      preservam a ordem das operações de memória (D5), casts redundantes removidos;
+//!    - `cmp`/`test`/`ucomis*` imediatamente antes de `jcc`, com as flags mortas depois do salto
+//!      (liveness D2), viram a condição do `if` (com/sem sinal conforme o `cc`; FP via
+//!      `sc::jcc_<cc>(sc_ucomiss(...))`, mesma semântica de NaN/ZF/PF/CF);
+//!    - `this` provado (fluxo de dados do Passo 5.1, `annotate::this_regs`) → `self` e
+//!      `sc::field_get/field_set<T>(self, off::campo)` com `namespace sc_off::<Classe>` no arquivo;
+//!    - `call` → `sc::call/icall/vcall(ctx, ..., ret)` (`sc_typed_rt.h`) com o nome do alvo.
+//! 2. Grafo de blocos → [`structure::structure`] (if/else, laços, switch, early return) com
+//!    verificação independente aresta por aresta.
+//! 3. Qualquer pré-condição que não fecha (setjmp D6, instrução não suportada, verificação
+//!    estrutural) → a função sai do emissor clássico, byte a byte igual ao `emit` sem `--typed`.
+
+pub mod simplify;
+pub mod structure;
+#[cfg(test)]
+mod tests;
+
+use crate::annotate::{self, Annotations};
+use crate::emit::fn_symbol;
+use crate::lift::cfg::{self, Dest, Flow, FuncCfg};
+use crate::lift::emit::{self as lemit, FnEmitter, JtSelector, LONGJMP_IMPORTS, LiftOptions, LiftedFn, SETJMP_IMPORTS, StubCall};
+use crate::lift::liveness;
+use crate::lift::operands::{InsnCx, format_insn, ty as cty};
+use crate::lift::program::Program;
+use anyhow::{Result, bail};
+use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
+use structure::{BlockInfo, Graph, StructStats, Term, Tgt};
+
+/// Contexto compartilhado do `--typed` (montado uma vez).
+#[derive(Debug, Clone, Default)]
+pub struct TypedCtx {
+    pub ann: Option<Arc<Annotations>>,
+    /// Por classe de `ann.classes`: nome do namespace `sc_off::<ns>` (único).
+    pub ns: Vec<String>,
+    /// Por classe: offset → nome da constante (`--renames` aprovado, senão `m_0x<hex>`).
+    pub fields: Vec<BTreeMap<i64, String>>,
+    /// Só funções em `[lo, hi)` saem estruturadas (bissecção); as demais, clássicas.
+    pub range: Option<(u64, u64)>,
+}
+
+const CPP_KEYWORDS: &[&str] = &[
+    "alignas", "alignof", "and", "asm", "auto", "bool", "break", "case", "catch", "char", "class", "const", "constexpr", "continue",
+    "default", "delete", "do", "double", "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if",
+    "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "nullptr", "operator", "or", "private", "protected",
+    "public", "register", "return", "short", "signed", "sizeof", "static", "struct", "switch", "template", "this", "throw", "true",
+    "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "while", "xor", "off", "self",
+];
+
+fn sanitize_ident(s: &str) -> String {
+    let mut o = String::new();
+    let mut prev_us = false;
+    for c in s.chars() {
+        let c = if c.is_ascii_alphanumeric() { c } else { '_' };
+        if c == '_' && prev_us {
+            continue;
+        }
+        prev_us = c == '_';
+        o.push(c);
+    }
+    let o = o.trim_matches('_').to_string();
+    if o.is_empty() || o.as_bytes()[0].is_ascii_digit() { format!("c_{o}") } else { o }
+}
+
+fn fnv1a(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+impl TypedCtx {
+    pub fn new(ann: Option<Arc<Annotations>>, range: Option<(u64, u64)>) -> TypedCtx {
+        let mut ns = Vec::new();
+        let mut fields = Vec::new();
+        if let Some(a) = &ann {
+            let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+            for c in &a.classes {
+                let mut n = sanitize_ident(&c.name);
+                if n.len() > 72 {
+                    n = format!("{}_{:08x}", &n[..64], fnv1a(&c.name));
+                }
+                *seen.entry(n.clone()).or_default() += 1;
+                ns.push(n);
+            }
+            // nomes repetidos (ex.: `A::B_C` e `A_B::C`): todos ganham sufixo do hash do nome real
+            for (i, c) in a.classes.iter().enumerate() {
+                if seen[&ns[i]] > 1 {
+                    ns[i] = format!("{}_{:08x}", ns[i], fnv1a(&c.name));
+                }
+            }
+            for c in &a.classes {
+                let mut m: BTreeMap<i64, String> = BTreeMap::new();
+                let mut used: BTreeSet<String> = BTreeSet::new();
+                for (&off, f) in &c.fields {
+                    if !(0..=0xFFFF_FFFF).contains(&off) {
+                        continue;
+                    }
+                    // vptr nunca é renomeado (mesma regra do `--annotate`, Passo 5.1)
+                    let base = match &f.name {
+                        _ if off == 0 && c.has_vtable && f.width == 8 => "vptr".to_string(),
+                        Some(n) if !CPP_KEYWORDS.contains(&n.as_str()) && !n.starts_with("m_0x") && n != "vptr" => n.clone(),
+                        _ => format!("m_0x{off:x}"),
+                    };
+                    let name = if used.contains(&base) { format!("{base}_0x{off:x}") } else { base };
+                    used.insert(name.clone());
+                    m.insert(off, name);
+                }
+                // vptr implícito: classe com vtable e sem campo declarado em +0x0
+                if c.has_vtable && !m.contains_key(&0) && !used.contains("vptr") {
+                    m.insert(0, "vptr".to_string());
+                }
+                fields.push(m);
+            }
+        }
+        TypedCtx { ann, ns, fields, range }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TypedStats {
+    pub typed: usize,
+    pub fallback: usize,
+    pub st: StructStats,
+    /// `cmp`/`test` (inteiros) e `ucomis*`/`comis*` dobrados na condição do salto.
+    pub folded_int: usize,
+    pub folded_fp: usize,
+    /// Acessos `sc::field_get/field_set` e quantos usam constante nomeada (`--renames`).
+    pub field_get: usize,
+    pub field_set: usize,
+    pub field_off_named: usize,
+    pub field_off_m0x: usize,
+    pub self_fns: usize,
+    pub calls_direct: usize,
+    pub calls_vcall: usize,
+    pub calls_indirect: usize,
+    /// Instruções que ficaram em bloco `{ ... }` (temporários que não puderam ser substituídos).
+    pub insn_blocks: usize,
+    /// `goto` do emissor clássico nas mesmas funções (antes).
+    pub classic_gotos: usize,
+    pub classic_lines: usize,
+    pub typed_lines: usize,
+}
+
+impl TypedStats {
+    pub fn add(&mut self, o: &TypedStats) {
+        self.typed += o.typed;
+        self.fallback += o.fallback;
+        self.st.add(&o.st);
+        self.folded_int += o.folded_int;
+        self.folded_fp += o.folded_fp;
+        self.field_get += o.field_get;
+        self.field_set += o.field_set;
+        self.field_off_named += o.field_off_named;
+        self.field_off_m0x += o.field_off_m0x;
+        self.self_fns += o.self_fns;
+        self.calls_direct += o.calls_direct;
+        self.calls_vcall += o.calls_vcall;
+        self.calls_indirect += o.calls_indirect;
+        self.insn_blocks += o.insn_blocks;
+        self.classic_gotos += o.classic_gotos;
+        self.classic_lines += o.classic_lines;
+        self.typed_lines += o.typed_lines;
+    }
+}
+
+/// Constantes de offset usadas por uma função: namespace → (classe, nome → offset).
+pub type Offsets = BTreeMap<String, (String, BTreeMap<String, i64>)>;
+
+#[derive(Debug, Clone)]
+pub struct TypedFn {
+    pub lifted: LiftedFn,
+    /// `Some(motivo)` quando a função saiu do emissor clássico.
+    pub fallback: Option<String>,
+    pub stats: TypedStats,
+    pub offsets: Offsets,
+}
+
+fn count_gotos(code: &str) -> usize {
+    code.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| l.matches("goto L_").count()).sum()
+}
+
+/// Levanta `addr` no modo `--typed` (ou clássico, com o motivo, se alguma pré-condição falha).
+pub fn lift_function_typed(prog: &Program, addr: u64, opts: &LiftOptions, tcx: &TypedCtx) -> Result<TypedFn> {
+    let cfg = cfg::build(prog, addr)?;
+    let classic = lemit::lift_cfg(prog, &cfg, opts)?;
+    let fallback = |classic: LiftedFn, why: String| {
+        let st = TypedStats { fallback: 1, ..Default::default() };
+        Ok(TypedFn { lifted: classic, fallback: Some(why), stats: st, offsets: Offsets::new() })
+    };
+    if let Some((lo, hi)) = tcx.range
+        && !(lo..hi).contains(&addr)
+    {
+        return fallback(classic, "fora de --typed-range".into());
+    }
+    if opts.emit_all_defined_flags || !classic.unsupported.is_empty() {
+        return fallback(classic, "modo de flags completo / instrução não suportada".into());
+    }
+    match typed_cfg(prog, &cfg, opts, tcx) {
+        Ok((lifted, mut st, offsets)) => {
+            st.typed = 1;
+            st.classic_gotos = count_gotos(&classic.code);
+            st.classic_lines = classic.code.lines().count();
+            st.typed_lines = lifted.code.lines().count();
+            Ok(TypedFn { lifted, fallback: None, stats: st, offsets })
+        }
+        Err(e) => fallback(classic, format!("{e:#}")),
+    }
+}
+
+struct SelfInfo {
+    class: usize,
+    reg: Register,
+    this_at: BTreeMap<u64, u32>,
+}
+
+struct TEm<'a> {
+    em: FnEmitter<'a>,
+    prog: &'a Program,
+    cfg: &'a FuncCfg,
+    tcx: &'a TypedCtx,
+    selfi: Option<SelfInfo>,
+    /// `cmp`/`test`/`ucomis*` dobrados no `jcc` seguinte.
+    folded: BTreeSet<u64>,
+    /// Condição (verdadeira, negada) pronta para o `jcc` do bloco.
+    pending: Option<(String, String)>,
+    jt_tgt: BTreeSet<u64>,
+    st: TypedStats,
+}
+
+fn cc_name(cc: ConditionCode) -> &'static str {
+    match cc {
+        ConditionCode::o => "o",
+        ConditionCode::no => "no",
+        ConditionCode::b => "b",
+        ConditionCode::ae => "ae",
+        ConditionCode::e => "e",
+        ConditionCode::ne => "ne",
+        ConditionCode::be => "be",
+        ConditionCode::a => "a",
+        ConditionCode::s => "s",
+        ConditionCode::ns => "ns",
+        ConditionCode::p => "p",
+        ConditionCode::np => "np",
+        ConditionCode::l => "l",
+        ConditionCode::ge => "ge",
+        ConditionCode::le => "le",
+        ConditionCode::g => "g",
+        ConditionCode::None => "none",
+    }
+}
+
+/// Negação textual de uma condição (`zf` → `!zf`, `!zf` → `zf`, resto → `!(c)`).
+pub fn negate(c: &str) -> String {
+    let id = |s: &str| !s.is_empty() && s.chars().all(|x| x.is_ascii_alphanumeric() || x == '_');
+    if id(c) {
+        format!("!{c}")
+    } else if let Some(r) = c.strip_prefix('!')
+        && id(r)
+    {
+        r.to_string()
+    } else {
+        format!("!({c})")
+    }
+}
+
+/// Literal sem sinal de largura `w` (sem sufixo em 8/16 bits: comparação em `int` sem `-Wsign-compare`).
+fn ulit(v: u64, w: usize) -> String {
+    let body = if v < 10 { format!("{v}") } else { format!("0x{v:x}") };
+    match w {
+        1 | 2 => body,
+        4 => format!("{body}u"),
+        _ => format!("{body}ull"),
+    }
+}
+
+/// Literal com sinal do imediato `v` (já truncado a `w` bytes).
+fn slit(v: u64, w: usize) -> String {
+    let bits = w * 8;
+    let sv: i64 = if bits == 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) };
+    if (i32::MIN as i64..=i32::MAX as i64).contains(&sv) && sv != i32::MIN as i64 {
+        format!("{sv}")
+    } else {
+        format!("static_cast<int{bits}_t>(0x{v:x}ull)")
+    }
+}
+
+/// Condição inteira legível de `cmp`/`test` + `cc` ou `None` (usa o predicado exato `sc::jcc_*`).
+/// `a`/`b`: expressões `uintN_t` dos operandos (do lifter clássico); `imm`: imediato truncado.
+pub fn int_cond(test: bool, cc: ConditionCode, w: usize, a: &str, b: &str, imm: Option<u64>, same: bool) -> Option<(String, String)> {
+    let bits = w * 8;
+    let st = format!("int{bits}_t");
+    let max_u: u64 = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let sx = |x: &str| simplify::cleanup(&format!("static_cast<{st}>({x})"));
+    let bu = imm.map(|v| ulit(v, w)).unwrap_or_else(|| b.to_string());
+    let rel = |l: String, op: &str, r: String, nop: &str| Some((format!("{l} {op} {r}"), format!("{l} {nop} {r}")));
+    if !test {
+        if a == b {
+            return None; // auto-comparação: -Wtautological-compare
+        }
+        let sv = imm.map(|v| if bits == 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) });
+        let (smin, smax) = if bits == 64 { (i64::MIN, i64::MAX) } else { (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1) };
+        let bs = imm.map(|v| slit(v, w)).unwrap_or_else(|| sx(b));
+        return match cc {
+            ConditionCode::e => rel(a.to_string(), "==", bu, "!="),
+            ConditionCode::ne => rel(a.to_string(), "!=", bu, "=="),
+            ConditionCode::b if imm != Some(0) => rel(a.to_string(), "<", bu, ">="),
+            ConditionCode::ae if imm != Some(0) => rel(a.to_string(), ">=", bu, "<"),
+            ConditionCode::be if imm != Some(max_u) => rel(a.to_string(), "<=", bu, ">"),
+            ConditionCode::a if imm != Some(max_u) => rel(a.to_string(), ">", bu, "<="),
+            ConditionCode::l if sv != Some(smin) => rel(sx(a), "<", bs, ">="),
+            ConditionCode::ge if sv != Some(smin) => rel(sx(a), ">=", bs, "<"),
+            ConditionCode::le if sv != Some(smax) => rel(sx(a), "<=", bs, ">"),
+            ConditionCode::g if sv != Some(smax) => rel(sx(a), ">", bs, "<="),
+            ConditionCode::s if imm == Some(0) => rel(sx(a), "<", "0".into(), ">="),
+            ConditionCode::ns if imm == Some(0) => rel(sx(a), ">=", "0".into(), "<"),
+            ConditionCode::s => rel(format!("static_cast<{st}>({a} - {b})"), "<", "0".into(), ">="),
+            ConditionCode::ns => rel(format!("static_cast<{st}>({a} - {b})"), ">=", "0".into(), "<"),
+            _ => None,
+        };
+    }
+    let r = if same { a.to_string() } else { format!("({a} & {bu})") };
+    match cc {
+        ConditionCode::e | ConditionCode::be => rel(r, "==", "0".into(), "!="),
+        ConditionCode::ne | ConditionCode::a => rel(r, "!=", "0".into(), "=="),
+        ConditionCode::s | ConditionCode::l => rel(sx(&r), "<", "0".into(), ">="),
+        ConditionCode::ns | ConditionCode::ge => rel(sx(&r), ">=", "0".into(), "<"),
+        ConditionCode::le => rel(sx(&r), "<=", "0".into(), ">"),
+        ConditionCode::g => rel(sx(&r), ">", "0".into(), "<="),
+        _ => None,
+    }
+}
+
+/// Texto seguro em comentário `//` (ASCII, sem `\`, sem `sc_fn_`), truncado.
+fn comment(s: &str) -> String {
+    let mut c = annotate::clean(s);
+    if c.len() > 140 {
+        c.truncate(137);
+        c.push_str("...");
+    }
+    c
+}
+
+/// Substitui `ea` (declarado em `cx.out` como `const uint64_t ea = E;`) dentro de `x`.
+fn subst_ea(out: &[String], x: &str) -> Option<String> {
+    let mut e = None;
+    for l in out {
+        if let Some(r) = l.strip_prefix("const uint64_t ea = ").and_then(|r| r.strip_suffix(';')) {
+            e = Some(r.to_string());
+        } else {
+            return None;
+        }
+    }
+    Some(match e {
+        Some(e) => simplify::replace_ident(x, "ea", &e),
+        None => x.to_string(),
+    })
+}
+
+/// Linha que declara variável (precisa de escopo próprio: `goto`/`case` não podem pulá-la).
+fn is_decl(l: &str) -> bool {
+    const TYPES: &[&str] = &[
+        "const", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "bool", "float", "double",
+        "ScXmm", "unsigned", "auto", "alignas", "static", "ScJmpEntry",
+    ];
+    let w = l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+    TYPES.contains(&w) || simplify::parse_def(l).is_some()
+}
+
+impl<'a> TEm<'a> {
+    fn relax(&self) -> (bool, bool) {
+        let o = &self.em.opts;
+        (o.stack_relax && self.em.safety.relax_rsp(), o.stack_relax && self.em.safety.relax_rbp())
+    }
+
+    fn cx(&self, ins: &'a Instruction, emit: u8) -> InsnCx<'a> {
+        let (rsp, rbp) = self.relax();
+        let mut cx = InsnCx::new(self.prog, ins, emit, rsp, rbp);
+        cx.ea_override = self.field_override(ins);
+        cx
+    }
+
+    fn this_bits(&self, a: u64) -> u32 {
+        self.selfi.as_ref().and_then(|s| s.this_at.get(&a).copied()).unwrap_or(0)
+    }
+
+    /// Endereço `self + off::campo` quando a base do operando de memória é o `this` provado.
+    fn field_override(&self, ins: &Instruction) -> Option<String> {
+        let si = self.selfi.as_ref()?;
+        if !(0..ins.op_count()).any(|k| ins.op_kind(k) == OpKind::Memory) {
+            return None;
+        }
+        if ins.is_ip_rel_memory_operand() || ins.memory_index() != Register::None || matches!(ins.memory_segment(), Register::FS | Register::GS) {
+            return None;
+        }
+        let base = ins.memory_base();
+        if base == Register::None || base.size() != 8 || base == Register::RSP {
+            return None;
+        }
+        if base == Register::RBP && self.relax().1 {
+            return None;
+        }
+        if annotate::reg_bit(base) & si.this_at.get(&ins.ip()).copied().unwrap_or(0) == 0 {
+            return None;
+        }
+        let disp = ins.memory_displacement64();
+        if disp > 0xFFFF_FFFF {
+            return None;
+        }
+        Some(match self.tcx.fields.get(si.class).and_then(|m| m.get(&(disp as i64))) {
+            Some(n) => format!("self + off::{n}"),
+            None if disp == 0 => "self".into(),
+            None => format!("self + 0x{disp:x}ull"),
+        })
+    }
+
+    /// `cmp`/`test`/`ucomis*` em `p` dobrável no `jcc` (cc) seguinte: (verdadeira, negada).
+    fn fold_cond(&mut self, p: u64, cc: ConditionCode) -> Option<(String, String)> {
+        let ins = self.cfg.insns.get(&p)?;
+        let m = ins.mnemonic();
+        match m {
+            Mnemonic::Cmp | Mnemonic::Test => {
+                let mut cx = self.cx(ins, 0);
+                let w = cx.width(0);
+                if !(w == 1 || w == 2 || w == 4 || w == 8) || ins.op_count() != 2 {
+                    return None;
+                }
+                let a = cx.rd(0, w).ok()?;
+                let b = cx.rd(1, w).ok()?;
+                let a = simplify::cleanup(&simplify::field_sugar(&subst_ea(&cx.out, &a)?).0);
+                let b = simplify::cleanup(&simplify::field_sugar(&subst_ea(&cx.out, &b)?).0);
+                let imm = match ins.op_kind(1) {
+                    OpKind::Register | OpKind::Memory => None,
+                    _ => Some(if w == 8 { ins.immediate(1) } else { ins.immediate(1) & ((1u64 << (w * 8)) - 1) }),
+                };
+                let same = ins.op_kind(0) == OpKind::Register && ins.op_kind(1) == OpKind::Register && ins.op0_register() == ins.op1_register();
+                if let Some(r) = int_cond(m == Mnemonic::Test, cc, w, &a, &b, imm, same) {
+                    self.st.folded_int += 1;
+                    return Some(r);
+                }
+                // predicado exato sobre as flags calculadas como no clássico
+                let n = w * 8;
+                let t = cty(w);
+                let fl = if m == Mnemonic::Test {
+                    format!("sc_flags_logic{n}(static_cast<{t}>({a} & {b}))")
+                } else {
+                    format!("sc_flags_sub{n}({a}, {b})")
+                };
+                self.st.folded_int += 1;
+                let e = format!("sc::jcc_{}({fl})", cc_name(cc));
+                Some((e.clone(), format!("!{e}")))
+            }
+            Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Ucomisd | Mnemonic::Comisd => {
+                let mut cx = self.cx(ins, liveness::ALL);
+                lemit::emit_data(&mut cx).ok()?;
+                let mut fl = None;
+                let mut pre = Vec::new();
+                for l in &cx.out {
+                    if let Some(r) = l.strip_prefix("const uint64_t fl = ").and_then(|r| r.strip_suffix(';')) {
+                        fl = Some(r.to_string());
+                    } else if fl.is_none() {
+                        pre.push(l.clone());
+                    }
+                }
+                let fl = simplify::cleanup(&simplify::field_sugar(&subst_ea(&pre, &fl?)?).0);
+                self.st.folded_fp += 1;
+                let e = format!("sc::jcc_{}({fl})", cc_name(cc));
+                Some((e.clone(), format!("!{e}")))
+            }
+            _ => None,
+        }
+    }
+
+    fn dest_tgt(&mut self, d: Dest, idx: &BTreeMap<u64, usize>) -> Result<Tgt> {
+        Ok(match d {
+            Dest::Local(t) => match idx.get(&t) {
+                Some(b) => Tgt::Block(*b),
+                None => bail!("alvo local {t:#x} não é início de bloco"),
+            },
+            _ => {
+                let mut v = Vec::new();
+                self.em.tail_to(d, &mut v)?;
+                let v = v.into_iter().map(|l| self.name_tail(l)).collect();
+                Tgt::Exit(v)
+            }
+        })
+    }
+
+    /// Nome do chamado em `[[clang::musttail]] return sc_fn_X(ctx);`.
+    fn name_tail(&self, l: String) -> String {
+        if let Some(r) = l.strip_prefix("[[clang::musttail]] return sc_fn_")
+            && let Some(h) = r.strip_suffix("(ctx);")
+            && let Ok(f) = u64::from_str_radix(h, 16)
+        {
+            return format!("{l} // {}", self.callee_name(f));
+        }
+        l
+    }
+
+    fn callee_name(&self, f: u64) -> String {
+        let s = self.tcx.ann.as_ref().and_then(|a| a.sigs.get(&f)).map(|s| s.as_str()).unwrap_or_else(|| self.prog.func_name(f));
+        if s.is_empty() { format!("0x{f:x}") } else { comment(s) }
+    }
+
+    fn vcall_comment(&self, a: u64, disp: u64) -> String {
+        match self.tcx.ann.as_ref().and_then(|x| x.vcalls.get(&a)) {
+            Some(v) => match &v.resolved_sig {
+                Some(s) => comment(s),
+                None if !v.candidates.is_empty() => {
+                    let mut c: Vec<&str> = Vec::new();
+                    for x in &v.candidates {
+                        if !c.contains(&x.as_str()) {
+                            c.push(x);
+                        }
+                        if c.len() == 2 {
+                            break;
+                        }
+                    }
+                    let n = v.cand_count.max(v.candidates.len());
+                    comment(&format!("slot {}: {}{}", v.slot, c.join(" | "), if n > c.len() { format!(" (+{})", n - c.len()) } else { String::new() }))
+                }
+                None => format!("slot {}", v.slot),
+            },
+            None => format!("slot +0x{disp:x}"),
+        }
+    }
+
+    /// Statements de uma instrução de dados (não desvio, não call).
+    fn data_stmts(&mut self, a: u64) -> Result<Vec<String>> {
+        if self.folded.contains(&a) {
+            if self.pending.is_some() {
+                return Ok(vec![]);
+            }
+        }
+        let ins = &self.cfg.insns[&a];
+        let flags = self.em.emit_flags(a);
+        let m = ins.mnemonic();
+        // xor/sub r, r (mesmo registrador, 32/64 bits) com flags mortas: zero
+        if matches!(m, Mnemonic::Xor | Mnemonic::Sub)
+            && flags == 0
+            && ins.op_count() == 2
+            && ins.op_kind(0) == OpKind::Register
+            && ins.op_kind(1) == OpKind::Register
+            && ins.op0_register() == ins.op1_register()
+            && matches!(ins.op0_register().size(), 4 | 8)
+            && let Some(f) = InsnCx::gpr_field(ins.op0_register())
+        {
+            return Ok(vec![format!("ctx->{f} = 0;")]);
+        }
+        // mov r64, r64 com a fonte provadamente `this`
+        if m == Mnemonic::Mov
+            && ins.op_count() == 2
+            && ins.op_kind(0) == OpKind::Register
+            && ins.op_kind(1) == OpKind::Register
+            && ins.op0_register().size() == 8
+            && ins.op1_register().size() == 8
+            && annotate::reg_bit(ins.op1_register()) & self.this_bits(a) != 0
+            && let Some(f) = InsnCx::gpr_field(ins.op0_register())
+        {
+            return Ok(vec![format!("ctx->{f} = self;")]);
+        }
+        let mut cx = self.cx(ins, flags);
+        if let Some(&(site, idx)) = self.em.jt_capture.get(&a) {
+            cx.line(format!("jt_idx_{site:x} = ctx->{};", InsnCx::gpr_field(idx).unwrap()));
+        }
+        lemit::emit_data(&mut cx)?;
+        self.em.flags_used |= cx.flags_read | cx.flags_written;
+        let mut v = Vec::new();
+        for l in simplify::simplify(&cx.out) {
+            let (l, g, s) = simplify::field_sugar(&l);
+            self.st.field_get += g;
+            self.st.field_set += s;
+            v.push(l);
+        }
+        let needs_block = v.iter().any(|l| is_decl(l) || l.contains('{') || l.contains('}') || l.starts_with('#'));
+        if needs_block {
+            self.st.insn_blocks += 1;
+            let mut o = vec![format!("{{ // 0x{a:x} {}", lemit::sanitize(&format_insn(ins)))];
+            o.extend(v.into_iter().map(|l| format!("    {l}")));
+            o.push("}".into());
+            return Ok(o);
+        }
+        Ok(v)
+    }
+
+    fn push_variant(&self) -> &'static str {
+        if self.relax().0 { "" } else { "_tso" }
+    }
+
+    /// Statements de um `call` (direto, import, indireto/vcall), com `try`/`catch` D7.
+    fn call_stmts(&mut self, a: u64) -> Result<Vec<String>> {
+        let ins = &self.cfg.insns[&a];
+        let flow = self.cfg.flow[&a].clone();
+        let ret = self.prog.image_offset(ins.next_ip());
+        let sfx = self.push_variant();
+        let mut body: Vec<String> = Vec::new();
+        let returns;
+        match flow {
+            Flow::Call { target, returns: r } => {
+                returns = r;
+                let sym = match target {
+                    Dest::Stub(s) => self.prog.stub_import_symbol(s),
+                    _ => None,
+                };
+                if sym.is_some_and(|n| SETJMP_IMPORTS.contains(&n)) {
+                    bail!("setjmp (D6)");
+                }
+                if sym.is_some_and(|n| LONGJMP_IMPORTS.contains(&n)) {
+                    self.em.longjmp_sites += 1;
+                    return Ok(vec![lemit::longjmp_line()]);
+                }
+                match target {
+                    Dest::Func(f) => {
+                        self.em.callees.insert(f);
+                        self.st.calls_direct += 1;
+                        body.push(format!("sc::call{sfx}(ctx, {}, 0x{ret:x}ull); // {}", fn_symbol(f), self.callee_name(f)));
+                    }
+                    Dest::Stub(s) => match self.em.stub_target(s)? {
+                        StubCall::Func(f) => {
+                            self.em.callees.insert(f);
+                            self.st.calls_direct += 1;
+                            body.push(format!("sc::call{sfx}(ctx, {}, 0x{ret:x}ull); // {}", fn_symbol(f), self.callee_name(f)));
+                        }
+                        StubCall::Addr(e) => {
+                            self.st.calls_indirect += 1;
+                            match e.strip_suffix(" */").and_then(|x| x.split_once(" /* ")) {
+                                Some((img, symb)) if img.starts_with("sc_img(") => {
+                                    body.push(format!("sc::icall{sfx}(ctx, {img}, 0x{ret:x}ull); // {symb}"));
+                                }
+                                _ => {
+                                    // slot lido em tempo de execução: mesma ordem do clássico (push, depois carga)
+                                    let st = if sfx.is_empty() { "_stack" } else { "" };
+                                    body.push(format!("sc_push64{st}(ctx, sc_img(ctx, 0x{ret:x}ull));"));
+                                    body.push(format!("sc_dispatch(ctx, {e});"));
+                                }
+                            }
+                        }
+                    },
+                    Dest::Local(_) => bail!("call local"),
+                }
+            }
+            Flow::CallIndirect => {
+                if lemit::slot_import(self.prog, ins).is_some_and(|n| LONGJMP_IMPORTS.contains(&n)) {
+                    self.em.longjmp_sites += 1;
+                    return Ok(vec![lemit::longjmp_line()]);
+                }
+                if lemit::slot_import(self.prog, ins).is_some_and(|n| SETJMP_IMPORTS.contains(&n)) {
+                    bail!("call [slot de setjmp] (D6)");
+                }
+                let mut cx = self.cx(ins, 0);
+                let ovr = cx.ea_override.is_some();
+                let t = self.em.indirect_target(&mut cx)?;
+                let Some(t) = subst_ea(&cx.out, &t) else { bail!("alvo indireto com temporários") };
+                let (t, g, _) = simplify::field_sugar(&simplify::cleanup(&t));
+                self.st.field_get += g;
+                let mut pre = Vec::new();
+                if self.em.opts.trace_vcall
+                    && let Some(l) = lemit::trace_vcall_line(self.prog, ins)
+                {
+                    self.em.vcall_traces += 1;
+                    pre.push("#ifdef SC_TRACE_VCALL".to_string());
+                    pre.push(l);
+                    pre.push("#endif".to_string());
+                }
+                let base = ins.memory_base();
+                let vcall_form = ins.op_kind(0) == OpKind::Memory
+                    && !ins.is_ip_rel_memory_operand()
+                    && !ovr
+                    && !cx.mem_is_stack()
+                    && ins.memory_index() == Register::None
+                    && base != Register::None
+                    && base.size() == 8
+                    && base != Register::RSP
+                    && !matches!(ins.memory_segment(), Register::FS | Register::GS);
+                if let Some((img, symb)) = t.strip_suffix(" */").and_then(|x| x.split_once(" /* "))
+                    && img.starts_with("sc_img(")
+                {
+                    self.st.calls_indirect += 1;
+                    body.push(format!("sc::icall{sfx}(ctx, {img}, 0x{ret:x}ull); // {symb}"));
+                } else if vcall_form {
+                    let disp = ins.memory_displacement64();
+                    let f = InsnCx::gpr_field(base).unwrap();
+                    self.st.calls_vcall += 1;
+                    body.push(format!("sc::vcall{sfx}(ctx, ctx->{f}, 0x{disp:x}ull, 0x{ret:x}ull); // {}", self.vcall_comment(a, disp)));
+                } else {
+                    self.st.calls_indirect += 1;
+                    body.push(format!("sc::icall{sfx}(ctx, {t}, 0x{ret:x}ull);"));
+                }
+                let mut v = pre;
+                v.extend(self.em.wrap_eh(a, body));
+                return Ok(v);
+            }
+            _ => bail!("call_stmts em instrução que não é call"),
+        }
+        let mut v = self.em.wrap_eh(a, body);
+        if !returns {
+            v.push(format!("sc_trap_noreturn(ctx, 0x{a:x}ull);"));
+        }
+        Ok(v)
+    }
+
+    fn insn_stmts(&mut self, a: u64) -> Result<Vec<String>> {
+        match self.cfg.flow[&a] {
+            Flow::Call { .. } | Flow::CallIndirect => self.call_stmts(a),
+            _ => self.data_stmts(a),
+        }
+    }
+
+    /// Dobramentos: `cmp`/`test`/`ucomis*` imediatamente antes do `jcc` que termina o bloco,
+    /// com as flags mortas depois do salto e alvos distintos.
+    fn compute_folds(&mut self) {
+        for b in &self.cfg.blocks {
+            let n = b.insns.len();
+            if n < 2 {
+                continue;
+            }
+            let last = b.insns[n - 1];
+            let Flow::Jcc { target, .. } = self.cfg.flow[&last] else { continue };
+            if self.cfg.fall.get(&last) == Some(&target) {
+                continue;
+            }
+            let p = b.insns[n - 2];
+            if self.cfg.flow[&p] != Flow::Next || self.em.jt_capture.contains_key(&p) {
+                continue;
+            }
+            let ins = &self.cfg.insns[&p];
+            if ins.has_lock_prefix() || !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Ucomisd | Mnemonic::Comisd) {
+                continue;
+            }
+            let live_after = self.em.live.live_out.get(&last).copied().unwrap_or(liveness::ALL);
+            if live_after & liveness::insn_flags(ins).modified != 0 {
+                continue;
+            }
+            self.folded.insert(p);
+        }
+    }
+
+    fn build_graph(&mut self) -> Result<Graph> {
+        let cfg = self.cfg;
+        let idx: BTreeMap<u64, usize> = cfg.blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+        let mut blocks = Vec::with_capacity(cfg.blocks.len());
+        for b in &cfg.blocks {
+            let mut stmts = Vec::new();
+            let mut exit = Vec::new();
+            let mut eh_succs = Vec::new();
+            let mut has_call = false;
+            let n = b.insns.len();
+            let mut term = Term::Exit;
+            self.pending = None;
+            for (k, &a) in b.insns.iter().enumerate() {
+                let flow = cfg.flow[&a].clone();
+                if matches!(flow, Flow::Call { .. } | Flow::CallIndirect) {
+                    has_call = true;
+                    if let Some(e) = cfg.eh_calls.get(&a) {
+                        match idx.get(&e.landing_pad) {
+                            Some(&lp) => eh_succs.push(lp),
+                            None => bail!("landing pad {:#x} fora dos blocos", e.landing_pad),
+                        }
+                    }
+                }
+                // cmp/test dobrado: condição calculada aqui, instrução omitida
+                if self.folded.contains(&a)
+                    && let Some(&next) = b.insns.get(k + 1)
+                    && let Flow::Jcc { cc, .. } = cfg.flow[&next]
+                {
+                    self.pending = self.fold_cond(a, cc);
+                    if self.pending.is_none() {
+                        self.folded.remove(&a);
+                    }
+                }
+                let last = k + 1 == n;
+                if !last {
+                    let s = self.insn_stmts(a)?;
+                    stmts.extend(s);
+                    continue;
+                }
+                let ins = &cfg.insns[&a];
+                term = match flow {
+                    Flow::Jcc { cc, target } => {
+                        let (t, f) = match self.pending.take() {
+                            Some(x) => x,
+                            None => {
+                                let mut cx = InsnCx::new(self.prog, ins, 0, false, false);
+                                let c = cx.cond(cc)?;
+                                self.em.flags_used |= cx.flags_read;
+                                let nf = negate(&c);
+                                (c, nf)
+                            }
+                        };
+                        let taken = self.dest_tgt(target, &idx)?;
+                        let Some(&fd) = cfg.fall.get(&a) else { bail!("jcc sem queda em {a:#x}") };
+                        let fall = self.dest_tgt(fd, &idx)?;
+                        Term::Cond { t, f, taken, fall }
+                    }
+                    Flow::Jmp { target } => Term::Goto(self.dest_tgt(target, &idx)?),
+                    Flow::Switch => self.switch_term(a, &idx)?,
+                    Flow::Ret => {
+                        let extra = if ins.op_count() == 1 { ins.immediate(0) as u16 as u64 } else { 0 };
+                        exit.push(if extra == 0 { "return sc::ret(ctx);".to_string() } else { format!("return sc::ret(ctx, {});", 8 + extra) });
+                        Term::Exit
+                    }
+                    Flow::JmpIndirect => {
+                        if lemit::slot_import(self.prog, ins).is_some_and(|n| LONGJMP_IMPORTS.contains(&n)) {
+                            self.em.longjmp_sites += 1;
+                            exit.push(lemit::longjmp_line());
+                        } else {
+                            let mut cx = self.cx(ins, 0);
+                            let t = self.em.indirect_target(&mut cx)?;
+                            let Some(t) = subst_ea(&cx.out, &t) else { bail!("alvo de tail call indireta com temporários") };
+                            let (t, g, _) = simplify::field_sugar(&simplify::cleanup(&t));
+                            self.st.field_get += g;
+                            exit.push(format!("[[clang::musttail]] return sc_dispatch_resolve(ctx, {t})(ctx);"));
+                        }
+                        Term::Exit
+                    }
+                    Flow::Trap => {
+                        match ins.mnemonic() {
+                            Mnemonic::Ud2 => exit.push(format!("sc_trap_ud2(ctx, 0x{a:x}ull);")),
+                            Mnemonic::Int3 => exit.push(format!("sc_trap_int3(ctx, 0x{a:x}ull);")),
+                            _ => bail!("armadilha não suportada em {a:#x}"),
+                        }
+                        Term::Exit
+                    }
+                    Flow::Next | Flow::Call { .. } | Flow::CallIndirect => {
+                        stmts.extend(self.insn_stmts(a)?);
+                        // mesma queda do clássico (que a escreve depois da instrução, se houver)
+                        match cfg.fall.get(&a) {
+                            Some(&d) => Term::Goto(self.dest_tgt(d, &idx)?),
+                            None => Term::Exit,
+                        }
+                    }
+                };
+            }
+            // Bloco de saída nunca continua no texto estruturado: a última linha precisa sair da
+            // função (return / musttail / [[noreturn]]); senão o clássico cairia no bloco seguinte.
+            if matches!(term, Term::Exit) {
+                let last = exit.last().or(stmts.last()).map(|l| l.trim_start()).unwrap_or("");
+                let ok = ["return", "[[clang::musttail]] return ", "sc_trap_", "sc_longjmp_exec("].iter().any(|p| last.starts_with(p));
+                if !ok {
+                    bail!("bloco {:#x} sem saída explícita", b.start);
+                }
+            }
+            blocks.push(BlockInfo { start: b.start, stmts, exit, term, ninsns: n, has_call, eh_succs });
+        }
+        let landing_pads = cfg.landing_pads.iter().filter_map(|lp| idx.get(lp).copied()).collect();
+        Ok(Graph { blocks, entry: idx[&cfg.entry], landing_pads })
+    }
+
+    fn switch_term(&mut self, a: u64, idx: &BTreeMap<u64, usize>) -> Result<Term> {
+        let jt = &self.prog.jump_tables[&a];
+        let dests = self.cfg.switches[&a].clone();
+        let mut prelude = Vec::new();
+        let (sel, cases): (String, Vec<(u64, Dest)>) = match self.em.jt_sel.get(&a).copied().flatten() {
+            Some(JtSelector::Reg(r)) => (format!("ctx->{}", InsnCx::gpr_field(r).unwrap()), dests.iter().enumerate().map(|(i, d)| (i as u64, *d)).collect()),
+            Some(JtSelector::Captured { .. }) => (format!("jt_idx_{a:x}"), dests.iter().enumerate().map(|(i, d)| (i as u64, *d)).collect()),
+            None => {
+                let ins = &self.cfg.insns[&a];
+                let mut cx = self.cx(ins, 0);
+                let t = cx.rd(0, 8)?;
+                let Some(t) = subst_ea(&cx.out, &t) else { bail!("jump table com temporários") };
+                self.jt_tgt.insert(a);
+                prelude.push(format!("jt_tgt_{a:x} = {t} - static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->image_base_host));"));
+                let mut seen = BTreeMap::new();
+                for (&t, d) in jt.targets.iter().zip(&dests) {
+                    seen.entry(self.prog.image_offset(t)).or_insert(*d);
+                }
+                (format!("jt_tgt_{a:x}"), seen.into_iter().collect())
+            }
+        };
+        let mut cs = Vec::with_capacity(cases.len());
+        for (k, d) in cases {
+            cs.push((k, self.dest_tgt(d, idx)?));
+        }
+        let default = format!("sc_trap_invalid_switch(ctx, 0x{a:x}ull, {sel});");
+        Ok(Term::Switch { prelude, sel, cases: cs, default })
+    }
+}
+
+fn typed_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions, tcx: &TypedCtx) -> Result<(LiftedFn, TypedStats, Offsets)> {
+    let (em, has_setjmp) = lemit::setup_emitter(prog, cfg, opts)?;
+    if has_setjmp {
+        bail!("setjmp (D6)");
+    }
+    let mut t = TEm { em, prog, cfg, tcx, selfi: None, folded: BTreeSet::new(), pending: None, jt_tgt: BTreeSet::new(), st: TypedStats::default() };
+    if let Some(ann) = &tcx.ann
+        && let Some(m) = ann.methods.get(&cfg.entry)
+        && (m.kind == "certain" || m.kind == "inferred")
+        && m.class < tcx.fields.len()
+    {
+        let reg = if m.sret { Register::RSI } else { Register::RDI };
+        t.selfi = Some(SelfInfo { class: m.class, reg, this_at: annotate::this_regs(cfg, reg) });
+    }
+    t.compute_folds();
+    let graph = t.build_graph()?;
+    let ast = structure::structure(&graph)?;
+    let label = |b: usize| format!("L_{:x}", graph.blocks[b].start);
+    let (lines, sst) = structure::Renderer::new(&graph, &label).render(&ast);
+    t.st.st = sst;
+    let mut body = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+    for l in &lines {
+        body.push_str(l);
+        body.push('\n');
+    }
+
+    // Declarações extras: alvos de jump table, offsets e `self` (só se usados).
+    let mut extra = Vec::new();
+    for s in &t.jt_tgt {
+        extra.push(format!("uint64_t jt_tgt_{s:x} = 0; // alvo (offset de imagem) da jump table em 0x{s:x}"));
+    }
+    let toks = simplify::tokenize(&body);
+    let uses_self = toks.iter().any(|k| matches!(k, simplify::Tok::Ident(n) if n == "self"));
+    let mut offsets = Offsets::new();
+    if let Some(si) = &t.selfi {
+        let ann = tcx.ann.as_ref().unwrap();
+        let class = &ann.classes[si.class];
+        let names: BTreeMap<&str, i64> = tcx.fields[si.class].iter().map(|(o, n)| (n.as_str(), *o)).collect();
+        let mut used: BTreeMap<String, i64> = BTreeMap::new();
+        for k in &toks {
+            if let simplify::Tok::Ident(n) = k
+                && let Some(f) = n.strip_prefix("off::")
+            {
+                let Some(&o) = names.get(f) else { bail!("off::{f} sem campo") };
+                used.insert(f.to_string(), o);
+                if !f.starts_with("m_0x") {
+                    t.st.field_off_named += 1;
+                } else {
+                    t.st.field_off_m0x += 1;
+                }
+            }
+        }
+        if !used.is_empty() {
+            let ns = tcx.ns[si.class].clone();
+            extra.push(format!("namespace off = sc_off::{ns};"));
+            offsets.insert(ns, (class.name.clone(), used));
+        }
+        if uses_self {
+            t.st.self_fns = 1;
+            let f = InsnCx::gpr_field(si.reg).unwrap();
+            extra.push(format!("const uint64_t self = ctx->{f}; // this: {}*", comment(&class.name)));
+        }
+    } else if uses_self {
+        bail!("self sem this provado");
+    }
+    let (code, entry_live) = lemit::render_fn(&t.em, false, &extra, &body)?;
+    let s = &t.st;
+    let mut head = String::new();
+    let _ = writeln!(
+        head,
+        "// [5.2] --typed: {} if ({} else, {} early return), {} for, {} while, {} do-while, {} switch, {} goto | {} cmp/test + {} ucomis dobrados | campos: {} get, {} set",
+        s.st.ifs,
+        s.st.elses,
+        s.st.early_returns,
+        s.st.fors,
+        s.st.whiles,
+        s.st.do_whiles,
+        s.st.switches,
+        s.st.gotos,
+        s.folded_int,
+        s.folded_fp,
+        s.field_get,
+        s.field_set
+    );
+    if let Some(sig) = tcx.ann.as_ref().and_then(|a| a.sigs.get(&cfg.entry)) {
+        let _ = writeln!(head, "// [5.1] assinatura: {}", comment(sig));
+    }
+    let code = head + &code;
+    let st = t.st;
+    let lifted = lemit::finish(t.em, code, entry_live);
+    Ok((lifted, st, offsets))
+}
+
+/// Bloco de `namespace sc_off::<ns> { constexpr uint32_t campo = 0x..; }` de um arquivo.
+pub fn render_offsets(o: &mut String, offs: &Offsets) {
+    if offs.is_empty() {
+        return;
+    }
+    o.push_str("// Offsets de campos por classe (classes.json + metadata/renames.toml), so os usados neste arquivo.\n");
+    for (ns, (class, fields)) in offs {
+        let _ = writeln!(o, "namespace sc_off::{ns} {{ // {}", comment(class));
+        let mut by_off: Vec<(&i64, &String)> = fields.iter().map(|(n, off)| (off, n)).collect();
+        by_off.sort();
+        for (off, n) in by_off {
+            let _ = writeln!(o, "    constexpr uint32_t {n} = 0x{off:x};");
+        }
+        o.push_str("}\n");
+    }
+    o.push('\n');
+}
+
+/// Chave de agregação de um motivo de fallback (endereços → `#`, truncado).
+pub fn reason_key(why: &str) -> String {
+    let mut o = String::new();
+    let mut it = why.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '0' && it.peek() == Some(&'x') {
+            it.next();
+            while it.peek().is_some_and(|x| x.is_ascii_hexdigit()) {
+                it.next();
+            }
+            o.push('#');
+        } else if c.is_ascii_digit() {
+            while it.peek().is_some_and(|x| x.is_ascii_digit()) {
+                it.next();
+            }
+            o.push('N');
+        } else {
+            o.push(c);
+        }
+    }
+    let o = o.lines().next().unwrap_or("").to_string();
+    o.chars().take(90).collect()
+}
+
+/// Une os offsets de várias funções.
+pub fn merge_offsets(dst: &mut Offsets, src: &Offsets) {
+    for (ns, (class, f)) in src {
+        let e = dst.entry(ns.clone()).or_insert_with(|| (class.clone(), BTreeMap::new()));
+        for (n, o) in f {
+            e.1.insert(n.clone(), *o);
+        }
+    }
+}

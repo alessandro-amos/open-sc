@@ -490,7 +490,7 @@ const INSN_LINE: &str = "    { // 0x";
 
 /// Texto de anotação seguro dentro de comentário: ASCII imprimível, sem `\` (nunca continua
 /// linha) e sem `sc_fn_` (a verificação do `emit` procura usos em linhas de código).
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     let t: String = s.chars().map(|c| if c.is_ascii_graphic() && c != '\\' || c == ' ' { c } else { '?' }).collect();
     t.replace("sc_fn_", "sc_fn?")
 }
@@ -526,7 +526,7 @@ fn field_text(f: &FieldAnn, off: i64, c: &ClassAnn) -> (String, bool) {
     }
 }
 
-fn reg_bit(r: Register) -> u32 {
+pub(crate) fn reg_bit(r: Register) -> u32 {
     match r.full_register() {
         Register::RAX => 1 << 0,
         Register::RCX => 1 << 1,

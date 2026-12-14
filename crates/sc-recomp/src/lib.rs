@@ -15,6 +15,7 @@ pub mod overrides;
 pub mod par;
 pub mod paths;
 pub mod tree;
+pub mod typed;
 pub mod verify;
 
 use anyhow::Result;

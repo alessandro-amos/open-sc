@@ -39,11 +39,14 @@ pub struct InsnCx<'a> {
     /// Flags escritas.
     pub flags_written: Flags,
     ea_declared: bool,
+    /// Modo `--typed` (Fase 5): expressão que substitui o endereço efetivo do operando de memória
+    /// (`self + off::campo`), com o mesmo valor; `None` no emissor clássico.
+    pub ea_override: Option<String>,
 }
 
 impl<'a> InsnCx<'a> {
     pub fn new(prog: &'a Program, ins: &'a Instruction, emit: Flags, relax_rsp: bool, relax_rbp: bool) -> Self {
-        InsnCx { prog, ins, emit, relax_rsp, relax_rbp, out: Vec::new(), flags_read: 0, flags_written: 0, ea_declared: false }
+        InsnCx { prog, ins, emit, relax_rsp, relax_rbp, out: Vec::new(), flags_read: 0, flags_written: 0, ea_declared: false, ea_override: None }
     }
 
     pub fn text(&self) -> String {
@@ -162,6 +165,9 @@ impl<'a> InsnCx<'a> {
         match ins.memory_segment() {
             Register::FS | Register::GS => unsupported!(self, "prefixo de segmento {:?}", ins.memory_segment()),
             _ => {}
+        }
+        if let Some(e) = &self.ea_override {
+            return Ok(e.clone());
         }
         if ins.is_ip_rel_memory_operand() {
             let t = ins.ip_rel_memory_address();

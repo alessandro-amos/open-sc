@@ -11,7 +11,7 @@ fn usage() -> ! {
          \x20 sc-recomp emit [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups out/phase1/fixups.bin]\n\
          \x20                [--overrides overrides.toml] [--out src/recomp] [--jobs N] [--allow-unsupported]\n\
          \x20                [--trace-vcall] [--annotate vcall_annotations.json] [--classes classes.json]\n\
-         \x20                [--renames metadata/renames.toml]\n\
+         \x20                [--renames metadata/renames.toml] [--typed [--typed-range LO:HI]]\n\
          \x20 sc-recomp lift [--bin CAMINHO] [--db out/phase1/symbols.sqlite] [--fixups <db>/fixups.bin]\n\
          \x20                [--overrides overrides.toml] --addrs 0x...,0x... [--transitive] [--all-flags]\n\
          \x20                [--table NOME] [--no-stack-relax] [--allow-unsupported] --out ARQUIVO.cpp|DIR\n\
@@ -142,6 +142,8 @@ fn emit_cmd(args: &[String]) -> Result<()> {
     let mut ann_vcalls: Option<PathBuf> = None;
     let mut ann_classes: Option<PathBuf> = None;
     let mut ann_renames: Option<PathBuf> = None;
+    let mut typed = false;
+    let mut typed_range: Option<(u64, u64)> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if c.take(a, &mut it) {
@@ -161,6 +163,13 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             "--annotate" => ann_vcalls = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--classes" => ann_classes = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "--renames" => ann_renames = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--typed" => typed = true,
+            "--typed-range" => {
+                let v = it.next().unwrap_or_else(|| usage());
+                let p = |x: &str| u64::from_str_radix(x.trim_start_matches("0x"), 16).with_context(|| format!("--typed-range {v}"));
+                let Some((lo, hi)) = v.split_once(':') else { bail!("--typed-range LO:HI (hex)") };
+                typed_range = Some((p(lo)?, p(hi)?));
+            }
             "-h" | "--help" => usage(),
             _ => bail!("argumento desconhecido: {a}"),
         }
@@ -186,6 +195,12 @@ fn emit_cmd(args: &[String]) -> Result<()> {
             t0.elapsed().as_secs_f64()
         );
         opts.annotate = Some(std::sync::Arc::new(a));
+    }
+    if typed_range.is_some() && !typed {
+        bail!("--typed-range exige --typed");
+    }
+    if typed {
+        opts.typed = Some(std::sync::Arc::new(sc_recomp::typed::TypedCtx::new(opts.annotate.clone(), typed_range)));
     }
     let fx = c.fixups.clone().unwrap_or_else(|| lift::default_fixups(&c.db));
     let o = sc_recomp::emit_tree(&c.bin, &c.db, &fx, &ov, &out, &opts)?;
@@ -226,6 +241,23 @@ fn emit_cmd(args: &[String]) -> Result<()> {
         o.write.as_secs_f64(),
         opts.jobs
     );
+    if opts.typed.is_some() {
+        let t = &s.typed;
+        let st = &t.st;
+        println!(
+            "Fase 5.2 --typed: {} estruturadas, {} fallback clássico | if {} (else {}, early return {}) | for {} while {} do-while {} | switch {} | goto {} (clássico nas mesmas funções: {}) | break {} continue {} | blocos de saída duplicados {}",
+            t.typed, t.fallback, st.ifs, st.elses, st.early_returns, st.fors, st.whiles, st.do_whiles, st.switches, st.gotos, t.classic_gotos, st.breaks, st.continues, st.inlined_exits
+        );
+        println!(
+            "  dobrados: {} cmp/test + {} ucomis/comis | campos: {} field_get, {} field_set ({} constantes nomeadas, {} m_0x..) em {} funções com self | chamadas: {} diretas, {} vcall, {} indiretas/import | {} instruções em bloco {{}} | linhas {} → {}",
+            t.folded_int, t.folded_fp, t.field_get, t.field_set, t.field_off_named, t.field_off_m0x, t.self_fns, t.calls_direct, t.calls_vcall, t.calls_indirect, t.insn_blocks, t.classic_lines, t.typed_lines
+        );
+        let mut fb: Vec<_> = s.typed_fallback.iter().collect();
+        fb.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+        for (k, (n, ex)) in fb {
+            println!("  fallback {n:>6} × {k} (ex.: {ex:#x})");
+        }
+    }
     if opts.annotate.is_some() {
         let a = &s.ann;
         println!(

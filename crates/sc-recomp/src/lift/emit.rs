@@ -96,9 +96,9 @@ pub const SETJMP_IMPORTS: &[&str] = &["_setjmp", "__setjmp", "_sigsetjmp"];
 pub const LONGJMP_IMPORTS: &[&str] = &["_longjmp", "__longjmp", "_siglongjmp"];
 
 /// Registradores do snapshot de exceção (D7), na ordem de `sc_eh_*`.
-const EH_REGS: [&str; 7] = ["rsp", "rbp", "rbx", "r12", "r13", "r14", "r15"];
+pub(crate) const EH_REGS: [&str; 7] = ["rsp", "rbp", "rbx", "r12", "r13", "r14", "r15"];
 
-fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
 }
 
@@ -110,7 +110,7 @@ fn flags_load_lines() -> Vec<String> {
 }
 
 /// Emite a semântica de dados (sem desvio) de uma instrução; `Ok(false)` = não suportada.
-fn emit_data(cx: &mut InsnCx) -> Result<()> {
+pub(crate) fn emit_data(cx: &mut InsnCx) -> Result<()> {
     if ops_int::emit(cx)? {
         return Ok(());
     }
@@ -204,32 +204,32 @@ pub fn jump_table_selector(cfg: &FuncCfg, site: u64, absolute: bool) -> Option<J
     None
 }
 
-struct FnEmitter<'a> {
-    prog: &'a Program,
-    cfg: &'a FuncCfg,
-    opts: LiftOptions,
-    safety: StackSafety,
-    live: liveness::Liveness,
-    labels: BTreeSet<u64>,
-    callees: BTreeSet<u64>,
-    flags_used: Flags,
-    unsupported: Vec<String>,
+pub(crate) struct FnEmitter<'a> {
+    pub(crate) prog: &'a Program,
+    pub(crate) cfg: &'a FuncCfg,
+    pub(crate) opts: LiftOptions,
+    pub(crate) safety: StackSafety,
+    pub(crate) live: liveness::Liveness,
+    pub(crate) labels: BTreeSet<u64>,
+    pub(crate) callees: BTreeSet<u64>,
+    pub(crate) flags_used: Flags,
+    pub(crate) unsupported: Vec<String>,
     /// site → seletor do switch; carga da tabela → (site, índice) para capturar o índice.
-    jt_sel: BTreeMap<u64, Option<JtSelector>>,
-    jt_capture: BTreeMap<u64, (u64, Register)>,
+    pub(crate) jt_sel: BTreeMap<u64, Option<JtSelector>>,
+    pub(crate) jt_capture: BTreeMap<u64, (u64, Register)>,
     /// LSDA da função (D7) e cadeias de action efetivamente usadas por algum `call` em `try`.
-    eh: Option<&'a FuncEh>,
-    eh_actions: BTreeSet<u64>,
-    eh_wrapped: usize,
+    pub(crate) eh: Option<&'a FuncEh>,
+    pub(crate) eh_actions: BTreeSet<u64>,
+    pub(crate) eh_wrapped: usize,
     /// Sites de `call _setjmp` (D6) e de `longjmp` intrínseco.
-    setjmp_sites: usize,
-    longjmp_sites: usize,
+    pub(crate) setjmp_sites: usize,
+    pub(crate) longjmp_sites: usize,
     /// `call` indiretos com linha de trace de `vptr` (`trace_vcall`).
-    vcall_traces: usize,
+    pub(crate) vcall_traces: usize,
 }
 
 /// Símbolo do import de um slot de `call/jmp [rip+slot]`.
-fn slot_import<'p>(prog: &'p Program, ins: &Instruction) -> Option<&'p str> {
+pub(crate) fn slot_import<'p>(prog: &'p Program, ins: &Instruction) -> Option<&'p str> {
     if ins.op_kind(0) == OpKind::Memory
         && ins.is_ip_rel_memory_operand()
         && let Some(SlotTarget::Import(id)) = prog.slots.get(&ins.ip_rel_memory_address())
@@ -247,7 +247,7 @@ pub fn calls_setjmp(prog: &Program, cfg: &FuncCfg) -> bool {
     })
 }
 
-fn longjmp_line() -> String {
+pub(crate) fn longjmp_line() -> String {
     "sc_longjmp_exec(ctx, ctx->rdi, static_cast<int32_t>(static_cast<uint32_t>(ctx->rsi)));".into()
 }
 
@@ -282,7 +282,7 @@ fn eh_chain_name(func: u64, action: u64) -> String {
 }
 
 impl<'a> FnEmitter<'a> {
-    fn emit_flags(&self, a: u64) -> Flags {
+    pub(crate) fn emit_flags(&self, a: u64) -> Flags {
         if self.opts.emit_all_defined_flags {
             liveness::insn_flags(&self.cfg.insns[&a]).modified
         } else {
@@ -303,7 +303,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     /// Expressão do endereço (host) de um stub resolvido, ou None se for função local.
-    fn stub_target(&self, stub: u64) -> Result<StubCall> {
+    pub(crate) fn stub_target(&self, stub: u64) -> Result<StubCall> {
         let Some(s) = self.prog.stubs.get(&stub) else { bail!("stub {stub:#x} desconhecido") };
         Ok(match s.target {
             Some(SlotTarget::Import(id)) => {
@@ -316,7 +316,7 @@ impl<'a> FnEmitter<'a> {
         })
     }
 
-    fn tail_to(&mut self, d: Dest, out: &mut Vec<String>) -> Result<()> {
+    pub(crate) fn tail_to(&mut self, d: Dest, out: &mut Vec<String>) -> Result<()> {
         match d {
             Dest::Local(t) => {
                 self.labels.insert(t);
@@ -353,7 +353,7 @@ impl<'a> FnEmitter<'a> {
 
     /// Valor de 64 bits do operando 0 de um call/jmp indireto (com resolução estática de slot
     /// de import em `__got`/`__la_symbol_ptr`).
-    fn indirect_target(&mut self, cx: &mut InsnCx) -> Result<String> {
+    pub(crate) fn indirect_target(&mut self, cx: &mut InsnCx) -> Result<String> {
         let ins = cx.ins;
         if ins.op_kind(0) == OpKind::Memory
             && ins.is_ip_rel_memory_operand()
@@ -367,7 +367,7 @@ impl<'a> FnEmitter<'a> {
 
     /// Envolve `body` (push do endereço de retorno + chamada) no `try`/`catch` do call site de
     /// `a`, se houver landing pad (D7).
-    fn wrap_eh(&mut self, a: u64, body: Vec<String>) -> Vec<String> {
+    pub(crate) fn wrap_eh(&mut self, a: u64, body: Vec<String>) -> Vec<String> {
         let Some(e) = self.cfg.eh_calls.get(&a).copied() else { return body };
         self.eh_wrapped += 1;
         self.labels.insert(e.landing_pad);
@@ -645,7 +645,7 @@ impl<'a> FnEmitter<'a> {
     }
 }
 
-enum StubCall {
+pub(crate) enum StubCall {
     Func(u64),
     Addr(String),
 }
@@ -657,6 +657,30 @@ pub fn lift_function(prog: &Program, addr: u64, opts: &LiftOptions) -> Result<Li
 }
 
 pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<LiftedFn> {
+    let (mut em, has_setjmp) = setup_emitter(prog, cfg, opts)?;
+    let mut blocks_code: Vec<(u64, String)> = Vec::new();
+    for (bi, b) in cfg.blocks.iter().enumerate() {
+        let next_block = cfg.blocks.get(bi + 1).map(|x| x.start);
+        let mut s = String::new();
+        for (k, &a) in b.insns.iter().enumerate() {
+            em.emit_insn(a, &mut s, next_block, k + 1 == b.insns.len())?;
+        }
+        blocks_code.push((b.start, s));
+    }
+    let mut body = String::new();
+    for (start, s) in &blocks_code {
+        if em.labels.contains(start) {
+            let _ = writeln!(body, "L_{start:x}:");
+        }
+        body.push_str(s);
+    }
+    let (code, entry_live) = render_fn(&em, has_setjmp, &[], &body)?;
+    Ok(finish(em, code, entry_live))
+}
+
+/// Prepara o emissor da função (D5 pilha segura, D2 liveness, D6 `setjmp`, D4 seletores de
+/// jump table). Devolve também se a função chama `setjmp`.
+pub(crate) fn setup_emitter<'a>(prog: &'a Program, cfg: &'a FuncCfg, opts: &LiftOptions) -> Result<(FnEmitter<'a>, bool)> {
     let addr = cfg.entry;
     let safety = if opts.stack_relax { stack_safety::analyze(cfg) } else { StackSafety::none() };
     let live = if opts.emit_all_defined_flags { liveness::Liveness::default() } else { liveness::analyze(cfg) };
@@ -664,7 +688,7 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
         prog,
         cfg,
         opts: *opts,
-        safety: safety.clone(),
+        safety,
         live,
         labels: BTreeSet::new(),
         callees: BTreeSet::new(),
@@ -704,15 +728,18 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
             em.jt_sel.insert(site, sel);
         }
     }
-    let mut blocks_code: Vec<(u64, String)> = Vec::new();
-    for (bi, b) in cfg.blocks.iter().enumerate() {
-        let next_block = cfg.blocks.get(bi + 1).map(|x| x.start);
-        let mut s = String::new();
-        for (k, &a) in b.insns.iter().enumerate() {
-            em.emit_insn(a, &mut s, next_block, k + 1 == b.insns.len())?;
-        }
-        blocks_code.push((b.start, s));
-    }
+    Ok((em, has_setjmp))
+}
+
+/// Texto completo da função: comentários (nome, D5, D2, D7 + tabelas de action, D6), assinatura,
+/// declarações locais (snapshot D7, índices de jump table, flags) + `extra_decls` (modo `--typed`)
+/// e `body` (rótulos e instruções já formatados). Devolve também as flags vivas na entrada.
+pub(crate) fn render_fn(em: &FnEmitter, has_setjmp: bool, extra_decls: &[String], body: &str) -> Result<(String, Flags)> {
+    let prog = em.prog;
+    let cfg = em.cfg;
+    let opts = &em.opts;
+    let safety = &em.safety;
+    let addr = cfg.entry;
     let entry_live = if opts.emit_all_defined_flags { ALL } else { em.live.entry_live(cfg) };
     let flags_decl = if opts.emit_all_defined_flags { ALL } else { em.flags_used | entry_live };
 
@@ -806,29 +833,33 @@ pub fn lift_cfg(prog: &Program, cfg: &FuncCfg, opts: &LiftOptions) -> Result<Lif
             let _ = writeln!(code, "    [[maybe_unused]] bool {n} = false;");
         }
     }
-    for (start, s) in &blocks_code {
-        if em.labels.contains(start) {
-            let _ = writeln!(code, "L_{start:x}:");
-        }
-        code.push_str(s);
+    for l in extra_decls {
+        let _ = writeln!(code, "    {l}");
     }
+    code.push_str(body);
     code.push_str("}\n");
-    Ok(LiftedFn {
+    Ok((code, entry_live))
+}
+
+/// [`LiftedFn`] a partir do emissor e do texto final.
+pub(crate) fn finish(em: FnEmitter, code: String, entry_live: Flags) -> LiftedFn {
+    let addr = em.cfg.entry;
+    LiftedFn {
         addr,
-        symbol,
-        name,
+        symbol: fn_symbol(addr),
+        name: em.prog.func_name(addr).to_string(),
         code,
         callees: em.callees,
-        insns: cfg.insns.len(),
-        blocks: cfg.blocks.len(),
-        safety,
+        insns: em.cfg.insns.len(),
+        blocks: em.cfg.blocks.len(),
+        safety: em.safety,
         entry_live,
         unsupported: em.unsupported,
         eh_calls: em.eh_wrapped,
         setjmp_sites: em.setjmp_sites,
         longjmp_sites: em.longjmp_sites,
         vcall_traces: em.vcall_traces,
-    })
+    }
 }
 
 /// Levanta uma instrução isolada (modo `emit_all_defined_flags`, sem relaxação de pilha) como
