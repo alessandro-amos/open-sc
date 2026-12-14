@@ -188,12 +188,33 @@ pub fn is_cpp_ident(s: &str) -> bool {
         && !(s.starts_with('_') && s.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase()))
 }
 
-/// `GB::cEcoGameEffect` (componentes identificadores separados por `::`).
+/// `GB::cEcoGameEffect`, `EA::COM::RefCountTemplate<int>` ou `(anonymous namespace)`.
 pub fn is_qualified_name(s: &str) -> bool {
-    !s.is_empty() && s.split("::").all(|p| {
-        static R: OnceLock<Regex> = OnceLock::new();
-        R.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap()).is_match(p)
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t == "(anonymous namespace)" {
+        return true;
+    }
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"^(\(anonymous namespace\)|[A-Za-z_][A-Za-z0-9_]*(<[A-Za-z0-9_:, \t\(\)\*]*>)?)(::([A-Za-z_][A-Za-z0-9_]*(<[A-Za-z0-9_:, \t\(\)\*]*>)?))*$").unwrap()
     })
+    .is_match(t)
+}
+
+/// Nome de função qualificado ou assinatura demangled (`GB::cEcoGameEffect::SetTransforms(...)`).
+pub fn is_function_ref(s: &str) -> bool {
+    let t = s.trim();
+    if t.starts_with("sc_fn_") || is_qualified_name(t) {
+        return true;
+    }
+    if let Some((head, _)) = t.split_once('(') {
+        let h = head.trim();
+        return !h.is_empty() && (is_qualified_name(h) || h.contains("::"));
+    }
+    false
 }
 
 /// Offset canônico `0x<hex minúsculo>`.
@@ -224,11 +245,11 @@ pub fn norm_const_value(s: &str) -> Result<String> {
     Ok(if neg { format!("-0x{v:x}") } else { format!("0x{v:x}") })
 }
 
-/// Tipo C++ simples: nome qualificado com `*`/`&`/`const` opcionais (sem expressões arbitrárias).
+/// Tipo C++ simples: nome qualificado (ou primitivos compostos `unsigned int`, `long long`) com `*`/`&`/`const`.
 pub fn is_simple_type(s: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"^(const\s+)?[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*(\s*<[A-Za-z0-9_:,\s\*]*>)?(\s*const)?(\s*\*(\s*const)?)*\s*&?$").unwrap()
+        Regex::new(r"^(const\s+)?((unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*(\s*<[A-Za-z0-9_:,\s\(\)\*]*>)?(\s*const)?(\s*\*(\s*const)?)*\s*&?$").unwrap()
     })
     .is_match(s.trim())
 }
@@ -305,7 +326,7 @@ pub fn validate(mode: Mode, expected_addr: u64, v: &Value) -> Result<Parsed> {
                 }
             }
             for l in &c.local_renames {
-                if !is_qualified_name(&l.function) && !l.function.starts_with("sc_fn_") {
+                if !is_function_ref(&l.function) {
                     bail!("local_renames: function inválida `{}`", l.function);
                 }
                 if !is_cpp_ident(&l.to) || !is_qualified_name(&l.from) {
@@ -336,6 +357,35 @@ pub fn validate(mode: Mode, expected_addr: u64, v: &Value) -> Result<Parsed> {
             Ok(Parsed::Migrated(m))
         }
     }
+}
+
+/// Salvamento item a item (agregação em massa): a resposta `haiku-commands` passa no esquema
+/// estrutural, mas comandos individuais inválidos são descartados em vez de rejeitar tudo.
+/// Devolve (comandos válidos, nº descartado).
+pub fn salvage_commands(expected_addr: u64, v: &Value) -> Result<(Commands, usize)> {
+    let mut c: Commands = serde_json::from_value(v.clone()).map_err(|e| anyhow!("esquema haiku-commands: {e}"))?;
+    check_addr(&c.addr, expected_addr)?;
+    let before = c.renames.len() + c.const_names.len() + c.field_types.len() + c.local_renames.len();
+    c.renames.retain(|r| is_qualified_name(&r.scope) && is_qualified_name(&r.from) && !r.from.contains("::") && is_cpp_ident(&r.to));
+    c.const_names.retain(|k| norm_const_value(&k.value).is_ok() && is_cpp_ident(&k.name) && (k.scope.is_empty() || is_qualified_name(&k.scope)));
+    c.field_types.retain(|f| is_qualified_name(&f.class) && norm_offset(&f.offset).is_ok() && is_simple_type(&f.ty));
+    c.local_renames.retain(|l| is_function_ref(&l.function) && is_cpp_ident(&l.to) && is_qualified_name(&l.from));
+    let after = c.renames.len() + c.const_names.len() + c.field_types.len() + c.local_renames.len();
+    Ok((c, before - after))
+}
+
+/// Salvamento item a item para `migrate-cpp`: exige o wrapper `sc_fn_<addr>(CpuCtx` no código,
+/// mas descarta `field_names`/`const_names` inválidos em vez de rejeitar a resposta inteira.
+pub fn salvage_migrated(expected_addr: u64, v: &Value) -> Result<(Migrated, usize)> {
+    let mut m: Migrated = serde_json::from_value(v.clone()).map_err(|e| anyhow!("esquema migrate-cpp: {e}"))?;
+    check_addr(&m.addr, expected_addr)?;
+    if !m.cpp_code.contains(&format!("sc_fn_{expected_addr:x}(CpuCtx")) {
+        bail!("cpp_code não define o wrapper sc_fn_{expected_addr:x}");
+    }
+    let before = m.field_names.len() + m.const_names.len();
+    m.field_names.retain(|f| is_qualified_name(&f.class) && is_cpp_ident(&f.name) && norm_offset(&f.offset).is_ok());
+    m.const_names.retain(|k| norm_const_value(&k.value).is_ok() && is_cpp_ident(&k.name));
+    Ok((m.clone(), before - m.field_names.len() - m.const_names.len()))
 }
 
 /// Texto (blocos `text`) de um objeto Message da API, checando `stop_reason`.
@@ -438,5 +488,27 @@ mod tests {
         assert_eq!(message_text(&ok).unwrap(), "{}");
         let trunc = json!({"stop_reason": "max_tokens", "content": [{"type": "text", "text": "{"}]});
         assert!(message_text(&trunc).is_err());
+    }
+
+    #[test]
+    fn salvage_drops_only_bad_items() {
+        let mut v = hc_ok();
+        v["field_types"][0]["type"] = json!("uint8_t[0x38]");
+        assert!(validate(Mode::HaikuCommands, 0x1009200c0, &v).is_err());
+        let (c, dropped) = salvage_commands(0x1009200c0, &v).unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(c.renames.len(), 1);
+        assert!(c.field_types.is_empty());
+    }
+
+    #[test]
+    fn salvage_migrated_keeps_code() {
+        let v = json!({"addr": "1009200c0", "cpp_code": "extern \"C\" void sc_fn_1009200c0(CpuCtx *ctx) {}", "field_names": [], "const_names": [{"value": "sc_img(ctx, 0xe9cc53ull)", "name": "kX"}], "notes": ""});
+        assert!(validate(Mode::MigrateCpp, 0x1009200c0, &v).is_err());
+        let (m, dropped) = salvage_migrated(0x1009200c0, &v).unwrap();
+        assert_eq!(dropped, 1);
+        assert!(m.const_names.is_empty());
+        let bad = json!({"addr": "1009200c0", "cpp_code": "int f();", "field_names": [], "const_names": [], "notes": ""});
+        assert!(salvage_migrated(0x1009200c0, &bad).is_err());
     }
 }

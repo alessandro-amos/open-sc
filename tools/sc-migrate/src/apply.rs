@@ -29,6 +29,8 @@ pub struct ApplyArgs {
     pub clangd_log: Option<PathBuf>,
     /// Pula a verificação pós-aplicação (clangd novo; rollback se surgir erro).
     pub no_verify: bool,
+    /// Se não vazio, só comandos cujo escopo/classe está aqui.
+    pub classes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,10 +290,11 @@ pub fn run(a: &ApplyArgs) -> Result<ApplyReport> {
     let rf = RenamesFile::load(&a.renames)?;
     let take = |s: EntryStatus| s == EntryStatus::Approved || (a.include_proposed && s == EntryStatus::Proposed);
     let mut report = ApplyReport::default();
-    let renames: Vec<_> = rf.rename.iter().filter(|r| take(r.status)).cloned().collect();
-    let consts: Vec<_> = rf.const_name.iter().filter(|r| take(r.status)).cloned().collect();
-    let ftypes: Vec<_> = rf.field_type.iter().filter(|r| take(r.status)).cloned().collect();
-    let locals: Vec<_> = rf.local_rename.iter().filter(|r| take(r.status)).cloned().collect();
+    let cls_ok = |c: &str| a.classes.is_empty() || a.classes.iter().any(|x| x == c);
+    let renames: Vec<_> = rf.rename.iter().filter(|r| take(r.status) && cls_ok(&r.scope)).cloned().collect();
+    let consts: Vec<_> = rf.const_name.iter().filter(|r| take(r.status) && cls_ok(&r.scope)).cloned().collect();
+    let ftypes: Vec<_> = rf.field_type.iter().filter(|r| take(r.status) && cls_ok(&r.class)).cloned().collect();
+    let locals: Vec<_> = rf.local_rename.iter().filter(|r| take(r.status) && a.classes.is_empty()).cloned().collect();
     let skipped = rf.rename.len() + rf.const_name.len() + rf.field_type.len() + rf.local_rename.len()
         - renames.len()
         - consts.len()

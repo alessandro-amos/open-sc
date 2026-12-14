@@ -52,6 +52,14 @@ behavior (try/catch blocks and landing pads) equivalent. \
 - No undefined behavior: unsigned arithmetic, masked shifts, no strict-aliasing violations, no floating-point \
 contraction changes. Must compile with `clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -fwrapv \
 -ffp-contract=off` including `sc_runtime.h` and `sc_lift_rt.h`. \
+- Compile hygiene (hard rules, the file is compiled alone with -Werror): (1) ALWAYS declare every guest function \
+you call with `extern \"C\" void sc_fn_<hex>(CpuCtx *ctx);` right after the #include lines; (2) do NOT declare \
+unused variables such as `saved_rbp`/`saved_rbx`: save a callee-saved register only if your code really overwrites \
+it in ctx, and restore it before returning; every local variable, parameter and static helper you write must be \
+used; (3) never `goto` across the initialization of a local variable (declare locals before the first goto or use \
+structured control flow); (4) use only runtime helpers that already appear in the lifted code or are listed above \
+(sc_load*/sc_store*/sc_img/sc_push64_stack/sc_pop64_stack/sc_call_guest and the sc_* helpers used in the lifted \
+body) and never invent new helper names; for float<->bits use std::memcpy or std::bit_cast. \
 - `field_names`: names you used for members (class, hex offset, name, C++ type). `const_names`: named literals. \
 - `notes`: at most three sentences, Portuguese, listing any doubt. `addr`: the function address in hex.";
 
@@ -67,6 +75,41 @@ pub struct FactualCtx<'a> {
     pub classes: Option<&'a Classes>,
     pub annotations: Option<&'a Annotations>,
     pub headers_dir: Option<&'a Path>,
+    /// Envia a listagem x86 (dos comentários do levantado) em vez do C++ levantado: mesmos fatos,
+    /// ~5–10× menos tokens. Pensado para `haiku-commands` em massa.
+    pub asm_only: bool,
+}
+
+/// Listagem x86 de uma função levantada: cabeçalho `//` + uma linha `0x…: instr` por bloco +
+/// rótulos `L_…:`. Determinística; descarta só a tradução C++ (redundante com a instrução).
+pub fn asm_listing(code: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static INSN: OnceLock<Regex> = OnceLock::new();
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let insn = INSN.get_or_init(|| Regex::new(r"^\s*\{ // (0x[0-9a-f]+: .*)$").unwrap());
+    let label = LABEL.get_or_init(|| Regex::new(r"^(L_[0-9a-f]+):\s*$").unwrap());
+    let mut out = String::new();
+    let mut in_header = true;
+    for l in code.lines() {
+        if in_header {
+            if l.starts_with("//") {
+                out.push_str(l);
+                out.push('\n');
+                continue;
+            }
+            in_header = false;
+        }
+        if let Some(c) = insn.captures(l) {
+            out.push_str("  ");
+            out.push_str(&c[1]);
+            out.push('\n');
+        } else if let Some(c) = label.captures(l) {
+            out.push_str(&c[1]);
+            out.push_str(":\n");
+        }
+    }
+    out
 }
 
 /// Mensagem do usuário para uma função: metadados, layout, anotações, chamadas diretas, código.
@@ -86,6 +129,96 @@ pub fn user_prompt(f: &LiftedFn, file: &LiftedFile, recomp_path: &str, ctx: &Fac
     }
 
     let _ = writeln!(p, "\n## Factual class layout");
+    if ctx.asm_only {
+        compact_layout(&mut p, f, ctx);
+    } else {
+        full_layout(&mut p, f, ctx);
+    }
+    annotations_and_code(&mut p, f, file, ctx);
+    p
+}
+
+/// Deslocamentos `[reg+0x..]` / `[reg]` usados pela função (listagem x86).
+pub fn displacements(asm: &str) -> std::collections::BTreeSet<u64> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static D: OnceLock<Regex> = OnceLock::new();
+    static Z: OnceLock<Regex> = OnceLock::new();
+    let d = D.get_or_init(|| Regex::new(r"\[[a-z0-9]+(?:\s*\+\s*[a-z0-9]+\*\d)?\s*\+\s*0x([0-9a-f]+)\]").unwrap());
+    let z = Z.get_or_init(|| Regex::new(r"\[[a-z][a-z0-9]*\]").unwrap());
+    let mut out: std::collections::BTreeSet<u64> = d.captures_iter(asm).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).collect();
+    if z.is_match(asm) {
+        out.insert(0);
+    }
+    out
+}
+
+/// Layout enxuto (modo --asm-only): só membros cujo offset a função usa como deslocamento.
+fn compact_layout(p: &mut String, f: &LiftedFn, ctx: &FactualCtx) {
+    use regex::Regex;
+    let offs = displacements(&asm_listing(&f.code));
+    let Some(owner) = &f.owner else {
+        let _ = writeln!(p, "(free function)");
+        return;
+    };
+    let module = ctx.classes.and_then(|c| c.get(owner)).and_then(|c| c.get("module")).and_then(|m| m.as_str()).map(str::to_string);
+    let header = ctx.headers_dir.and_then(|d| crate::factual::find_header_in(d, module.as_deref(), owner)).and_then(|h| std::fs::read_to_string(h).ok());
+    let mut bases = Vec::new();
+    if let Some(cls) = ctx.classes {
+        for (i, (name, _)) in cls.with_bases(owner).into_iter().enumerate() {
+            if i > 0 {
+                bases.push(name);
+            }
+        }
+    }
+    let member = Regex::new(r"//\s*\+0x([0-9a-f]+)\b").unwrap();
+    let mut shown = 0usize;
+    let mut total = 0usize;
+    if let Some(h) = header {
+        let _ = writeln!(p, "### {owner} (generated header, only members at offsets this function dereferences; unnamed members are `m_0x<hex>`)");
+        if !bases.is_empty() {
+            let _ = writeln!(p, "bases: {}", bases.join(", "));
+        }
+        let _ = writeln!(p, "```cpp");
+        for l in h.lines() {
+            let t = l.trim_start();
+            if t.starts_with("// sizeof") || t.starts_with("// Base:") || t.starts_with("struct ") || t == "};" {
+                let _ = writeln!(p, "{l}");
+                continue;
+            }
+            if t.starts_with("//") || t.starts_with("static_assert") || t.starts_with("#") || t.starts_with("namespace") || t.starts_with("}") || t.is_empty() {
+                continue;
+            }
+            if let Some(c) = member.captures(l) {
+                total += 1;
+                if u64::from_str_radix(&c[1], 16).is_ok_and(|o| offs.contains(&o)) {
+                    shown += 1;
+                    let _ = writeln!(p, "{l}");
+                }
+            }
+        }
+        let _ = writeln!(p, "```\n({shown} of {total} members shown)");
+    } else if let Some(c) = ctx.classes.and_then(|c| c.get(owner)) {
+        let _ = writeln!(p, "### {owner} (classes.json, only fields at offsets this function dereferences; unnamed members are `m_0x<hex>`)");
+        if !bases.is_empty() {
+            let _ = writeln!(p, "bases: {}", bases.join(", "));
+        }
+        if let Some(sz) = c.get("sizeof") {
+            let _ = writeln!(p, "sizeof: {sz}");
+        }
+        for fl in c.get("fields").and_then(|x| x.as_array()).into_iter().flatten() {
+            let off = fl.get("offset").and_then(|x| x.as_str()).and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok());
+            if off.is_some_and(|o| offs.contains(&o)) {
+                let ty = fl.get("type").and_then(|x| x.as_str()).unwrap_or("?");
+                let _ = writeln!(p, "- +0x{:x} m_0x{:x} width={} raw={} type={ty}", off.unwrap(), off.unwrap(), fl.get("width").cloned().unwrap_or_default(), fl.get("raw").and_then(|x| x.as_str()).unwrap_or("?"));
+            }
+        }
+    } else {
+        let _ = writeln!(p, "(not available for this class; infer only from offsets used in the code; unnamed members are `m_0x<hex>`)");
+    }
+}
+
+fn full_layout(p: &mut String, f: &LiftedFn, ctx: &FactualCtx) {
     let mut any_layout = false;
     // Header gerado (layout em C++) primeiro; com ele, o classes.json entra sem `fields` (só vtables,
     // bases, sizeof), para não repetir o layout.
@@ -121,6 +254,9 @@ pub fn user_prompt(f: &LiftedFn, file: &LiftedFile, recomp_path: &str, ctx: &Fac
     if !any_layout {
         let _ = writeln!(p, "(not available for this class; infer only from offsets used in the code; unnamed members are `m_0x<hex>`)");
     }
+}
+
+fn annotations_and_code(p: &mut String, f: &LiftedFn, file: &LiftedFile, ctx: &FactualCtx) {
 
     let _ = writeln!(p, "\n## vtable / FNV annotations for this function");
     let ann = ctx.annotations.map(|a| a.for_function(f.addr, f.size)).unwrap_or_default();
@@ -146,9 +282,12 @@ pub fn user_prompt(f: &LiftedFn, file: &LiftedFile, recomp_path: &str, ctx: &Fac
         }
     }
 
-    let _ = writeln!(p, "\n## Lifted code\n```cpp\n{}\n```", f.code);
+    if ctx.asm_only {
+        let _ = writeln!(p, "\n## Original x86-64 instructions (from the lifted code; `[rdi+0x60]` = this+0x60 at entry)\n```asm\n{}```", asm_listing(&f.code));
+    } else {
+        let _ = writeln!(p, "\n## Lifted code\n```cpp\n{}\n```", f.code);
+    }
     let _ = write!(p, "\nReturn the JSON object for function 0x{:x}.", f.addr);
-    p
 }
 
 pub struct ReqOpts {

@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 /// Limites da Message Batches API.
 pub const BATCH_MAX_REQUESTS: usize = 100_000;
 pub const BATCH_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Divisão automática padrão (margem sob os limites da API).
+pub const DEFAULT_SPLIT_REQUESTS: usize = 5_000;
+pub const DEFAULT_SPLIT_BYTES: usize = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexEntry {
@@ -23,6 +26,9 @@ pub struct IndexEntry {
     pub symbol: String,
     pub demangled: String,
     pub owner: Option<String>,
+    /// Arquivo levantado de origem (lotes multi-arquivo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recomp_file: Option<String>,
 }
 
 /// Sidecar `<out>.index.json`: liga cada `custom_id` à função de origem (usado por smoke-test/fetch).
@@ -199,7 +205,10 @@ pub struct PrepareArgs {
     pub allow_missing_types: bool,
     pub annotations: Option<PathBuf>,
     pub headers: Option<PathBuf>,
-    pub recomp_file: PathBuf,
+    /// Arquivos levantados explícitos (repetível).
+    pub recomp_files: Vec<PathBuf>,
+    /// Diretórios varridos recursivamente por `*.cpp` levantados (repetível).
+    pub recomp_dirs: Vec<PathBuf>,
     pub mode: Mode,
     pub model: String,
     pub out: PathBuf,
@@ -209,6 +218,97 @@ pub struct PrepareArgs {
     pub only: Vec<u64>,
     pub limit: Option<usize>,
     pub price_override: Option<(f64, f64)>,
+    pub filter: Filter,
+    /// Listagem x86 no lugar do C++ levantado (ver `prompt::asm_listing`).
+    pub asm_only: bool,
+    /// Teto de requisições no total (após os filtros, ordem caminho + endereço).
+    pub max_requests: Option<usize>,
+    /// Divide em partes `<out>_partNN.jsonl` acima destes limites por lote.
+    pub split_requests: usize,
+    pub split_bytes: usize,
+}
+
+/// Filtros de seleção para lotes em massa (foco nas funções reais de classe do jogo).
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    /// Prefixos de namespace aceitos (`GB`, `SC`, `SP`): nome demangled começa com `<ns>::`.
+    pub namespaces: Vec<String>,
+    /// Pula eastl::/std::/rw::, inicializadores globais, thunks, funções de ≤ 1 instrução e
+    /// destrutores triviais (≤ 16 bytes).
+    pub skip_trivial: bool,
+    /// Pula funções com tamanho de máquina menor que isto (bytes).
+    pub min_size: u64,
+    /// Pula funções com tamanho de máquina maior que isto (bytes; 0 = sem teto).
+    pub max_size: u64,
+    /// Exige dono (método de classe); pula funções livres.
+    pub methods_only: bool,
+    /// Endereços já enviados em outros lotes (não reenviar).
+    pub exclude_addrs: BTreeSet<u64>,
+}
+
+/// Motivo de exclusão (para estatística), ou None se a função entra.
+pub fn filter_reason(f: &crate::extract::LiftedFn, flt: &Filter) -> Option<&'static str> {
+    let d = f.demangled.as_str();
+    if flt.skip_trivial {
+        const LIB: &[&str] = &["eastl::", "std::", "rw::", "__gnu_cxx::", "EA::Allocator::", "EA::Thread::"];
+        if LIB.iter().any(|p| d.starts_with(p)) {
+            return Some("biblioteca/template (eastl/std/rw)");
+        }
+        if d.starts_with("__cxx_global_var_init") || d.starts_with("_GLOBAL__sub_I") || d.contains("__cxx_global") {
+            return Some("inicializador global");
+        }
+        if d.starts_with("non-virtual thunk") || d.starts_with("virtual thunk") || d.starts_with("covariant return thunk") {
+            return Some("thunk");
+        }
+        let insns = f.code.lines().filter(|l| l.trim_start().starts_with("{ // 0x")).count();
+        if insns <= 1 {
+            return Some("1 instrução");
+        }
+        if f.size <= 16 && d.contains("::~") {
+            return Some("destrutor trivial ≤ 16 B");
+        }
+    }
+    if !flt.namespaces.is_empty() && !flt.namespaces.iter().any(|ns| d.starts_with(&format!("{ns}::"))) {
+        return Some("fora dos namespaces pedidos");
+    }
+    if flt.exclude_addrs.contains(&f.addr) {
+        return Some("já enviado (--exclude-jsonl)");
+    }
+    if flt.methods_only && f.owner.is_none() {
+        return Some("função livre");
+    }
+    if f.size < flt.min_size {
+        return Some("abaixo de --min-size");
+    }
+    if flt.max_size > 0 && f.size > flt.max_size {
+        return Some("acima de --max-size");
+    }
+    None
+}
+
+/// Endereços dos `custom_id` de um JSONL de lote (para `--exclude-jsonl`).
+pub fn jsonl_addrs(path: &Path) -> Result<BTreeSet<u64>> {
+    let j = validate_jsonl(path)?;
+    Ok(j.values.iter().filter_map(|v| v["custom_id"].as_str().and_then(parse_custom_id).map(|(_, a)| a)).collect())
+}
+
+/// `*.cpp` levantados sob `dir`, ordenados por caminho.
+pub fn lifted_files_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        bail!("--recomp-dir {} não é diretório", dir.display());
+    }
+    let mut v = Vec::new();
+    crate::factual::collect_files(dir, &mut v);
+    let mut v: Vec<PathBuf> = v.into_iter().filter(|p| p.extension().and_then(|e| e.to_str()) == Some("cpp")).collect();
+    v.sort();
+    Ok(v)
+}
+
+/// Caminho da parte `n` (1-based) quando o lote é dividido: `x.jsonl` → `x_part01.jsonl`.
+pub fn part_path(out: &Path, n: usize) -> PathBuf {
+    let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "batch".into());
+    let ext = out.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "jsonl".into());
+    out.with_file_name(format!("{stem}_part{n:02}.{ext}"))
 }
 
 pub fn default_max_tokens(mode: Mode, mi: &ModelInfo) -> u32 {
@@ -257,72 +357,289 @@ pub fn run(a: &PrepareArgs) -> Result<(Jsonl, Estimate)> {
         }
     }
 
-    let file = parse_lifted_file(&a.recomp_file)?;
-    let recomp_str = a.recomp_file.to_string_lossy().to_string();
-    let ctx = FactualCtx { classes: classes.as_ref(), annotations: annotations.as_ref(), headers_dir: a.headers.as_deref() };
+    // Arquivos: explícitos + varridos (ordem determinística por caminho, sem repetição).
+    let mut paths: Vec<PathBuf> = a.recomp_files.clone();
+    for d in &a.recomp_dirs {
+        paths.extend(lifted_files_in(d)?);
+    }
+    let mut seen = BTreeSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
+    paths.sort();
+    if paths.is_empty() {
+        bail!("nenhum arquivo levantado (use --recomp-file e/ou --recomp-dir)");
+    }
+    let ctx = FactualCtx { classes: classes.as_ref(), annotations: annotations.as_ref(), headers_dir: a.headers.as_deref(), asm_only: a.asm_only };
     let system = system_prompt(a.mode);
     let opts = ReqOpts { mode: a.mode, max_tokens, effort: a.effort.clone(), structured: !a.no_structured };
 
-    let mut fns: Vec<_> = file.functions.iter().filter(|f| a.only.is_empty() || a.only.contains(&f.addr)).collect();
+    let mut files = Vec::new();
+    for p in &paths {
+        files.push((p.to_string_lossy().to_string(), parse_lifted_file(p)?));
+    }
     for want in &a.only {
-        if !file.functions.iter().any(|f| f.addr == *want) {
-            bail!("--only 0x{want:x}: função não encontrada (ou é override manual) em {recomp_str}");
+        if !files.iter().any(|(_, f)| f.functions.iter().any(|g| g.addr == *want)) {
+            bail!("--only 0x{want:x}: função não encontrada (ou é override manual) nos arquivos dados");
+        }
+    }
+    let mut total_fns = 0usize;
+    let mut skipped_manual = 0usize;
+    let mut excluded: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    let mut sel: Vec<(usize, &crate::extract::LiftedFn)> = Vec::new();
+    let mut seen_addr = BTreeSet::new();
+    for (fi, (_, file)) in files.iter().enumerate() {
+        skipped_manual += file.skipped_manual.len();
+        for f in &file.functions {
+            total_fns += 1;
+            if !a.only.is_empty() && !a.only.contains(&f.addr) {
+                continue;
+            }
+            if let Some(r) = filter_reason(f, &a.filter) {
+                *excluded.entry(r).or_default() += 1;
+                continue;
+            }
+            if !seen_addr.insert(f.addr) {
+                *excluded.entry("endereço repetido").or_default() += 1;
+                continue;
+            }
+            sel.push((fi, f));
         }
     }
     if let Some(n) = a.limit {
-        fns.truncate(n);
+        sel.truncate(n);
     }
-    if fns.is_empty() {
-        bail!("nenhuma função selecionada em {recomp_str}");
+    if let Some(n) = a.max_requests {
+        if sel.len() > n {
+            *excluded.entry("acima de --max-requests").or_default() += sel.len() - n;
+            sel.truncate(n);
+        }
+    }
+    if sel.is_empty() {
+        bail!("nenhuma função selecionada ({} funções nos arquivos; exclusões: {:?})", total_fns, excluded);
     }
 
-    let mut out_txt = String::new();
-    let mut idx = Index {
+    // Monta as linhas e divide por quantidade/bytes.
+    let module = if files.len() == 1 { files[0].1.module.clone() } else { None };
+    let recomp_label = if files.len() == 1 { files[0].0.clone() } else { format!("{} arquivos", files.len()) };
+    let mut parts: Vec<(String, Index)> = Vec::new();
+    let new_index = || Index {
         generator: format!("sc-migrate {}", env!("CARGO_PKG_VERSION")),
         mode: a.mode,
         model: a.model.clone(),
-        recomp_file: recomp_str.clone(),
-        module: file.module.clone(),
+        recomp_file: recomp_label.clone(),
+        module: module.clone(),
         requests: vec![],
     };
-    for f in &fns {
-        let user = user_prompt(f, &file, &recomp_str, &ctx);
+    let mut cur_txt = String::new();
+    let mut cur_idx = new_index();
+    for (fi, f) in &sel {
+        let (path, file) = &files[*fi];
+        let user = user_prompt(f, file, path, &ctx);
         let req = batch_request(&a.model, &mi, f.addr, &system, &user, &opts);
-        out_txt.push_str(&serde_json::to_string(&req)?);
-        out_txt.push('\n');
-        idx.requests.push(IndexEntry {
+        let line = serde_json::to_string(&req)? + "\n";
+        if !cur_idx.requests.is_empty() && (cur_idx.requests.len() >= a.split_requests || cur_txt.len() + line.len() > a.split_bytes) {
+            parts.push((std::mem::take(&mut cur_txt), std::mem::replace(&mut cur_idx, new_index())));
+        }
+        cur_txt.push_str(&line);
+        cur_idx.requests.push(IndexEntry {
             custom_id: req["custom_id"].as_str().unwrap().to_string(),
             addr: format!("0x{:x}", f.addr),
             size: format!("0x{:x}", f.size),
             symbol: f.symbol.clone(),
             demangled: f.demangled.clone(),
             owner: f.owner.clone(),
+            recomp_file: if files.len() > 1 { Some(path.clone()) } else { None },
         });
     }
+    parts.push((cur_txt, cur_idx));
     if let Some(d) = a.out.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(&a.out, &out_txt).with_context(|| format!("gravando {}", a.out.display()))?;
-    std::fs::write(index_path(&a.out), serde_json::to_string_pretty(&idx)? + "\n")?;
-
-    let j = validate_jsonl(&a.out)?;
-    let est = estimate_jsonl(&j, a.price_override, None)?;
+    let n_parts = parts.len();
+    let mut total = Estimate::default();
+    let mut first_jsonl = None;
+    for (i, (txt, idx)) in parts.into_iter().enumerate() {
+        let out = if n_parts == 1 { a.out.clone() } else { part_path(&a.out, i + 1) };
+        std::fs::write(&out, &txt).with_context(|| format!("gravando {}", out.display()))?;
+        std::fs::write(index_path(&out), serde_json::to_string_pretty(&idx)? + "\n")?;
+        let j = validate_jsonl(&out)?;
+        let est = estimate_jsonl(&j, a.price_override, None)?;
+        println!("{}: {} requisições ({} B), modo {}, modelo {}; custo esperado US$ {:.4} (teto US$ {:.4})", out.display(), j.lines.len(), j.bytes, a.mode.as_str(), a.model, est.expected_cost_usd, est.upper_bound_cost_usd);
+        total.model = est.model.clone();
+        total.requests += est.requests;
+        total.input_tokens += est.input_tokens;
+        total.expected_output_tokens += est.expected_output_tokens;
+        total.max_output_tokens += est.max_output_tokens;
+        total.expected_cost_usd += est.expected_cost_usd;
+        total.upper_bound_cost_usd += est.upper_bound_cost_usd;
+        total.standard_upper_bound_cost_usd += est.standard_upper_bound_cost_usd;
+        if first_jsonl.is_none() {
+            first_jsonl = Some(j);
+        }
+    }
     println!(
-        "{}: {} requisições ({} B), modo {}, modelo {}; puladas (override manual): {}",
-        a.out.display(),
-        j.lines.len(),
-        j.bytes,
-        a.mode.as_str(),
-        a.model,
-        file.skipped_manual.len()
+        "seleção: {} de {} funções em {} arquivo(s) → {} requisição(ões) em {} lote(s); puladas (override manual): {}",
+        sel.len(),
+        total_fns,
+        files.len(),
+        total.requests,
+        n_parts,
+        skipped_manual
     );
+    for (r, n) in &excluded {
+        println!("  excluídas: {n:>6}  {r}");
+    }
     println!(
         "contexto factual: classes.json {} | anotações {} | headers {}",
         classes.as_ref().map(|c| format!("{} classes", c.len())).unwrap_or("ausente".into()),
         annotations.as_ref().map(|x| format!("{} entradas", x.len())).unwrap_or("ausente".into()),
         a.headers.as_ref().map(|h| h.display().to_string()).unwrap_or("ausente".into())
     );
-    println!("JSONL válido: JSON por linha OK, custom_id únicos OK; índice em {}", index_path(&a.out).display());
+    println!("JSONL válido: JSON por linha OK, custom_id únicos OK; índice em <jsonl>.index.json");
+    Ok((first_jsonl.unwrap(), total))
+}
+
+// ------------------------------------------------------------------ Rodada 2 (retry-from-verify)
+
+pub struct RetryArgs {
+    pub verify_json: PathBuf,
+    pub prev_jsonl: PathBuf,
+    /// Diretório dos candidatos (padrão: o gravado no verify.json).
+    pub candidates: Option<PathBuf>,
+    pub out: PathBuf,
+    /// Troca o modelo da Rodada 1 (padrão: o mesmo do JSONL anterior).
+    pub model: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub price_override: Option<(f64, f64)>,
+}
+
+/// Linhas de cabeçalho que o batch-fetch grava antes do código do modelo.
+fn strip_fetch_header(code: &str) -> (String, usize) {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut k = 0;
+    while k < lines.len() && k < 6 {
+        let l = lines[k];
+        let hdr = l.starts_with("// Candidato migrado por sc-migrate")
+            || l.starts_with("// Gate: verify-report")
+            || l.starts_with("// notas do modelo:")
+            || (k >= 2 && k <= 3 && (regex::Regex::new(r#"^// 0x[0-9a-f]+ size=0x[0-9a-f]+ ""#).unwrap().is_match(l) || (k == 3 && lines[2].starts_with("// 0x") && l.starts_with("// "))));
+        if !hdr {
+            break;
+        }
+        k += 1;
+    }
+    let mut out = lines[k..].join("\n");
+    out.push('\n');
+    (out, k)
+}
+
+/// Diagnóstico com o caminho trocado por `candidate.cpp` e as linhas reajustadas ao código enviado.
+fn rebase_diagnostics(diag: &str, file_name: &str, shift: usize) -> String {
+    let re = regex::Regex::new(&format!(r"[^\s:]*{}:(\d+):", regex::escape(file_name))).unwrap();
+    let re = re.replace_all(diag, |c: &regex::Captures| {
+        let n: usize = c[1].parse().unwrap_or(0);
+        format!("candidate.cpp:{}:", n.saturating_sub(shift).max(1))
+    })
+    .to_string();
+    // Trechos de código do clang (`   14 |     ...`) com a mesma numeração.
+    let snip = regex::Regex::new(r"(?m)^(\s*)(\d+)( \| )").unwrap();
+    snip.replace_all(&re, |c: &regex::Captures| {
+        let n: usize = c[2].parse().unwrap_or(0);
+        let new_n = n.saturating_sub(shift).max(1).to_string();
+        let pad = (c[1].len() + c[2].len()).saturating_sub(new_n.len());
+        format!("{}{}{}", " ".repeat(pad), new_n, &c[3])
+    })
+    .to_string()
+}
+
+/// Gera a Rodada 2: só as funções que NÃO compilaram no verify.json, como conversa de 3 turnos
+/// (prompt original → resposta anterior com o candidato gravado → diagnóstico exato do clang++).
+pub fn retry(a: &RetryArgs) -> Result<(Jsonl, Estimate)> {
+    let vt = std::fs::read_to_string(&a.verify_json).with_context(|| format!("lendo {}", a.verify_json.display()))?;
+    let v: Value = serde_json::from_str(&vt).with_context(|| format!("verify.json inválido {}", a.verify_json.display()))?;
+    let cand_dir = match &a.candidates {
+        Some(d) => d.clone(),
+        None => PathBuf::from(v.get("candidates").and_then(Value::as_str).ok_or_else(|| anyhow!("verify.json sem `candidates`: passe --retry-candidates"))?),
+    };
+    let flags: Vec<String> = v.get("flags").and_then(Value::as_array).map(|x| x.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let cxx = v.get("cxx").and_then(Value::as_str).unwrap_or("clang++");
+    let prev = validate_jsonl(&a.prev_jsonl)?;
+    let prev_idx = load_index(&a.prev_jsonl)?;
+    let by_id: std::collections::BTreeMap<String, &Value> = prev.values.iter().map(|x| (x["custom_id"].as_str().unwrap_or_default().to_string(), x)).collect();
+    let mut out_txt = String::new();
+    let mut idx = Index {
+        generator: format!("sc-migrate {} (retry-from-verify {})", env!("CARGO_PKG_VERSION"), a.verify_json.display()),
+        mode: Mode::MigrateCpp,
+        model: String::new(),
+        recomp_file: prev_idx.as_ref().map(|i| i.recomp_file.clone()).unwrap_or_default(),
+        module: prev_idx.as_ref().and_then(|i| i.module.clone()),
+        requests: vec![],
+    };
+    let mut missing = 0usize;
+    for row in v.get("rows").and_then(Value::as_array).into_iter().flatten() {
+        if row.get("compiled").and_then(Value::as_bool) != Some(false) {
+            continue;
+        }
+        let file = row.get("file").and_then(Value::as_str).unwrap_or_default();
+        let Some(addr) = row.get("addr").and_then(Value::as_str).and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()) else { continue };
+        let id = crate::schema::custom_id(Mode::MigrateCpp, addr);
+        let Some(orig) = by_id.get(&id) else {
+            missing += 1;
+            eprintln!("aviso: {id} não está em {} (pulado)", a.prev_jsonl.display());
+            continue;
+        };
+        let code = std::fs::read_to_string(cand_dir.join(file)).with_context(|| format!("lendo candidato {file}"))?;
+        let (code, shift) = strip_fetch_header(&code);
+        let diag = rebase_diagnostics(row.get("diagnostics").and_then(Value::as_str).unwrap_or(""), file, shift);
+        let mut params = orig["params"].clone();
+        let model = a.model.clone().unwrap_or_else(|| params["model"].as_str().unwrap_or_default().to_string());
+        let mi = models::lookup(&model, a.price_override)?;
+        params["model"] = Value::String(model.clone());
+        if let Some(mt) = a.max_tokens {
+            params["max_tokens"] = mt.into();
+        }
+        if params.pointer("/output_config/effort").is_some() && !mi.effort {
+            params["output_config"].as_object_mut().unwrap().remove("effort");
+        }
+        let prev_answer = serde_json::json!({"addr": format!("0x{addr:x}"), "cpp_code": code, "field_names": [], "const_names": [], "notes": ""});
+        let feedback = format!(
+            "Compiling your cpp_code ALONE as `candidate.cpp` with `{cxx} {} -c candidate.cpp` failed:\n```\n{}\n```\n\
+Return the complete corrected JSON object for function 0x{addr:x}. Fix every error and warning above with the minimal \
+change, keep exactly the same observable behavior as the lifted function, and follow all the rules: declare every \
+called `sc_fn_<hex>` with `extern \"C\" void sc_fn_<hex>(CpuCtx *ctx);`, no unused variables/parameters/helpers \
+(do not keep `saved_rbp`/`saved_rbx` you never restore), no `goto` across initializations, no invented runtime helpers.",
+            flags.join(" "),
+            diag.trim_end()
+        );
+        let msgs = params["messages"].as_array_mut().ok_or_else(|| anyhow!("{id}: params sem messages"))?;
+        msgs.truncate(1);
+        msgs.push(serde_json::json!({"role": "assistant", "content": serde_json::to_string(&prev_answer)?}));
+        msgs.push(serde_json::json!({"role": "user", "content": feedback}));
+        let req = serde_json::json!({"custom_id": id, "params": params});
+        out_txt.push_str(&serde_json::to_string(&req)?);
+        out_txt.push('\n');
+        idx.model = model;
+        let e = prev_idx.as_ref().and_then(|i| i.requests.iter().find(|r| r.custom_id == id).cloned());
+        idx.requests.push(e.unwrap_or(IndexEntry {
+            custom_id: id.clone(),
+            addr: format!("0x{addr:x}"),
+            size: "0x0".into(),
+            symbol: String::new(),
+            demangled: String::new(),
+            owner: None,
+            recomp_file: None,
+        }));
+    }
+    if idx.requests.is_empty() {
+        bail!("nenhuma função a repetir: todas compilaram em {} (ou ausentes do JSONL anterior: {missing})", a.verify_json.display());
+    }
+    if let Some(d) = a.out.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&a.out, &out_txt)?;
+    std::fs::write(index_path(&a.out), serde_json::to_string_pretty(&idx)? + "\n")?;
+    let j = validate_jsonl(&a.out)?;
+    let est = estimate_jsonl(&j, a.price_override, None)?;
+    println!("{}: Rodada 2 com {} função(ões) que não compilaram (diagnóstico do clang++ anexado); índice em {}", a.out.display(), j.lines.len(), index_path(&a.out).display());
     Ok((j, est))
 }
 
@@ -352,7 +669,8 @@ mod tests {
                 allow_missing_types: false,
                 annotations: None,
                 headers: None,
-                recomp_file: cpp.clone(),
+                recomp_files: vec![cpp.clone()],
+                recomp_dirs: vec![],
                 mode,
                 model: model.into(),
                 out: out.clone(),
@@ -362,6 +680,11 @@ mod tests {
                 only: vec![],
                 limit: None,
                 price_override: None,
+                filter: Filter::default(),
+                asm_only: false,
+                max_requests: None,
+                split_requests: DEFAULT_SPLIT_REQUESTS,
+                split_bytes: DEFAULT_SPLIT_BYTES,
             };
             let (j, est) = run(&a).unwrap();
             assert_eq!(j.lines.len(), 2);
@@ -389,7 +712,8 @@ mod tests {
             allow_missing_types: true,
             annotations: None,
             headers: None,
-            recomp_file: cpp,
+            recomp_files: vec![cpp],
+            recomp_dirs: vec![],
             mode: Mode::HaikuCommands,
             model: "claude-haiku-4-5".into(),
             out: d.join("o.jsonl"),
@@ -399,6 +723,11 @@ mod tests {
             only: vec![],
             limit: None,
             price_override: None,
+            filter: Filter::default(),
+                asm_only: false,
+            max_requests: None,
+            split_requests: DEFAULT_SPLIT_REQUESTS,
+            split_bytes: DEFAULT_SPLIT_BYTES,
         };
         assert!(run(&a).is_err());
         a.effort = None;
@@ -420,5 +749,72 @@ mod tests {
         let e = estimate_jsonl(&j, None, Some(&[1_000_000])).unwrap();
         // 1M entrada × $1 × 0.5 + 10 saída
         assert!((e.upper_bound_cost_usd - (0.5 + 10.0 * 5.0 / 1e6 * 0.5)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn retry_builds_three_turn_requests_for_failures_only() {
+        let d = tmpdir("retry");
+        let cpp = d.join("GBEcoGameEffect.cpp");
+        std::fs::write(&cpp, FIXTURE).unwrap();
+        let prev = d.join("r1.jsonl");
+        let mut a = PrepareArgs {
+            types: None,
+            allow_missing_types: true,
+            annotations: None,
+            headers: None,
+            recomp_files: vec![cpp.clone()],
+            recomp_dirs: vec![],
+            mode: Mode::MigrateCpp,
+            model: "claude-sonnet-4-6".into(),
+            out: prev.clone(),
+            max_tokens: None,
+            effort: None,
+            no_structured: false,
+            only: vec![],
+            limit: None,
+            price_override: None,
+            filter: Filter::default(),
+                asm_only: false,
+            max_requests: None,
+            split_requests: DEFAULT_SPLIT_REQUESTS,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+        };
+        run(&a).unwrap();
+        let cands = d.join("cands");
+        std::fs::create_dir_all(&cands).unwrap();
+        std::fs::write(cands.join("sc_fn_1009200c0.cpp"), "// Candidato migrado por sc-migrate batch-fetch (lote x, m): NÃO APROVADO.\n// Gate: verify-report ...\n// 0x1009200c0 size=0x80 \"__ZN\"\n// GB::cEcoGameEffect::cEcoGameEffect()\n#include \"sc_runtime.h\"\nint f() { int saved_rbp; return 0; }\n").unwrap();
+        let vj = d.join("verify.json");
+        let cd = cands.display().to_string();
+        std::fs::write(&vj, serde_json::json!({
+            "candidates": cd, "cxx": "clang++", "flags": ["-std=c++20", "-Werror"],
+            "rows": [
+                {"file": "sc_fn_1009200c0.cpp", "addr": "0x1009200c0", "compiled": false,
+                 "diagnostics": format!("{cd}/sc_fn_1009200c0.cpp:6:14: error: unused variable 'saved_rbp' [-Werror,-Wunused-variable]")},
+                {"file": "sc_fn_100920140.cpp", "addr": "0x100920140", "compiled": true, "diagnostics": ""}
+            ]}).to_string()).unwrap();
+        let out = d.join("r2.jsonl");
+        let (j, est) = retry(&RetryArgs { verify_json: vj, prev_jsonl: prev.clone(), candidates: None, out: out.clone(), model: None, max_tokens: None, price_override: None }).unwrap();
+        assert_eq!(j.lines.len(), 1);
+        assert!(est.upper_bound_cost_usd > 0.0);
+        let m = j.values[0]["params"]["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[1]["role"], "assistant");
+        let prev_ans: Value = serde_json::from_str(m[1]["content"].as_str().unwrap()).unwrap();
+        assert!(prev_ans["cpp_code"].as_str().unwrap().starts_with("#include \"sc_runtime.h\""));
+        let fb = m[2]["content"].as_str().unwrap();
+        assert!(fb.contains("candidate.cpp:2:14: error: unused variable 'saved_rbp'"), "{fb}");
+        assert!(fb.contains("-std=c++20 -Werror"));
+        assert_eq!(j.values[0]["custom_id"], "cpp-1009200c0");
+        // Seleção multi-arquivo + filtro: namespace GB só pega métodos GB::.
+        a.out = d.join("ns.jsonl");
+        a.mode = Mode::HaikuCommands;
+        a.model = "claude-haiku-4-5".into();
+        a.filter.namespaces = vec!["EA".into()];
+        assert!(run(&a).is_err());
+        a.filter.namespaces = vec!["GB".into()];
+        a.split_requests = 1;
+        let (_, est) = run(&a).unwrap();
+        assert_eq!(est.requests, 2);
+        assert!(part_path(&a.out, 1).exists() && part_path(&a.out, 2).exists());
     }
 }

@@ -163,6 +163,11 @@ pub fn parse_lifted(src: &str) -> Result<LiftedFile> {
             i = j;
             continue;
         }
+        // Tabelas auxiliares de D7 (`static const ScEhFilter sc_eh_<addr>_a1[] = ...;`) entre o
+        // cabeçalho e a definição: fazem parte do código da função.
+        while j < lines.len() && lines[j].starts_with("static ") && !re_def().is_match(lines[j]) {
+            j += 1;
+        }
         let Some(d) = lines.get(j).and_then(|l| re_def().captures(l)) else {
             bail!("linha {}: cabeçalho de 0x{addr:x} sem definição `extern \"C\" void sc_fn_...` em seguida", start + 1);
         };
@@ -218,6 +223,7 @@ extern "C" void sc_fn_1009200c0(CpuCtx *ctx);
 // 0x1009200c0 size=0x80 "__ZN2GB14cEcoGameEffectC2EPNS_19cEcoGameDescriptionE"
 // __ZN2GB14cEcoGameEffectC2EPNS_19cEcoGameDescriptionE (guest 0x1009200c0) — 3 instruções, 1 blocos
 // D2: flags por liveness | vivas na entrada: -
+static const ScEhFilter sc_eh_1009200c0_a1[] = {{1, 0u, 0x0ull, nullptr}};
 extern "C" void sc_fn_1009200c0(CpuCtx *ctx) {
     { // 0x1009200cd: call 0x100920140
         sc_push64_stack(ctx, sc_img(ctx, 0x9200d2ull));

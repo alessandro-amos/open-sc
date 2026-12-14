@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use sc_migrate::schema::Mode;
-use sc_migrate::{api, apply, batch, prepare, verify};
+use sc_migrate::{api, apply, batch, bulk, prepare, verify};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -69,15 +69,59 @@ enum Cmd {
         /// Diretório dos headers .h gerados pelo Passo 5.1.
         #[arg(long)]
         headers: Option<PathBuf>,
+        /// Arquivo levantado (repetível).
         #[arg(long)]
-        recomp_file: PathBuf,
-        #[arg(long, value_enum)]
-        mode: Mode,
+        recomp_file: Vec<PathBuf>,
+        /// Diretório varrido recursivamente por *.cpp levantados (repetível; ordem por caminho + endereço).
+        #[arg(long)]
+        recomp_dir: Vec<PathBuf>,
+        #[arg(long, value_enum, required_unless_present = "retry_from_verify")]
+        mode: Option<Mode>,
         /// Id do modelo (p.ex. claude-haiku-4-5-20251001, claude-haiku-5-5, claude-sonnet-5-5).
-        #[arg(long)]
-        model: String,
+        /// Na Rodada 2 (--retry-from-verify), padrão = o modelo do JSONL anterior.
+        #[arg(long, required_unless_present = "retry_from_verify")]
+        model: Option<String>,
         #[arg(long)]
         out: PathBuf,
+        /// Só funções cujo nome demangled começa com `<NS>::` (repetível: GB, SC, SP).
+        #[arg(long = "namespace")]
+        namespaces: Vec<String>,
+        /// Pula eastl::/std::/rw::, inicializadores globais, thunks, funções de 1 instrução e destrutores ≤ 16 B.
+        #[arg(long)]
+        skip_trivial: bool,
+        /// Só métodos de classe (pula funções livres).
+        #[arg(long)]
+        methods_only: bool,
+        /// Não reenvia funções já presentes neste JSONL de lote (repetível).
+        #[arg(long)]
+        exclude_jsonl: Vec<PathBuf>,
+        /// Envia a listagem x86 (comentários do levantado) em vez do C++ levantado (~5–10× menos tokens).
+        #[arg(long)]
+        asm_only: bool,
+        /// Tamanho mínimo de máquina (bytes).
+        #[arg(long, default_value_t = 0)]
+        min_size: u64,
+        /// Tamanho máximo de máquina (bytes; 0 = sem teto).
+        #[arg(long, default_value_t = 0)]
+        max_size: u64,
+        /// Teto de requisições no total (após filtros).
+        #[arg(long)]
+        max_requests: Option<usize>,
+        /// Divide em <out>_partNN.jsonl acima de N requisições por lote.
+        #[arg(long, default_value_t = prepare::DEFAULT_SPLIT_REQUESTS)]
+        split_requests: usize,
+        /// Divide em <out>_partNN.jsonl acima de N bytes por lote.
+        #[arg(long, default_value_t = prepare::DEFAULT_SPLIT_BYTES)]
+        split_bytes: usize,
+        /// Rodada 2: verify.json do verify-report; reenvia só as funções que não compilaram, com o diagnóstico.
+        #[arg(long, requires = "prev_jsonl")]
+        retry_from_verify: Option<PathBuf>,
+        /// JSONL da Rodada 1 (prompts originais).
+        #[arg(long)]
+        prev_jsonl: Option<PathBuf>,
+        /// Diretório dos candidatos da Rodada 1 (padrão: o gravado no verify.json).
+        #[arg(long)]
+        retry_candidates: Option<PathBuf>,
         /// max_tokens por requisição (padrão: 4096 haiku-commands, 16000 migrate-cpp).
         #[arg(long)]
         max_tokens: Option<u32>,
@@ -195,6 +239,49 @@ enum Cmd {
         /// Não roda a verificação pós-aplicação (clangd novo; rollback se surgir erro).
         #[arg(long)]
         no_verify: bool,
+        /// Só comandos destas classes (repetível).
+        #[arg(long = "class")]
+        classes: Vec<String>,
+    },
+    /// Agrega votos de vários lotes haiku-commands num renames.toml unificado (promoção mecânica a approved).
+    AggregateRenames {
+        /// meta.json de cada lote (repetível; pareado por ordem com --results).
+        #[arg(long, required = true)]
+        meta: Vec<PathBuf>,
+        /// results.jsonl de cada lote (repetível; mesma ordem de --meta).
+        #[arg(long, required = true)]
+        results: Vec<PathBuf>,
+        /// Headers do Passo 5.1 (membros conferidos aqui).
+        #[arg(long, default_value = "out/phase5/headers")]
+        headers: PathBuf,
+        #[arg(long, default_value = "metadata/renames.toml")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        min_votes: u32,
+        /// Fração mínima dos votos do membro para o destino mais votado (0..1).
+        #[arg(long, default_value_t = 2.0 / 3.0)]
+        min_share: f64,
+        /// Resumo JSON.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Aplicador determinístico de renames aprovados sobre uma cópia dos headers do Passo 5.1.
+    ApplyHeaderRenames {
+        #[arg(long, default_value = "metadata/renames.toml")]
+        renames: PathBuf,
+        /// Árvore de origem (copiada para --out antes de aplicar; igual a --out = in-place).
+        #[arg(long, default_value = "out/phase5/headers")]
+        headers: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        include_proposed: bool,
+        /// Classe qualificada a não tocar (repetível; p.ex. já renomeada via clangd).
+        #[arg(long = "skip-class")]
+        skip_classes: Vec<String>,
+        /// Só estas classes (repetível).
+        #[arg(long = "only-class")]
+        only_classes: Vec<String>,
     },
     /// Compila candidatos em paralelo e gera a tabela de métricas do funil.
     VerifyReport {
@@ -235,9 +322,23 @@ fn run() -> Result<i32> {
             annotations,
             headers,
             recomp_file,
+            recomp_dir,
             mode,
             model,
             out,
+            namespaces,
+            skip_trivial,
+            methods_only,
+            asm_only,
+            exclude_jsonl,
+            min_size,
+            max_size,
+            max_requests,
+            split_requests,
+            split_bytes,
+            retry_from_verify,
+            prev_jsonl,
+            retry_candidates,
             max_tokens,
             effort,
             no_structured,
@@ -247,23 +348,45 @@ fn run() -> Result<i32> {
             api,
             price,
         } => {
-            let a = prepare::PrepareArgs {
-                types,
-                allow_missing_types,
-                annotations,
-                headers,
-                recomp_file,
-                mode,
-                model,
-                out,
-                max_tokens,
-                effort,
-                no_structured,
-                only,
-                limit,
-                price_override: price.get(),
+            let (j, est) = if let Some(vj) = retry_from_verify {
+                prepare::retry(&prepare::RetryArgs {
+                    verify_json: vj,
+                    prev_jsonl: prev_jsonl.expect("clap: requires"),
+                    candidates: retry_candidates,
+                    out,
+                    model,
+                    max_tokens,
+                    price_override: price.get(),
+                })?
+            } else {
+                let mut exclude_addrs = std::collections::BTreeSet::new();
+                for j in &exclude_jsonl {
+                    exclude_addrs.extend(prepare::jsonl_addrs(j)?);
+                }
+                let a = prepare::PrepareArgs {
+                    types,
+                    allow_missing_types,
+                    annotations,
+                    headers,
+                    recomp_files: recomp_file,
+                    recomp_dirs: recomp_dir,
+                    mode: mode.expect("clap: required"),
+                    model: model.expect("clap: required"),
+                    out,
+                    max_tokens,
+                    effort,
+                    no_structured,
+                    only,
+                    limit,
+                    price_override: price.get(),
+                    filter: prepare::Filter { namespaces, skip_trivial, min_size, max_size, methods_only, exclude_addrs },
+                    asm_only,
+                    max_requests,
+                    split_requests: split_requests.max(1),
+                    split_bytes: split_bytes.max(1024),
+                };
+                prepare::run(&a)?
             };
-            let (j, est) = prepare::run(&a)?;
             let est = if count_tokens {
                 let c = api.client()?;
                 let exact = batch::count_tokens(&c, &j)?;
@@ -313,10 +436,23 @@ fn run() -> Result<i32> {
             batch::fetch(client.as_ref(), &a)?;
             Ok(0)
         }
-        Cmd::ApplyRenames { renames, compile_commands, clangd, headers, root, dry_run, include_proposed, allow_errors, force_field_types, clangd_log, no_verify } => {
-            let a = apply::ApplyArgs { renames, compile_commands, clangd, headers, root, dry_run, include_proposed, allow_errors, force_field_types, clangd_log, no_verify };
+        Cmd::ApplyRenames { renames, compile_commands, clangd, headers, root, dry_run, include_proposed, allow_errors, force_field_types, clangd_log, no_verify, classes } => {
+            let a = apply::ApplyArgs { renames, compile_commands, clangd, headers, root, dry_run, include_proposed, allow_errors, force_field_types, clangd_log, no_verify, classes };
             let r = apply::run(&a)?;
             apply::print_report(&r, a.dry_run);
+            Ok(0)
+        }
+        Cmd::AggregateRenames { meta, results, headers, out, min_votes, min_share, report } => {
+            if meta.len() != results.len() {
+                bail!("--meta ({}) e --results ({}) precisam vir em pares", meta.len(), results.len());
+            }
+            let a = bulk::AggregateArgs { batches: meta.into_iter().zip(results).collect(), headers, out, min_votes, min_share, report };
+            bulk::aggregate(&a)?;
+            Ok(0)
+        }
+        Cmd::ApplyHeaderRenames { renames, headers, out, include_proposed, skip_classes, only_classes } => {
+            let a = bulk::HeaderApplyArgs { renames, headers, out, include_proposed, skip_classes: skip_classes.into_iter().collect(), only_classes: only_classes.into_iter().collect() };
+            bulk::apply_headers(&a)?;
             Ok(0)
         }
         Cmd::VerifyReport { candidates, cxx, mut includes, extra_flags, jobs, diff_results, ticks_results, out_md, out_json, require_all } => {

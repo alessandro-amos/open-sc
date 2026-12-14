@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+/// Linhas de diagnóstico guardadas por candidato (alimentam a Rodada 2).
+pub const MAX_DIAG_LINES: usize = 60;
+
 pub const BASE_FLAGS: &[&str] = &["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-DSC_TSO=1"];
 
 pub struct VerifyArgs {
@@ -40,6 +43,10 @@ pub struct Row {
 
 #[derive(Debug, Serialize)]
 pub struct VerifySummary {
+    /// Diretório dos candidatos e linha de compilação (usados por `prepare --retry-from-verify`).
+    pub candidates: String,
+    pub cxx: String,
+    pub flags: Vec<String>,
     pub total: usize,
     pub compiled: usize,
     pub diff_passed: Option<usize>,
@@ -113,7 +120,7 @@ fn compile_one(cxx: &Path, flags: &[String], file: &Path, obj: &Path) -> (bool, 
     match o {
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).to_string();
-            let first: String = err.lines().take(12).collect::<Vec<_>>().join("\n");
+            let first: String = err.lines().take(MAX_DIAG_LINES).collect::<Vec<_>>().join("\n");
             (o.status.success() && err.trim().is_empty(), first)
         }
         Err(e) => (false, format!("não executou {}: {e}", cxx.display())),
@@ -180,6 +187,9 @@ pub fn run(a: &VerifyArgs) -> Result<VerifySummary> {
         });
     }
     let s = VerifySummary {
+        candidates: a.candidates.to_string_lossy().to_string(),
+        cxx: a.cxx.to_string_lossy().to_string(),
+        flags: flags.clone(),
         total: rows.len(),
         compiled: rows.iter().filter(|r| r.compiled).count(),
         diff_passed: diff.as_ref().map(|_| rows.iter().filter(|r| r.compiled && r.diff == Some(true)).count()),

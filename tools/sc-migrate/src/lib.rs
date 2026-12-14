@@ -4,6 +4,7 @@
 pub mod api;
 pub mod apply;
 pub mod batch;
+pub mod bulk;
 pub mod extract;
 pub mod factual;
 pub mod lsp;

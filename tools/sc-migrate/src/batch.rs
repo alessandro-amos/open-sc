@@ -35,6 +35,113 @@ pub fn check_message(msg: &Value, custom_id: &str) -> Result<Parsed> {
     validate(mode, addr, &v)
 }
 
+// ------------------------------------------------------------------ auto-declarador
+
+/// Passo mecânico determinístico aplicado a cada candidato `migrate-cpp`: todo identificador
+/// `sc_fn_<hex>` usado no código (exceto a própria função) sem declaração `extern "C" void
+/// sc_fn_<hex>(` ganha `extern "C" void sc_fn_<hex>(CpuCtx *ctx);`, em ordem de endereço, logo após
+/// o último `#include` (ou no topo, se não houver). Devolve (código, endereços declarados).
+pub fn auto_declare(code: &str, self_addr: u64) -> (String, Vec<u64>) {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static USE: OnceLock<Regex> = OnceLock::new();
+    static DECL: OnceLock<Regex> = OnceLock::new();
+    let use_re = USE.get_or_init(|| Regex::new(r"\bsc_fn_([0-9a-fA-F]+)\b").unwrap());
+    let decl_re = DECL.get_or_init(|| Regex::new(r#"extern\s+"C"\s+void\s+sc_fn_([0-9a-fA-F]+)\s*\("#).unwrap());
+    // Ignora menções em comentários `//` e `/* */` e em literais de string.
+    let stripped = strip_comments_and_strings(code);
+    let declared: std::collections::BTreeSet<u64> =
+        decl_re.captures_iter(&stripped).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).collect();
+    let mut need: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for c in use_re.captures_iter(&stripped) {
+        if let Ok(a) = u64::from_str_radix(&c[1], 16) {
+            if a != self_addr && !declared.contains(&a) {
+                need.insert(a);
+            }
+        }
+    }
+    if need.is_empty() {
+        return (code.to_string(), vec![]);
+    }
+    let mut block = String::from("// auto-declarador (sc-migrate batch-fetch): funções guest chamadas por este candidato\n");
+    for a in &need {
+        let _ = writeln!(block, "extern \"C\" void sc_fn_{a:x}(CpuCtx *ctx);");
+    }
+    // Ponto de inserção: depois da última linha `#include` de nível superior.
+    let mut insert_at = 0usize;
+    let mut pos = 0usize;
+    for line in code.split_inclusive('\n') {
+        if line.trim_start().starts_with("#include") {
+            insert_at = pos + line.len();
+        }
+        pos += line.len();
+    }
+    let mut out = String::with_capacity(code.len() + block.len() + 2);
+    out.push_str(&code[..insert_at]);
+    if insert_at > 0 && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if insert_at > 0 {
+        out.push('\n');
+    }
+    out.push_str(&block);
+    if insert_at == 0 {
+        out.push('\n');
+    }
+    out.push_str(&code[insert_at..]);
+    (out, need.into_iter().collect())
+}
+
+/// Substitui comentários e literais de string/char por espaços (mantém offsets e quebras de linha).
+fn strip_comments_and_strings(code: &str) -> String {
+    let b = code.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+        } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            out.extend_from_slice(b"  ");
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/') {
+                out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            if i < b.len() {
+                out.extend_from_slice(b"  ");
+                i += 2;
+            }
+        } else if c == b'"' || c == b'\'' {
+            // `extern "C"` precisa sobreviver: preserva literais curtos sem identificadores sc_fn_.
+            let q = c;
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != q && b[i] != b'\n' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            let end = (i + 1).min(b.len());
+            let lit = &b[start..end];
+            if lit.windows(6).any(|w| w == b"sc_fn_") {
+                out.extend(std::iter::repeat_n(b' ', lit.len()));
+            } else {
+                out.extend_from_slice(lit);
+            }
+            i = end;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 // ------------------------------------------------------------------ smoke-test
 
 pub struct SmokeOutcome {
@@ -271,6 +378,12 @@ pub struct FetchSummary {
     pub actual_cost_usd: f64,
     pub renames_appended: usize,
     pub candidates_written: usize,
+    /// Respostas migrate-cpp salvas item a item (código válido, metadados inválidos descartados).
+    pub salvaged: usize,
+    /// Candidatos que receberam declarações `extern "C"` injetadas pelo auto-declarador.
+    pub candidates_patched: usize,
+    /// Total de declarações `extern "C" void sc_fn_<hex>(CpuCtx *ctx);` injetadas.
+    pub decls_injected: usize,
     pub rows: Vec<Value>,
 }
 
@@ -342,7 +455,25 @@ pub fn fetch(client: Option<&Client>, a: &FetchArgs) -> Result<FetchSummary> {
                 let ot = msg.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 s.input_tokens += it;
                 s.output_tokens += ot;
-                match check_message(msg, &id) {
+                // migrate-cpp: salva o código quando só field_names/const_names são inválidos.
+                let checked = match check_message(msg, &id) {
+                    Err(e) => match (|| -> Result<Parsed> {
+                        let (mode, addr) = parse_custom_id(&id).ok_or_else(|| anyhow!("custom_id"))?;
+                        if mode != schema::Mode::MigrateCpp {
+                            bail!("não salvável");
+                        }
+                        let v = parse_json_text(&message_text(msg)?)?;
+                        let (m, dropped) = schema::salvage_migrated(addr, &v)?;
+                        s.salvaged += 1;
+                        eprintln!("{id}: salvo item a item ({dropped} field/const_names inválidos descartados; erro original: {e:#})");
+                        Ok(Parsed::Migrated(m))
+                    })() {
+                        Ok(p) => Ok(p),
+                        Err(_) => Err(e),
+                    },
+                    ok => ok,
+                };
+                match checked {
                     Ok(Parsed::Commands(c)) => {
                         s.succeeded_valid += 1;
                         row["detail"] = json!(format!("{} renames, {} consts, {} field_types, {} locals", c.renames.len(), c.const_names.len(), c.field_types.len(), c.local_renames.len()));
@@ -381,7 +512,12 @@ pub fn fetch(client: Option<&Client>, a: &FetchArgs) -> Result<FetchSummary> {
                         if !m.notes.is_empty() {
                             let _ = writeln!(c, "// notas do modelo: {}", sanitize_comment(&m.notes));
                         }
-                        c.push_str(&m.cpp_code);
+                        let (code, injected) = auto_declare(&m.cpp_code, addr);
+                        s.decls_injected += injected.len();
+                        if !injected.is_empty() {
+                            s.candidates_patched += 1;
+                        }
+                        c.push_str(&code);
                         if !c.ends_with('\n') {
                             c.push('\n');
                         }
@@ -480,6 +616,41 @@ pub fn fetch(client: Option<&Client>, a: &FetchArgs) -> Result<FetchSummary> {
             evidence: None,
         });
     }
+    // Mesmo destino para dois membros da mesma classe (o validador do TOML rejeita): o mais votado
+    // fica; empate ou perdedores viram `conflict`.
+    {
+        let mut by: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        for (i, r) in new.rename.iter().enumerate() {
+            if r.status != EntryStatus::Conflict {
+                by.entry((r.scope.clone(), r.to.clone())).or_default().push(i);
+            }
+        }
+        for (_, mut g) in by {
+            if g.len() < 2 {
+                continue;
+            }
+            g.sort_by(|&x, &y| new.rename[y].votes.cmp(&new.rename[x].votes).then(new.rename[x].from.cmp(&new.rename[y].from)));
+            let tie = new.rename[g[0]].votes == new.rename[g[1]].votes;
+            for (k, &i) in g.iter().enumerate() {
+                if k > 0 || tie {
+                    new.rename[i].status = EntryStatus::Conflict;
+                }
+            }
+        }
+    }
+    // Entradas já existentes no arquivo com o mesmo destino também conflitam.
+    if a.renames_out.exists() {
+        if let Ok(ex) = RenamesFile::load(&a.renames_out) {
+            let taken: std::collections::BTreeSet<(String, String)> =
+                ex.rename.iter().filter(|r| r.status != EntryStatus::Conflict && r.status != EntryStatus::Rejected).map(|r| (r.scope.clone(), r.to.clone())).collect();
+            let keys: std::collections::BTreeSet<(String, String)> = ex.rename.iter().map(|r| (r.scope.clone(), r.from.clone())).collect();
+            for r in new.rename.iter_mut() {
+                if !keys.contains(&(r.scope.clone(), r.from.clone())) && taken.contains(&(r.scope.clone(), r.to.clone())) {
+                    r.status = EntryStatus::Conflict;
+                }
+            }
+        }
+    }
     s.renames_appended = renames::append_entries(&a.renames_out, &new, &format!("sc-migrate batch-fetch {} ({model})", meta.batch_id))?;
 
     // Relatório.
@@ -495,11 +666,13 @@ pub fn fetch(client: Option<&Client>, a: &FetchArgs) -> Result<FetchSummary> {
     let pct = |n: usize| if s.total == 0 { 0.0 } else { 100.0 * n as f64 / s.total as f64 };
     let _ = writeln!(md, "| sucesso + esquema válido | {} ({:.1}%) |", s.succeeded_valid, pct(s.succeeded_valid));
     let _ = writeln!(md, "| sucesso + esquema inválido | {} |", s.succeeded_invalid);
+    let _ = writeln!(md, "| salvas item a item (migrate-cpp, metadados inválidos descartados) | {} |", s.salvaged);
     let _ = writeln!(md, "| errored / canceled / expired | {} / {} / {} |", s.errored, s.canceled, s.expired);
     let _ = writeln!(md, "| tokens (in / out) | {} / {} |", s.input_tokens, s.output_tokens);
     let _ = writeln!(md, "| custo real (preço batch) | US$ {:.4} (estimado: US$ {:.4}, teto US$ {:.4}) |", s.actual_cost_usd, meta.estimate.expected_cost_usd, meta.estimate.upper_bound_cost_usd);
     let _ = writeln!(md, "| comandos novos em {} | {} |", a.renames_out.display(), s.renames_appended);
     let _ = writeln!(md, "| candidatos .cpp em {} | {} |", a.candidates_dir.display(), s.candidates_written);
+    let _ = writeln!(md, "| auto-declarador (extern \"C\" sc_fn_*) | {} candidatos, {} declarações |", s.candidates_patched, s.decls_injected);
     let _ = writeln!(md, "\n| custom_id | função | resultado | detalhe |\n|---|---|---|---|");
     for r in &s.rows {
         let d = match &r["detail"] {
@@ -554,4 +727,37 @@ pub fn count_tokens(client: &Client, j: &crate::prepare::Jsonl) -> Result<Vec<u6
         out.push(r.get("input_tokens").and_then(Value::as_u64).ok_or_else(|| anyhow!("count_tokens sem input_tokens"))?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_declare_injects_sorted_after_includes() {
+        let code = "#include \"sc_runtime.h\"\n#include \"sc_lift_rt.h\"\n\n// chama sc_fn_dead (comentário, ignorado)\nextern \"C\" void sc_fn_100920140(CpuCtx *ctx) {\n    sc_fn_1009206f0(ctx);\n    sc_fn_1009206e0(ctx);\n    sc_fn_1009206e0(ctx);\n    sc_fn_100920140(ctx);\n}\n";
+        let (out, got) = auto_declare(code, 0x100920140);
+        assert_eq!(got, vec![0x1009206e0, 0x1009206f0]);
+        let i_inc = out.find("#include \"sc_lift_rt.h\"").unwrap();
+        let i_d1 = out.find("extern \"C\" void sc_fn_1009206e0(CpuCtx *ctx);").unwrap();
+        let i_d2 = out.find("extern \"C\" void sc_fn_1009206f0(CpuCtx *ctx);").unwrap();
+        let i_def = out.find("extern \"C\" void sc_fn_100920140(CpuCtx *ctx) {").unwrap();
+        assert!(i_inc < i_d1 && i_d1 < i_d2 && i_d2 < i_def);
+        assert!(!out.contains("sc_fn_dead(CpuCtx"));
+        // Idempotente: rodar de novo não injeta nada.
+        let (out2, got2) = auto_declare(&out, 0x100920140);
+        assert!(got2.is_empty());
+        assert_eq!(out2, out);
+    }
+
+    #[test]
+    fn auto_declare_respects_existing_and_no_includes() {
+        let code = "extern \"C\" void sc_fn_2(CpuCtx *ctx);\nextern \"C\" void sc_fn_1(CpuCtx *ctx) { sc_fn_2(ctx); sc_fn_3(ctx); }\n";
+        let (out, got) = auto_declare(code, 1);
+        assert_eq!(got, vec![3]);
+        assert!(out.starts_with("// auto-declarador"));
+        assert_eq!(out.matches("void sc_fn_2(").count(), 1);
+        let s = "const char *k = \"sc_fn_77\";\nextern \"C\" void sc_fn_1(CpuCtx *ctx) {}\n";
+        assert!(auto_declare(s, 1).1.is_empty(), "literais de string não contam");
+    }
 }
