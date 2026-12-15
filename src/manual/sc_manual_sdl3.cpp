@@ -733,15 +733,14 @@ void translate_event(CpuCtx *ctx, const SDL_Event &e) {
         c.pw = e.window.data1;
         c.ph = e.window.data2;
         if (c.canvas) write_rect(c.canvas + 0x10, 0, 0, c.pw, c.ph);
-        c.resize_pending = true;
+        if (!c.fullscreen) c.resize_pending = true;
         break;
     case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
         c.fullscreen = true;
-        c.resize_pending = true;
+        c.resize_pending = false;
         break;
     case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
         c.fullscreen = false;
-        c.resize_pending = true;
         break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         c.active = true;
@@ -1718,7 +1717,7 @@ static bool canvas_frame(CpuCtx *ctx) {
     if (dt > cfg.dt_max) dt = cfg.dt_max;
     if (dt < 0) dt = 0;
 
-    if (c.canvas && c.resize_pending && c.pw > 0 && c.ph > 0) {
+    if (c.canvas && c.resize_pending && !c.fullscreen && c.pw > 0 && c.ph > 0) {
         c.resize_pending = false;
         send_move_event(ctx, kMoveResizeRenderer, c.pw, c.ph);
     }
@@ -1862,11 +1861,14 @@ void sc_fn_100232940(CpuCtx *ctx) {
         }
         int pw = w, ph = h;
         SDL_GetWindowSizeInPixels(win.sdl, &pw, &ph);
-        if (pw != c.pw || ph != c.ph) {
+        if (pw > 0 && ph > 0) {
             c.pw = pw;
             c.ph = ph;
-            c.resize_pending = true;
         }
+        /* Não marcar resize_pending aqui: SetClientArea já é chamado de dentro de SP::cRenderer::Flip!
+         * Reenviar CanvasMoveEvent(0x22) faria cSimCityApp::HandleMessage chamar Flip(fullscreen=false),
+         * expulsando o jogo do modo fullscreen no frame seguinte. */
+        c.resize_pending = false;
     }
 #else
     if (w > 0 && h > 0) {
@@ -1929,6 +1931,7 @@ void sc_fn_100233030(CpuCtx *ctx) {
     CanvasState &c = C();
 #if defined(SC_HAVE_SDL3)
     if (W().sdl && !G().cfg.hidden && v != c.fullscreen) {
+        c.fullscreen = v;
         if (v) {
             apply_fullscreen_mode(W().sdl, c.pw, c.ph, c.want_high_dpi);
         } else {
@@ -1941,8 +1944,9 @@ void sc_fn_100233030(CpuCtx *ctx) {
         if (pw > 0 && ph > 0) {
             c.pw = pw;
             c.ph = ph;
-            c.resize_pending = true;
         }
+        /* Nunca disparar CanvasMoveEvent(0x22) ao entrar/sair de fullscreen (evita Flip(false) no frame seguinte). */
+        c.resize_pending = false;
         write_rect(self + 0x10, 0, 0, c.pw, c.ph);
     }
 #else
