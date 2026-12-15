@@ -2038,13 +2038,22 @@ void fv_setsize(CpuCtx *ctx) { /* SetSize(IntSize) por valor: rsi = w | h << 32 
     if (ViewRef v = self_view(ctx); v && v->view && w > 0 && h > 0) v->view->Resize(uint32_t(w), uint32_t(h));
     ret(ctx);
 }
+void apply_view_zoom(const ViewRef &v, float z) {
+    if (!v) return;
+    const float clamped = std::clamp(std::isfinite(z) && z > 0.0f ? z : 1.0f, 0.25f, 4.0f);
+    v->zoom = clamped;
+    if (v->view) {
+        v->view->set_device_scale(double(clamped));
+        v->view->set_needs_paint(true);
+    }
+}
 void fv_get_zoom(CpuCtx *ctx) {
     ViewRef v = self_view(ctx);
     set_xmm0_f32(ctx, v ? v->zoom : 1.0f);
     ret_u64(ctx, 0);
 }
 void fv_set_zoom(CpuCtx *ctx) {
-    if (ViewRef v = self_view(ctx)) v->zoom = ctx->xmm[0].f32[0];
+    apply_view_zoom(self_view(ctx), ctx->xmm[0].f32[0]);
     ret(ctx);
 }
 
@@ -2514,7 +2523,7 @@ void ul_resize(CpuCtx *ctx) {
     ret(ctx);
 }
 void ul_set_zoom(CpuCtx *ctx) {
-    if (ViewRef v = self_this(ctx)) v->zoom = ctx->xmm[0].f32[0];
+    apply_view_zoom(self_this(ctx), ctx->xmm[0].f32[0]);
     ret(ctx);
 }
 void ul_get_zoom(CpuCtx *ctx) {
@@ -2563,10 +2572,11 @@ ul::MouseEvent::Button ul_button(uint32_t b) {
     }
 }
 void fire_mouse(const ViewRef &v, ul::MouseEvent::Type type, float x, float y, ul::MouseEvent::Button b) {
+    const double scale = (v && v->view && v->view->device_scale() > 0.0) ? v->view->device_scale() : 1.0;
     ul::MouseEvent e;
     e.type = type;
-    e.x = int(x);
-    e.y = int(y);
+    e.x = int(std::lround(double(x) / scale));
+    e.y = int(std::lround(double(y) / scale));
     e.button = b;
     v->view->FireMouseEvent(e);
     ++S().stats.input_events;

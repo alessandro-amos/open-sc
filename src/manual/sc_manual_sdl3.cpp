@@ -46,6 +46,10 @@
 #endif
 #include <OpenGL/gl3.h>
 #include <SDL3/SDL.h>
+#if defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/objc.h>
+#endif
 
 #include "sc_gl_backend.h"
 #include "sc_ui_overlay.h"
@@ -1317,36 +1321,69 @@ void populate_display_modes(SDL_DisplayID d, bool high_dpi) {
     sc_shims_set_display_modes(modes.data(), modes.size(), {desk_w, desk_h, hz});
 }
 
-/* Seleciona o melhor SDL_DisplayMode exclusivo para Direct-to-Display no macOS (sem Spaces). */
-void apply_fullscreen_mode(SDL_Window *sdl, int target_w, int target_h, bool high_dpi) {
+/* Seleciona o melhor SDL_DisplayMode exclusivo para Direct-to-Display no macOS (sem Spaces).
+ * Se nenhum modo exclusivo bater ou SDL recusar, usa fullscreen borderless nativo (nullptr), que
+ * no macOS moderno também entra em Direct-to-Display / Game Mode sem voltar para janela. */
+void apply_fullscreen_mode(SDL_Window *sdl, int target_pw, int target_ph, bool high_dpi) {
     if (!sdl) return;
     const SDL_DisplayID d = SDL_GetDisplayForWindow(sdl);
-    SDL_DisplayMode chosen{};
-    bool found = false;
-    int n_fs = 0;
-    if (SDL_DisplayMode **fs = d ? SDL_GetFullscreenDisplayModes(d, &n_fs) : nullptr) {
-        for (int i = 0; i < n_fs; ++i) {
-            if (!fs[i]) continue;
-            const int pw = int(fs[i]->w * (fs[i]->pixel_density > 0.0f ? fs[i]->pixel_density : 1.0f));
-            const int ph = int(fs[i]->h * (fs[i]->pixel_density > 0.0f ? fs[i]->pixel_density : 1.0f));
-            if ((pw == target_w && ph == target_h) || (fs[i]->w == target_w && fs[i]->h == target_h)) {
-                chosen = *fs[i];
-                found = true;
-                break;
+    const SDL_DisplayMode *desk = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
+    const float desk_dens = (desk && desk->pixel_density > 0.0f) ? desk->pixel_density : 1.0f;
+    const int desk_pw = desk ? int(desk->w * desk_dens) : 0;
+    const int desk_ph = desk ? int(desk->h * desk_dens) : 0;
+
+    /* Se pediu a resolução nativa do desktop (em pontos ou pixels), fullscreen desktop (nullptr)
+     * entra instantaneamente em Direct-to-Display sem piscar o monitor nem falhar em telas ProMotion. */
+    const bool matches_desk =
+        desk && ((target_pw == desk->w && target_ph == desk->h) || (target_pw == desk_pw && target_ph == desk_ph));
+    bool set_exclusive = false;
+    if (!matches_desk && d && target_pw > 0 && target_ph > 0) {
+        SDL_DisplayMode chosen{};
+        bool found = false;
+        int n_fs = 0;
+        if (SDL_DisplayMode **fs = SDL_GetFullscreenDisplayModes(d, &n_fs)) {
+            for (int i = 0; i < n_fs; ++i) {
+                if (!fs[i]) continue;
+                const float fd = fs[i]->pixel_density > 0.0f ? fs[i]->pixel_density : 1.0f;
+                const int pw = int(fs[i]->w * fd);
+                const int ph = int(fs[i]->h * fd);
+                if ((pw == target_pw && ph == target_ph) || (fs[i]->w == target_pw && fs[i]->h == target_ph)) {
+                    chosen = *fs[i];
+                    found = true;
+                    break;
+                }
             }
+            SDL_free(fs);
         }
-        SDL_free(fs);
+        if (!found) {
+            const float dens = high_dpi ? pixel_density() : 1.0f;
+            const int lw = std::max(320, int(target_pw / (dens > 0.0f ? dens : 1.0f)));
+            const int lh = std::max(240, int(target_ph / (dens > 0.0f ? dens : 1.0f)));
+            found = SDL_GetClosestFullscreenDisplayMode(d, lw, lh, 0.0f, high_dpi, &chosen);
+        }
+        if (found) set_exclusive = SDL_SetWindowFullscreenMode(sdl, &chosen);
     }
-    if (!found && d) {
-        const float dens = high_dpi ? pixel_density() : 1.0f;
-        const int lw = std::max(320, int(target_w / (dens > 0.0f ? dens : 1.0f)));
-        const int lh = std::max(240, int(target_h / (dens > 0.0f ? dens : 1.0f)));
-        found = SDL_GetClosestFullscreenDisplayMode(d, lw, lh, 0.0f, high_dpi, &chosen);
+    if (!set_exclusive) SDL_SetWindowFullscreenMode(sdl, nullptr);
+    if (!SDL_SetWindowFullscreen(sdl, true) && set_exclusive) {
+        SDL_SetWindowFullscreenMode(sdl, nullptr);
+        SDL_SetWindowFullscreen(sdl, true);
     }
-    SDL_SetWindowFullscreenMode(sdl, found ? &chosen : nullptr);
-    SDL_SetWindowFullscreen(sdl, true);
     SDL_SyncWindow(sdl);
 }
+
+#if defined(__APPLE__)
+void cocoa_set_best_resolution_surface(SDL_Window *sdl, bool enabled) {
+    if (!sdl) return;
+    id nswin = reinterpret_cast<id>(SDL_GetPointerProperty(SDL_GetWindowProperties(sdl), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr));
+    if (!nswin) return;
+    id view = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(nswin, sel_registerName("contentView"));
+    if (!view) return;
+    SEL setSel = sel_registerName("setWantsBestResolutionOpenGLSurface:");
+    if (reinterpret_cast<BOOL (*)(id, SEL, SEL)>(objc_msgSend)(view, sel_registerName("respondsToSelector:"), setSel)) {
+        reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(view, setSel, enabled ? YES : NO);
+    }
+}
+#endif
 
 bool window_init(CpuCtx *ctx, uint64_t self) {
     (void)ctx;
@@ -1798,7 +1835,10 @@ void sc_fn_100233910(CpuCtx *ctx) {
     ret(ctx);
 }
 
-/* void Canvas::SetClientArea(int x, int y, int w, int h, int) */
+/* void Canvas::SetClientArea(int x, int y, int w, int h, int)
+ * IMPORTANTE (provado no disassembly 0x100232940 e SP::cRenderer::Flip 0x1007bf730):
+ * O próprio SimCity já divide w,h por 2 quando Canvas::HasHighDPI() == true antes de chamar
+ * SetClientArea — logo (w, h) chegam SEMPRE em pontos lógicos (NSSize), nunca dividir por dens de novo! */
 void sc_fn_100232940(CpuCtx *ctx) {
     const uint64_t self = ctx->rdi;
     const int w = int(int32_t(ctx->rcx)), h = int(int32_t(ctx->r8));
@@ -1807,12 +1847,17 @@ void sc_fn_100232940(CpuCtx *ctx) {
     Window &win = W();
     if (win.sdl && w > 0 && h > 0) {
         if (c.fullscreen) {
-            if (!G().cfg.hidden) apply_fullscreen_mode(win.sdl, w, h, c.want_high_dpi);
+            if (!G().cfg.hidden) {
+                const float dens = c.want_high_dpi ? pixel_density() : 1.0f;
+                const int tpw = int(std::lround(w * (dens > 0.0f ? dens : 1.0f)));
+                const int tph = int(std::lround(h * (dens > 0.0f ? dens : 1.0f)));
+                apply_fullscreen_mode(win.sdl, tpw, tph, c.want_high_dpi);
+            }
         } else {
-            const float dens = c.want_high_dpi ? pixel_density() : 1.0f;
-            const int lw = std::max(320, int(w / (dens > 0.0f ? dens : 1.0f)));
-            const int lh = std::max(240, int(h / (dens > 0.0f ? dens : 1.0f)));
+            const int lw = std::max(640, w);
+            const int lh = std::max(480, h);
             SDL_SetWindowSize(win.sdl, lw, lh);
+            if (!G().cfg.hidden) SDL_SetWindowPosition(win.sdl, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
             SDL_SyncWindow(win.sdl);
         }
         int pw = w, ph = h;
@@ -1988,7 +2033,10 @@ void sc_fn_100233720(CpuCtx *ctx) {
     ret(ctx);
 }
 
-/* bool HasHighDPI() const / bool CanSetHighDPI() const / void SetHighDPI(bool) */
+/* bool HasHighDPI() const / bool CanSetHighDPI() const / void SetHighDPI(bool)
+ * Disassembly 0x100233750/7a0/7f0: CanSetHighDPI = backingScaleFactor > 1;
+ * SetHighDPI(bool) chama [contentView setWantsBestResolutionOpenGLSurface:v];
+ * HasHighDPI() = CanSetHighDPI() && wantsBestResolutionOpenGLSurface. */
 void sc_fn_100233750(CpuCtx *ctx) {
     bool r = false;
 #if defined(SC_HAVE_SDL3)
@@ -2004,8 +2052,28 @@ void sc_fn_1002337a0(CpuCtx *ctx) {
     ret_bool(ctx, r);
 }
 void sc_fn_1002337f0(CpuCtx *ctx) {
-    /* SDL_WINDOW_HIGH_PIXEL_DENSITY só vale na criação: guarda a preferência (--high-dpi decide). */
-    (void)ctx->rsi;
+    const bool v = (ctx->rsi & 0xFF) != 0;
+#if defined(SC_HAVE_SDL3)
+    CanvasState &c = C();
+    const bool allow = W().sdl && G().cfg.high_dpi && SDL_GetWindowDisplayScale(W().sdl) > 1.0f;
+    const bool target = allow && v;
+    if (target != c.want_high_dpi) {
+        c.want_high_dpi = target;
+#if defined(__APPLE__)
+        cocoa_set_best_resolution_surface(W().sdl, target);
+        SDL_SyncWindow(W().sdl);
+        int pw = c.pw, ph = c.ph;
+        SDL_GetWindowSizeInPixels(W().sdl, &pw, &ph);
+        if (pw > 0 && ph > 0 && (pw != c.pw || ph != c.ph)) {
+            c.pw = pw;
+            c.ph = ph;
+            c.resize_pending = true;
+        }
+#endif
+    }
+#else
+    (void)v;
+#endif
     ret(ctx);
 }
 
@@ -2173,9 +2241,9 @@ void sc_fn_1008a9780(CpuCtx *ctx) { SC_WEBKIT_BACKEND(0x1008a9780); webview_ret(
 /* ==== boot: EAMain / cAppSystem::PreInit / SPSystemInfo (15) ====================================== */
 
 /* bool GetFullScreenMode() / void SetFullScreenMode(bool) — preferência em NSUserDefaults no original
- * (OriginMac.mm); aqui em memória. SetFullScreenMode é chamado por SC::cGameUI::HandleMessage. */
+ * (OriginMac.mm); sincronizado com CanvasState::fullscreen. */
 static bool g_fullscreen_pref = false;
-void sc_fn_10004f5d0(CpuCtx *ctx) { ret_bool(ctx, g_fullscreen_pref); }
+void sc_fn_10004f5d0(CpuCtx *ctx) { ret_bool(ctx, g_fullscreen_pref || C().fullscreen); }
 void sc_fn_10004f610(CpuCtx *ctx) {
     g_fullscreen_pref = (ctx->rdi & 0xFF) != 0;
     ret(ctx);
