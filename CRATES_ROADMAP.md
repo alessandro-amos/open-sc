@@ -1,5 +1,7 @@
 # `open-sc` Clean-Room Rust Crate Roadmap (64 Crates · 12 Waves)
 
+> **New session / handoff?** Start with **[AGENT_PLAYBOOK.md](AGENT_PLAYBOOK.md)** for full project context, parallel-wave rules, technical invariants, and copy-paste verification commands.
+
 This workspace replaces 100% of the live SimCity engine piece by piece with idiomatic, `#![forbid(unsafe_code)]` clean-room Rust crates, linked into `sc_headless` and `sc_simcity` through a single unified staticlib (`crates/sc-ffi`) and validated bit-for-bit against the x86_64/Rosetta 2 oracle at the end of every wave.
 
 - **Total workspace crates:** **64** (2 tooling + 6 active/in-progress + 56 Wave 1–12 crates)
