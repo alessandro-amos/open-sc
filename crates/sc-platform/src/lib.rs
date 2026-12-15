@@ -1,42 +1,70 @@
-//! `sc-platform` — Cross-platform windowing, display modes, audio output, and OS integration.
-//!
-//! - **Wave:** 2 | **Tier:** M (~3.0k LOC)
-//! - **Replaces:** Core/UTFApp (EAApp/OSX), Spark/SPLib/OSX, src/manual/sc_manual_sdl3
-//! - **Planned external / OpenSCP deps:** winit, cpal, raw-window-handle
-//! - **Status:** Skeleton (Wave 0 workspace map).
-
 #![forbid(unsafe_code)]
+//! `sc-platform`: cross-platform windowing, display modes, audio output,
+//! paths and clocks, expressed as pure Rust traits with headless backends.
 
-use std::fmt;
-
+/// Crate identifier.
 pub const CRATE_NAME: &str = "sc-platform";
-pub const WAVE: u8 = 2;
 
-/// Domain error type for `sc-platform`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use core::fmt;
+
+pub mod audio;
+pub mod clock;
+pub mod display;
+pub mod paths;
+pub mod window;
+
+/// Errors produced by the platform layer.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    Unimplemented(&'static str),
+    /// A window or display configuration was invalid.
+    InvalidConfig(String),
+    /// An audio format was invalid.
+    InvalidFormat(String),
+    /// A path or locale was invalid.
+    InvalidPath(String),
+    /// No display modes were available.
+    NoModes,
+    /// The device is already running.
+    AlreadyRunning,
+    /// The device is not running.
+    NotRunning,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unimplemented(what) => write!(f, "sc-platform: unimplemented: {what}"),
+            Error::InvalidConfig(s) => write!(f, "invalid configuration: {s}"),
+            Error::InvalidFormat(s) => write!(f, "invalid audio format: {s}"),
+            Error::InvalidPath(s) => write!(f, "invalid path: {s}"),
+            Error::NoModes => write!(f, "no display modes available"),
+            Error::AlreadyRunning => write!(f, "device already running"),
+            Error::NotRunning => write!(f, "device not running"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-pub type Result<T> = std::result::Result<T, Error>;
+/// Crate result alias.
+pub type Result<T> = core::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn skeleton_metadata_is_consistent() {
-        assert_eq!(CRATE_NAME, "sc-platform");
-        assert_eq!(WAVE, 2);
+    fn error_display() {
+        assert!(Error::NoModes.to_string().contains("no display"));
+        assert!(Error::InvalidConfig("x".into()).to_string().contains('x'));
+        assert!(Error::InvalidFormat("y".into()).to_string().contains('y'));
+        assert!(Error::InvalidPath("z".into()).to_string().contains('z'));
+        assert!(Error::AlreadyRunning.to_string().contains("already"));
+        assert!(Error::NotRunning.to_string().contains("not running"));
+    }
+
+    #[test]
+    fn error_is_std_error() {
+        fn takes(_: &dyn std::error::Error) {}
+        takes(&Error::NoModes);
     }
 }

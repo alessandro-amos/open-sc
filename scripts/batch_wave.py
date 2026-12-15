@@ -254,6 +254,177 @@ CRATE_BRIEFS: dict[str, str] = {
         "2) `segment.rs`: `MusicSegment`, `MusicTrack` (Normal/RandomStep/SequenceStep/Switch), entry/exit cues, fade curves, stinger triggers. "
         "3) `sequencer.rs`: `MusicSequencer` (playlist/switch-container state machine with crossfade transitions & beat-accurate scheduling feeding `sc_wwise_engine::SoundEngine`)."
     ),
+    "sc-gb-map": (
+        "Clean-room GlassBox resource maps, cell regions, zoning grids, and map splines (built on `sc-glassbox`, `sc-math`): "
+        "1) `map.rs`: `EcoMap` (2D grid of cell values, bilinear sampling, capacity clamping, deterministic `rule_only` & `diffuse_only` passes matching `GB::cEcoMap::RuleOnly` & `DiffuseOnly`). "
+        "2) `region.rs`: `CellRegion` (compressed horizontal run-length cell spans matching `GB::RegionCreateFromCells`, union/intersect/dilate/bounds). "
+        "3) `zone.rs`: `ZoneGrid`, `ZoneCell`, `ZoneType` (Residential/Commercial/Industrial/Density), lot footprint allocation & query. "
+        "4) `spline.rs`: `MapSpline`, `SplineSample` (cubic Hermite / Catmull-Rom road/utility splines over map coordinates with arc-length parameterization)."
+    ),
+    "sc-gb-rules": (
+        "Clean-room GlassBox rule engine, script compiler, and StateFlow FSM (built on `sc-glassbox`, `sc-script`): "
+        "1) `ast.rs`: `RuleKind` (UnitRule, MapRule, GlobalRule, ZoneRule), `RuleClause` (In, Out, Local, Global, Map, Random, Rate, Capacity), `CompiledRule`. "
+        "2) `compiler.rs`: `RulesFactory` compiling `sc_script` / ER2 rule definitions into indexed `CompiledRule` tables with deterministic IDs & validation. "
+        "3) `eval.rs`: deterministic rule evaluator executing `UnitRule`/`MapRule`/`GlobalRule` against `sc_glassbox` bins & `UnitStore` with tick-rate throttling. "
+        "4) `stateflow.rs`: `StateFlow` hierarchical finite state machine (states, transitions, guard predicates, entry/exit actions matching `GBStateFlow`)."
+    ),
+    "sc-swarm": (
+        "Clean-room Core/Swarm particle & effect runtime simulator (built on `sc-swarm-desc`, `sc-math`, `sc-jobs`): "
+        "1) `pool.rs`: deterministic `ParticlePool` (active/free slots, deterministic xorshift/LCG PRNG seeded per emitter, SIMD-friendly AoS/SoA state). "
+        "2) `emitter.rs`: `EffectInstance`, `ParticleEmitter` spawning & integrating particles using `sc_swarm_desc` curves (gravity, drag, turbulence, color/size/alpha over life). "
+        "3) `world.rs`: `SwarmWorld` / `EffectsManager` (effect lifecycle, start/stop/kill, transform updates, LOD culling, batched update via `sc_jobs` & renderable vertex extraction)."
+    ),
+    "sc-camera": (
+        "Clean-room SimCity & Spark orbital/RTS camera controller, inertia, and bounds (built on `sc-math`, `sc-input`, `sc-props`): "
+        "1) `state.rs`: `CameraState` (target `Vec3`, yaw, pitch, distance/zoom, FOV, near/far planes, view & projection `Mat4`, screen-to-world ray unprojection). "
+        "2) `bounds.rs`: `CameraBounds` (city/region box clamp, pitch curve vs zoom distance, terrain height clearance). "
+        "3) `controller.rs`: `CameraController` handling WASD pan with inertia, Q/E rotation, mouse right-drag orbit/tilt, wheel zoom, edge scrolling, smooth fly-to targets & presets."
+    ),
+    "sc-gb-path": (
+        "Clean-room GlassBox transport path graph, path regions, and Dijkstra/A* routing table (built on `sc-glassbox`, `sc-gb-map`): "
+        "1) `graph.rs`: `NodeId`, `SegmentId`, `PathNode`, `PathSegment` (lanes, speed limit, capacity, directionality, spline geometry, intersections). "
+        "2) `region.rs`: `PathRegion` (connected components, spatial lookup, nearest-segment projection). "
+        "3) `routing.rs`: `RoutingTable` & deterministic multi-sink / A* shortest-path solver (congestion-weighted travel cost, path caching, turn restrictions, sink discovery for GlassBox agents)."
+    ),
+    "sc-spark-fx": (
+        "Clean-room Spark high-level visual effects bridge connecting Swarm, Models, FX, and Text (built on `sc-swarm`, `sc-gfx-model`, `sc-gfx-fx`, `sc-text`): "
+        "1) `effect.rs`: `SparkEffect`, `ModelEffectInstance`, `TextBillboardEffect`, `LightEffectInstance`. "
+        "2) `manager.rs`: `SparkFxManager` driving `sc_swarm::SwarmWorld`, submitting particle/model/light/text draw items into `sc_gfx_fx` & `sc_gfx_model`."
+    ),
+    "sc-audio": (
+        "Clean-room SPWwise high-level Spark audio facade (built on `sc-wwise-engine`, `sc-wwise-music`, `sc-swarm-desc`, `sc-resource`): "
+        "1) `bank_loader.rs`: loading Wwise `.bnk`/`.wem` assets from `sc_resource::ResourceManager`. "
+        "2) `system.rs`: `AudioSystem` (channel groups, master/music/sfx/ui/ambience volumes, mute on focus loss, 3D listener sync, Swarm sound-effect triggers, event posting & 1024-frame mix step)."
+    ),
+    "sc-webui": (
+        "Clean-room SPWebkit HTML UI host & JS bridge behind a pluggable backend trait (built on `sc-resource`, `sc-gfx-core`, `sc-input`, `sc-props`): "
+        "1) `js.rs`: `JsValue` (Undefined/Null/Bool/Number/String/Array/Object/Function), `JsBridge` bidirectional host↔JS method invocation & event dispatch. "
+        "2) `backend.rs`: `WebViewBackend` trait (resize, set_zoom/device_scale, mouse/key/char events, has_text_input_focus, dirty-rect BGRA8 surface) + `HeadlessWebBackend` for deterministic tests. "
+        "3) `manager.rs`: `WebUiManager` managing stacked views, focus routing, alpha hit-testing (transparent pixels pass through to 3D world!), and texture upload to `sc_gfx_core`."
+    ),
+    "sc-app-core": (
+        "Clean-room Spark Application Shell (`cAppSystem`, AppModes, StateManager, Cheats, SaveAreas) built on `sc-kernel`, `sc-props`, `sc-resource`, `sc-jobs`, `sc-input`, `sc-script`, `sc-locale`: "
+        "1) `mode.rs`: `AppMode` trait (`on_enter`, `on_exit`, `update`, `render`, `handle_message`), `AppModeManager` state transitions. "
+        "2) `cheats.rs`: `CheatRegistry` & command parser (`sc_script` command line + cheat dispatch). "
+        "3) `save_area.rs`: `SaveArea` versioned binary save container & checksummed read/write. "
+        "4) `system.rs`: `AppSystem` bootstrap wiring config, resource mounts, locale, jobs, input, and main tick loop."
+    ),
+    "sc-terrain": (
+        "Clean-room SimCity terrain heightfield, strata, water table, eco/effect maps, and region layout (built on `sc-glassbox`, `sc-gb-map`, `sc-resource`, `sc-math`): "
+        "1) `heightmap.rs`: `HeightMap` (f32 elevation grid, bilinear height & normal sampling, ray-terrain intersection, slope/flatten/smooth brushes for road & lot grading). "
+        "2) `strata.rs`: `TerrainStrata` (soil, coal, ore, oil, water table layers mapped to `sc_gb_map::EcoMap`). "
+        "3) `region.rs`: `RegionMap`, `CityBoxSpec` (region templates, city plot bounds, highway/rail/water entry connections)."
+    ),
+    "sc-gb-app": (
+        "Clean-room GlassBox Application layer (`UpdateManager`, `GameManager`, local saves/templates, ZoneHandlers, PhysicsWorld bridge) built on `sc-glassbox`, `sc-gb-map`, `sc-gb-path`, `sc-gb-rules`, `sc-jobs`, `sc-physics`: "
+        "1) `save.rs`: `LocalSaveManager`, `LocalTemplateManager`, `CitySaveHeader` (deterministic save/load of `EcoGame` + maps + paths + versioned checkpoints). "
+        "2) `manager.rs`: `GbGameManager` & `UpdateManager` (speed control Pause/Turtle/Llama/Cheetah, deterministic fixed-step simulation ticks, region box exchange). "
+        "3) `handlers.rs`: `ZoneHandler` & `GbPhysicsBridge` syncing GlassBox units with `sc_physics::DynamicsWorld`."
+    ),
+    "sc-city-core": (
+        "Clean-room SimCity core domain types, EcoUtilities, RegionUtilities, and SplineSetWalker (built on `sc-glassbox`, `sc-gb-map`, `sc-gb-path`, `sc-props`): "
+        "1) `types.rs`: `CityId`, `BoxId`, `Simoleons` (i64 currency with safe budget arithmetic), `WealthLevel` (Low/Medium/High), `DensityLevel`, `RciDemand`, `CityClock` (hour/day/month/year). "
+        "2) `budget.rs`: `CityBudget` (tax rates by R/C/I/wealth, hourly income/expenses, bonds/loans, treasury ledger). "
+        "3) `utilities.rs`: `EcoUtilities`, `RegionUtilities` (power/water/sewage/garbage regional sharing & commuting summaries), `SplineSetWalker`."
+    ),
+    "sc-terrain-gfx": (
+        "Clean-room SimCity terrain rendering, SVT virtual texturing, Forest2, Grass2, Water, and SunSky (built on `sc-terrain`, `sc-gfx-core`, `sc-gfx-fx`): "
+        "1) `mesh.rs`: `TerrainChunk` / quadtree LOD mesh generator from `sc_terrain::HeightMap` with skirt stitching & frustum culling. "
+        "2) `svt.rs`: `VirtualTextureCache` (sparse virtual texture tile table, page residency, LRU eviction, mip feedback). "
+        "3) `env.rs`: `SunSky` (time-of-day sun/moon direction, atmospheric scattering colors, `ShRgb` irradiance), `WaterRenderer`, `ForestLayer` & `GrassLayer` instanced vegetation."
+    ),
+    "sc-city-gfx-path": (
+        "Clean-room SimCity procedural road/rail/bridge mesh extrusion, intersections, decals, and texture atlases (built on `sc-gfx-model`, `sc-gb-path`, `sc-terrain`): "
+        "1) `extrude.rs`: `RoadProfile`, `MeshExtruder` sweeping cross-sections along `sc_gb_path` splines conformed to `sc_terrain::HeightMap` (bridges, tunnels, curbs, sidewalks). "
+        "2) `intersection.rs`: `IntersectionMeshBuilder` generating T/X/roundabout junction polygons & crosswalk decals. "
+        "3) `atlas.rs`: `ProceduralAtlas` & `DecalBatcher` (road markings, lane arrows, grime/wear decals)."
+    ),
+    "sc-city-gfx-vfx": (
+        "Clean-room SimCity city VFX, vignettes, impostors, city lights, TiltShift, and DataView shaders (built on `sc-glassbox`, `sc-gfx-model`, `sc-gfx-fx`, `sc-spark-fx`): "
+        "1) `vignette.rs`: `VignetteSystem` (building props, trees, parked cars, signs placed deterministically per lot). "
+        "2) `impostor.rs`: `ImpostorAtlas` (distant building billboards) & `CityLights` (nighttime window/streetlight glow clusters). "
+        "3) `dataview.rs`: `DataViewOverlay` (translucent heatmaps, flow pipes, bar graphs) & `TiltShiftConfig` (miniature depth-of-field parameters)."
+    ),
+    "sc-city-ui": (
+        "Clean-room SimCity GameUI, EditorUI, ErrorManager, and virtual UI resolution/scaling (built on `sc-webui`, `sc-camera`, `sc-app-core`): "
+        "1) `game_ui.rs`: `GameUiState`, `UiScreen` (MainMenu, RegionView, CityView, Loading, Settings), virtual resolution & zoom scaling, HUD data binding snapshots. "
+        "2) `errors.rs`: `ErrorManager` (non-fatal toast/modal notifications, offline status banner, recovery actions)."
+    ),
+    "sc-zoning": (
+        "Clean-room SimCity zoning, lot subdivision, building development, land value, and abandonment (built on `sc-city-core`, `sc-terrain`, `sc-rw-collision`): "
+        "1) `lot.rs`: `Lot`, `LotId`, `ZoneKind` (R/C/I), `BuildingSpec`, `LotState` (Empty, UnderConstruction, Occupied, Abandoned, Rubble). "
+        "2) `subdivide.rs`: `ZoneStrip` road-side lot subdivision snapping along road splines with terrain-slope & collision validation via `sc_rw_collision`. "
+        "3) `sim.rs`: `ZoningManager` (RCI demand calculation, land value + happiness + density upgrade/downgrade ticks, deterministic building catalog selection)."
+    ),
+    "sc-transport": (
+        "Clean-room SimCity road traffic, vehicles, pedestrians, intersections, and traffic signals (built on `sc-city-core`, `sc-gb-path`, `sc-terrain`): "
+        "1) `vehicle.rs`: `Vehicle`, `VehicleKind` (Car, Bus, Truck, Police, Fire, Ambulance, Garbage, Streetcar), lane kinematics (IDM car-following acceleration, braking, lane-changing). "
+        "2) `pedestrian.rs`: `Pedestrian`, sidewalk routing & crosswalk waiting. "
+        "3) `signal.rs`: `IntersectionController` (traffic lights, stop signs, turn reservation gridlock prevention). "
+        "4) `manager.rs`: `TransportManager` (deterministic fixed-step agent/vehicle simulation, congestion metrics per segment, emergency vehicle priority)."
+    ),
+    "sc-city-physics": (
+        "Clean-room SimCity city physics world integration (debris, collapsing buildings, disaster projectiles) built on `sc-physics`, `sc-city-core`, `sc-terrain`: "
+        "1) `terrain_collider.rs`: heightfield collision queries bridging `sc_terrain::HeightMap` into `sc_physics::DynamicsWorld`. "
+        "2) `world.rs`: `CityPhysicsWorld` (building proxy colliders, fracture debris spawning, explosion radial impulses, deterministic step & cleanup)."
+    ),
+    "sc-city-gfx": (
+        "Clean-room SimCity city scene renderer (`GameGraphics`, `UnitGraphics`, `ZoneGraphics`, instanced building batches) built on `sc-city-core`, `sc-gfx-model`, `sc-gfx-fx`, `sc-spark-fx`: "
+        "1) `unit_gfx.rs`: `UnitGraphics` (mapping buildings, modules, construction scaffolds, damage states to `sc_gfx_model::ModelInstance`). "
+        "2) `zone_gfx.rs`: `ZoneGraphics` (R/C/I ground strips, lot preview outlines, density indicators). "
+        "3) `scene.rs`: `CitySceneRenderer` orchestrating frustum culling, shadow passes, opaque/transparent batches, and Spark effects."
+    ),
+    "sc-transport-ext": (
+        "Clean-room SimCity extended transport (rail, trains, airplanes, helicopters, ferries, utility pipes) built on `sc-transport`: "
+        "1) `rail.rs`: `RailNetwork`, `Train` (multi-car articulated consist, station boarding, regional rail schedules). "
+        "2) `air_water.rs`: `Aircraft` (runway approach/takeoff, helicopter patrol/medevac), `Ferry` (dock-to-dock water routes). "
+        "3) `pipes.rs`: `UtilityPipeNetwork` (power/water/sewage directional packet flow along road conduits)."
+    ),
+    "sc-disaster": (
+        "Clean-room SimCity disasters (fire, earthquake, meteor, tornado, UFO, giant lizard, zombie outbreak) built on `sc-city-core`, `sc-transport`, `sc-city-physics`, `sc-terrain`: "
+        "1) `types.rs`: `DisasterKind`, `DisasterPhase`, `DisasterEvent`, damage radius & intensity curves. "
+        "2) `sim.rs`: `DisasterManager` (triggering random/manual disasters, fire spread across adjacent lots, tornado path steering, meteor impact craters via `sc_terrain` + physics impulses via `sc_city_physics`)."
+    ),
+    "sc-tool-path": (
+        "Clean-room SimCity road/rail/path placement tool with curved/straight/grid snapping & cost preview (built on `sc-city-core`, `sc-terrain`, `sc-transport`, `sc-zoning`, `sc-rw-collision`): "
+        "1) `snap.rs`: `SnapEngine` (endpoint snap, T-junction snap, 90°/45° guide snap, parallel zone-guide spacing). "
+        "2) `placer.rs`: `PathPlacerTool` (Straight, Curved quadratic Bezier, Circle, Arc, Freeform modes; terrain grade check, bridge/tunnel auto-elevation, collision check, Simoleon cost preview, commit/cancel & upgrade tool)."
+    ),
+    "sc-layers": (
+        "Clean-room SimCity data layers, map overlays, and radial influence rings (built on `sc-city-core`, `sc-gb-map`, `sc-gfx-core`): "
+        "1) `layer.rs`: `DataLayerKind` (Power, Water, Sewage, Garbage, Pollution, LandValue, Happiness, Traffic, Crime, Fire, Health, Education, Wind, Coal, Ore, Oil), color ramp palettes, grid-to-RGBA texture baker. "
+        "2) `radial.rs`: `RadialOverlay` (coverage rings for stations/parks) & `LayerManager` (active layer switching, live data sampling)."
+    ),
+    "sc-city-audio": (
+        "Clean-room SimCity city soundscape & contextual audio controller (built on `sc-audio`, `sc-city-core`): "
+        "1) `ambience.rs`: camera-height & zoom-driven ambience mixer (street buzz close-up → wind/birds high-altitude), day/night & city-size RTPCs. "
+        "2) `events.rs`: `CityAudioController` (UI clicks, plop/bulldoze/road SFX, disaster sirens, adaptive music intensity tied to city growth & speed)."
+    ),
+    "sc-tools": (
+        "Clean-room SimCity interactive mayor tools (Bulldozer, Zone brush, Plop building/module, Skybridge, Query/Inspect, Disaster trigger) built on `sc-tool-path`, `sc-disaster`, `sc-zoning`, `sc-transport-ext`: "
+        "1) `tool.rs`: `ToolKind`, `ToolContext`, `ToolPreview` (valid/invalid footprint, cost, error code), `ToolCommand` enum (undoable/serializable actions). "
+        "2) `impls.rs`: `BulldozeTool`, `ZoneTool`, `PlopTool` (with road-snap & module attachment), `QueryTool`, `DisasterTool`, `ToolManager`."
+    ),
+    "sc-ui-bridge": (
+        "Clean-room SimCity SCRUI / SCWebkit JavaScript↔Engine bridge (built on `sc-webui`, `sc-zoning`, `sc-transport`, `sc-transport-ext`, `sc-disaster`): "
+        "1) `commands.rs`: `ToolCommands` trait decoupling UI from `sc-tools`, typed UI action RPCs (select tool, set speed, set tax rate, toggle data layer, load/save city, settings update). "
+        "2) `bridge.rs`: `ScUiBridge` binding `sc_webui::JsBridge` methods & pushing JSON city-HUD snapshots (population, Simoleons, RCI demand, clock, alerts) to HTML UI."
+    ),
+    "sc-movie": (
+        "Clean-room optional SPMovie/RWMovie video frame player abstraction (built on `sc-io`, `sc-gfx-core`, `sc-wwise-dsp`): "
+        "1) `player.rs`: `MovieHeader`, `MovieState` (Idle/Playing/Paused/Finished/Skipped), `MoviePlayer` (container parser, frame pacing, skip support, RGBA frame upload interface)."
+    ),
+    "sc-city-app": (
+        "Clean-room SimCity full application coordinator (`GameAppMode`, `UpdateAppMode`, offline mode, full engine wiring) built on all city/spark/gb/gfx/ui/audio crates: "
+        "1) `offline.rs`: `OfflineServices` (local profile, region templates, offline save/claim/load workflow replacing EA online/Origin/Telemetry cleanly). "
+        "2) `game_mode.rs`: `CityGameMode` orchestrating `GbGameManager`, `ZoningManager`, `TransportManager`, `DisasterManager`, `CityPhysicsWorld`, `ToolManager`, `LayerManager`, `CameraController`, `CitySceneRenderer`, `ScUiBridge`, and `CityAudioController`. "
+        "3) `app.rs`: `SimCityApp` lifecycle (`init`, `load_city`, `tick(dt)`, `render`, `handle_input`, `shutdown`, deterministic simulation checksum)."
+    ),
+    "open-sc": (
+        "Clean-room standalone `open-sc` executable entry point (`src/main.rs` + `src/cli.rs`) wiring `sc-city-app` and `sc-platform`: "
+        "1) `src/cli.rs`: zero-dep CLI argument parser (`--data-dir`, `--user-data-dir`, `--city`, `--width`, `--height`, `--fullscreen`, `--headless`, `--deterministic`, `--ticks`, `--help`, `--version`). "
+        "2) `src/main.rs`: `#![forbid(unsafe_code)]` bootstrap initializing `sc_platform` (`HeadlessWindow` / display modes / `DeterministicClock` or `MonotonicClock`) and driving `sc_city_app::SimCityApp` cleanly with unit tests covering CLI & headless smoke run."
+    ),
 }
 
 
@@ -428,6 +599,7 @@ STRICT RULES (NON-NEGOTIABLE):
 1. `#![forbid(unsafe_code)]` at the top of `src/lib.rs` (or `src/main.rs` for binary crates). Zero `unsafe` anywhere!
 2. Rust Edition 2024. Use ONLY the Rust standard library (`std`/`core`) and the exact workspace crates listed in the crate's `Cargo.toml`. NEVER invent external dependencies not listed in `Cargo.toml`!
 3. Clean, idiomatic, production-grade Rust:
+   - Export `pub const CRATE_NAME: &str = "<crate-name>";` in `src/lib.rs` (downstream skeletons may reference it).
    - Typed `Error` enum implementing `Display` + `std::error::Error`, plus `pub type Result<T> = core::result::Result<T, Error>;`
    - Clean module decomposition (`src/lib.rs` + 3 to 6 well-structured submodules in `src/*.rs`).
    - Clear `///` doc comments on public types and functions.
@@ -532,6 +704,17 @@ def apply_crate_files(crate: str, files: list[tuple[str, str]], preserve_existin
 
 
 def run_agent_gate(crate: str) -> tuple[str, bool, str]:
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = f"target/agents/{crate}"
+    # Free 0.5s auto-fix for trivial clippy/rust warnings before running strict gate
+    subprocess.run(
+        ["cargo", "clippy", "--fix", "--allow-dirty", "--allow-staged", "-p", crate, "--tests"],
+        cwd=str(REPO),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
     p = subprocess.run(
         [str(REPO / "scripts" / "wave_gate.sh"), "agent", crate],
         cwd=str(REPO),
@@ -550,20 +733,23 @@ def cmd_submit_wave(args: argparse.Namespace) -> None:
     requests = []
     for crate in crates:
         prompt = build_wave_prompt(crate)
+        params: dict[str, Any] = {
+            "model": model,
+            "max_tokens": args.max_tokens,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": args.effort},
+            "system": [
+                {
+                    "type": "text",
+                    "text": SYSTEM_PROMPT,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": [{"role": "user", "content": prompt}],
+        }
         requests.append({
             "custom_id": f"w{args.wave}__{crate}",
-            "params": {
-                "model": model,
-                "max_tokens": args.max_tokens,
-                "system": [
-                    {
-                        "type": "text",
-                        "text": SYSTEM_PROMPT,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ],
-                "messages": [{"role": "user", "content": prompt}],
-            },
+            "params": params,
         })
     meta_path = BATCH_DIR / f"wave{args.wave}_request_meta.json"
     resp = api_request("POST", "/messages/batches", {"requests": requests})
@@ -614,20 +800,23 @@ def cmd_fix_wave(args: argparse.Namespace) -> None:
 
 Output ONLY the files that need changes (complete file contents, never truncated) using `=== FILE: src/<name>.rs ===` ... `=== END FILE ===`.
 Keep `#![forbid(unsafe_code)]`, keep ALL existing tests passing, and ensure ZERO warnings under `cargo clippy --tests -- -D warnings`!"""
+        params: dict[str, Any] = {
+            "model": model,
+            "max_tokens": args.max_tokens,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": args.effort},
+            "system": [
+                {
+                    "type": "text",
+                    "text": SYSTEM_PROMPT,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": [{"role": "user", "content": prompt}],
+        }
         requests.append({
             "custom_id": f"w{args.wave}_fix__{crate}",
-            "params": {
-                "model": model,
-                "max_tokens": args.max_tokens,
-                "system": [
-                    {
-                        "type": "text",
-                        "text": SYSTEM_PROMPT,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ],
-                "messages": [{"role": "user", "content": prompt}],
-            },
+            "params": params,
         })
     resp = api_request("POST", "/messages/batches", {"requests": requests})
     batch_id = resp["id"]
@@ -760,16 +949,18 @@ def main() -> None:
 
     p = sub.add_parser("submit-wave")
     p.add_argument("wave", type=int)
-    p.add_argument("--model", default="claude-opus-5-5")
+    p.add_argument("--model", default="claude-sonnet-5-5")
     p.add_argument("--crates", default="")
-    p.add_argument("--max-tokens", type=int, default=32000)
+    p.add_argument("--max-tokens", type=int, default=64000)
+    p.add_argument("--effort", default="low", choices=["low", "medium", "high"])
     p.set_defaults(func=cmd_submit_wave)
 
     p = sub.add_parser("fix-wave")
     p.add_argument("wave", type=int)
     p.add_argument("--model", default="claude-sonnet-5-5")
     p.add_argument("--crates", default="")
-    p.add_argument("--max-tokens", type=int, default=32000)
+    p.add_argument("--max-tokens", type=int, default=64000)
+    p.add_argument("--effort", default="low", choices=["low", "medium", "high"])
     p.set_defaults(func=cmd_fix_wave)
 
     p = sub.add_parser("wait-apply")

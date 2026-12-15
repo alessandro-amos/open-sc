@@ -42,7 +42,7 @@ This workspace replaces 100% of the live SimCity engine piece by piece with idio
 |:-:|---|---:|---|---|
 | **0** | ✅ All 56 skeletons + `Cargo.toml` + `CRATES_ROADMAP.md` + `scripts/wave_gate.sh` | ~1k | — | `cargo check --workspace` (64/64) |
 | **1** | ✅ `sc-kernel` (71 tests) · ✅ `sc-math` (54 tests) · ✅ `sc-guest` (70 tests) · ✅ `sc-testkit` (62 tests) · ✅ `sc-image` (43 tests) · 🟢 **`sc-wwise-dsp` LIVE** (51 tests + 2,096/2,096 bit-exact oracle cases) | 19.5k | `openscp-sdk` (dev) | **PASSED** — 351 new tests, 0 warnings, 8/8 ctests, 200-tick Rosetta 2 100% byte-identical, active CPU `-27.5%` |
-| **2** | `sc-io` (M) · `sc-jobs` (S) · `sc-physics` (L) · `sc-platform` (M) · `sc-rw` (M) · `sc-text` (L) | 22.7k | `rw4` | Unit tests + physics/RW oracle |
+| **2** | ✅ `sc-io` (42 tests) · ✅ `sc-jobs` (61 tests) · ✅ `sc-physics` (49 tests) · ✅ `sc-platform` (65 tests) · ✅ `sc-rw` (67 tests) · ✅ `sc-text` (52 tests) | 22.7k | `rw4` | **PASSED** — 336 new tests, `#![forbid(unsafe_code)]`, 0 clippy warnings |
 | **3** | `sc-resource` (M) · `sc-script` (M) · `sc-rw-collision` (L) · `sc-rw-anim` (M) · `sc-wwise-bank` (M) | 20.0k | `dbpf`, `sc-format`, `sc-argscript`, `rw4` | Real `.package` round-trips + RefPack cross-check |
 | **4** | `sc-props` (L) · `sc-locale` (S) · `sc-gfx-core` (XL) · `sc-wwise-engine` (XL) | 29.3k | `sc-properties` | Oracle + `sc-imgdiff` |
 | **5** | `sc-input` (S) · `sc-glassbox` (XL, expand) · `sc-swarm-desc` (L) · `sc-gfx-model` (XL) · `sc-gfx-fx` (L) · `sc-wwise-music` (M) | 44.0k | `sc-properties`, `rw4` | First full save-level Rosetta 2 gate |
