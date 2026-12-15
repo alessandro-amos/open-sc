@@ -5,7 +5,8 @@
 This workspace replaces 100% of the live SimCity engine piece by piece with idiomatic, `#![forbid(unsafe_code)]` clean-room Rust crates, linked into `sc_headless` and `sc_simcity` through a single unified staticlib (`crates/sc-ffi`) and validated bit-for-bit against the x86_64/Rosetta 2 oracle at the end of every wave.
 
 - **Total workspace crates:** **64** (2 tooling + 6 active/in-progress + 56 Wave 1–12 crates)
-- **Live inside `sc_simcity` / `sc_headless` today:** `sc-refpack`, `sc-glassbox` (Slice 1)
+- **Live inside `sc_simcity` / `sc_headless` today (3 crates):** `sc-refpack`, `sc-glassbox` (Slice 1), `sc-wwise-dsp` (4 hottest Wwise DSP/Vorbis kernels)
+- **Completed Wave 1 foundation crates (ready for Wave 2):** `sc-kernel`, `sc-math`, `sc-guest`, `sc-testkit`, `sc-image` (+ `sc-wwise-dsp` live)
 - **Tested standalone & ready for wiring:** `sc-shader` (150/150 real shaders), `sc-gl2wgpu` (wgpu 31 Metal GPU tested), `sc-imgdiff`, `sc-ffi`
 - **Dropped (~1.7 MB, no crate needed):** OpenSSL, OriginSDK, online net/telemetry (`UTFNetwork`, `SPNet`, `SCNetwork`, `GBNet*`), `UTFDiagnostics`, `EAWebKitUtil`, `EAApp/OSX`, `LZMA`, `Apple/arclite`.
 - **Reused from OpenSCP SDK (MIT, Fluffy-SC2013):** `dbpf`, `sc-properties`, `rw4`, `sc-argscript`, `sc-format`, `openscp-sdk` (test dev-dep).
@@ -14,6 +15,7 @@ This workspace replaces 100% of the live SimCity engine piece by piece with idio
 
 ## Status Legend
 - `🟢 LIVE` — running live inside `sc_headless` / `sc_simcity`, verified 100% byte-identical vs Rosetta 2
+- `✅ DONE` — fully implemented (`#![forbid(unsafe_code)]`), unit/oracle tests + `clippy -D warnings` green, ready for downstream waves
 - `🟡 ACTIVE` — implemented core + unit/GPU tests green, wiring/expansion in progress
 - `⬜ SKELETON` — Wave 0 workspace skeleton compiling cleanly (`cargo check --workspace`), ready for its Wave agent
 
@@ -39,7 +41,7 @@ This workspace replaces 100% of the live SimCity engine piece by piece with idio
 | Wave | Crates (4–6 parallel agents per wave) | Est. LOC | OpenSCP (MIT) Reuse | Gate |
 |:-:|---|---:|---|---|
 | **0** | ✅ All 56 skeletons + `Cargo.toml` + `CRATES_ROADMAP.md` + `scripts/wave_gate.sh` | ~1k | — | `cargo check --workspace` (64/64) |
-| **1** | `sc-kernel` (M) · `sc-math` (M) · `sc-guest` (M) · `sc-testkit` (S) · `sc-image` (M) · `sc-wwise-dsp` (M) | 19.5k | `openscp-sdk` (dev) | Unit tests + x86 FP/DSP oracle vectors |
+| **1** | ✅ `sc-kernel` (71 tests) · ✅ `sc-math` (54 tests) · ✅ `sc-guest` (70 tests) · ✅ `sc-testkit` (62 tests) · ✅ `sc-image` (43 tests) · 🟢 **`sc-wwise-dsp` LIVE** (51 tests + 2,096/2,096 bit-exact oracle cases) | 19.5k | `openscp-sdk` (dev) | **PASSED** — 351 new tests, 0 warnings, 8/8 ctests, 200-tick Rosetta 2 100% byte-identical, active CPU `-27.5%` |
 | **2** | `sc-io` (M) · `sc-jobs` (S) · `sc-physics` (L) · `sc-platform` (M) · `sc-rw` (M) · `sc-text` (L) | 22.7k | `rw4` | Unit tests + physics/RW oracle |
 | **3** | `sc-resource` (M) · `sc-script` (M) · `sc-rw-collision` (L) · `sc-rw-anim` (M) · `sc-wwise-bank` (M) | 20.0k | `dbpf`, `sc-format`, `sc-argscript`, `rw4` | Real `.package` round-trips + RefPack cross-check |
 | **4** | `sc-props` (L) · `sc-locale` (S) · `sc-gfx-core` (XL) · `sc-wwise-engine` (XL) | 29.3k | `sc-properties` | Oracle + `sc-imgdiff` |

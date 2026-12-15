@@ -16,6 +16,7 @@ wgpu = ["dep:sc-gl2wgpu", "dep:sc-shader", "dep:sc-imgdiff"]
 [dependencies]
 sc-glassbox = { path = "../sc-glassbox" }
 sc-refpack = { path = "../sc-refpack" }
+sc-wwise-dsp = { path = "../sc-wwise-dsp" }
 sc-gl2wgpu = { path = "../sc-gl2wgpu", optional = true }
 sc-imgdiff = { path = "../sc-imgdiff", optional = true }
 sc-shader = { path = "../sc-shader", optional = true }

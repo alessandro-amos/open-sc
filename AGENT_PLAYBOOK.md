@@ -29,6 +29,15 @@ All live Rust code is linked into C++ through a **single unified staticlib `crat
    - Replaces all **13 hot leaf functions** of `GB::cEcoGameScripts` (~8.6% of GlassBox simulation self CPU): 8 `IndexFrom*ID` binary searches (`0x10043ee10`, `ef70`, `f0c0`, `f370`, `f4a0`, `f5f0`, `f740`, `f8a0`), `UnitRuleFromIndex` (`fa70`), `MapRuleFromIndex` (`fb00`), `GlobalRuleFromIndex` (`fb30`), `ZoneRuleFromIndex` (`fb60`), `StoreForRule` (`ed40`).
    - Core is `#![forbid(unsafe_code)]` via `GuestMem` trait; `sc_ffi` implements `HostMem` with Acquire/Release atomics matching `SC_TSO=1`.
    - Verified **100% byte-identical** vs Rosetta 2 across 200 ticks / 5 save checkpoints (`SimTicks 206..406`), and `sc_headless_ecogame` dropped from 3.27 s → **2.78 s**.
+3. **`crates/sc-wwise-dsp`** — `🟢 LIVE`
+   - Replaces the **4 hottest Wwise audio DSP & Tremor Vorbis kernels** via `crates/sc-ffi/src/dsp.rs` (`sc_rust_ak_compressor_process_linked`, `sc_rust_ak_peaklimiter_process_linked`, `sc_rust_mdct_backward`, `sc_rust_mdct_unroll_lap`).
+   - Core is `#![forbid(unsafe_code)]` with zero external deps; 51 unit tests + **2,096/2,096 cases verified bit-exact** against the lifted C++ & original binary LUTs under both MXCSR `0x1F80` and `0x9F80`.
+   - Measured live steady-state macOS `sample` CPU profile (CoreAudio active, `errors=0`, 1,236,992 frames):
+     - `mdct_backward`: `180 → 91` samples (**2.0× faster**)
+     - `CAkCompressorFX::ProcessLinked`: `114 → 33` samples (**3.45× faster**)
+     - `CAkPeakLimiterFX::ProcessLinked` (`80`) & `mdct_unroll_lap` (`35`): dropped completely out of Top 15 (`<25` samples each)
+     - Remaining lifted `Wwise/SDK`: `596 → 116` samples (`20.6% → 5.5%`); **total active CPU: `3,686` (orig) → `2,900` (Track 1) → `2,102` (Wave 1, `-43.0%` vs original, `-27.5%` vs Track 1)**.
+   - Verified **8/8 ctests** + **200-tick Rosetta 2 parity (5 saves) 100% byte-identical**.
 
 ### Active & Tested Clean-Room Renderer / Verification Crates
 3. **`crates/sc-shader`** (`naga 31.0.1`, `#![forbid(unsafe_code)]`) — `🟡 ACTIVE`
@@ -41,9 +50,15 @@ All live Rust code is linked into C++ through a **single unified staticlib `crat
 5. **`crates/sc-imgdiff`** (`#![forbid(unsafe_code)]`, zero deps) — `🟡 ACTIVE`
    - Binary PPM comparator: PSNR (RGB & BT.709 Y), Wang 11×11 Gaussian SSIM + worst 64×64 tile SSIM, heatmap export, Tier A/B/C gates, 4/4 tests + mutation tests.
 
-### Full 64-Crate Workspace (Wave 0 Complete, Wave 1 Running/Completing)
-- All **64 workspace crates** (8 existing + 56 Wave 1–12 skeletons) exist in `crates/`, registered in root `Cargo.toml`, with acyclic 12-layer `sc-*` dependencies verified by `cargo check --workspace` (0 errors, 0 warnings). See [CRATES_ROADMAP.md](CRATES_ROADMAP.md).
-- **Wave 1 (6 parallel crates, zero external deps):** `sc-kernel`, `sc-math`, `sc-guest`, `sc-testkit`, `sc-image`, `sc-wwise-dsp`.
+### Full 64-Crate Workspace (Wave 0 & Wave 1 Complete!)
+- All **64 workspace crates** (8 existing + 56 Wave 1–12 crates) exist in `crates/`, registered in root `Cargo.toml`, with acyclic 12-layer `sc-*` dependencies verified by `./scripts/wave_gate.sh workspace` (0 errors, 0 warnings). See [CRATES_ROADMAP.md](CRATES_ROADMAP.md).
+- **Wave 1 (6/6 DONE — 351 new unit tests, `#![forbid(unsafe_code)]`, 0 external deps):**
+  - `sc-kernel` (`71` tests + 2 doctests): FNV-1 32/64, DJB2, `SPIDFromName`, CRC-16/24/32/64, `ResourceKey`, `SPKeyFromName`, `KeyGenerator`, `MessageServer`, ctype/string/endian/bits.
+  - `sc-math` (`54` tests + `2^32` exhaustive Rosetta 2 `rcp`/`rsqrt` hash check): exact `sc_fp.h` `Mxcsr` DAZ+FTZ/NaN/cvtt, Rosetta 2 LUTs, Vec2/3/4, Mat3/4, Quat, Transform, splines.
+  - `sc-guest` (`70` tests + 1 doctest): `GuestMem`/`CheckedMem`/`VecMem`/`SliceMem`/`GuestAlloc`, `GuestAddr`/`GuestPtr<T>`, EASTL `Vector`/`VectorMap`/`Deque`/`String`/`String16`/`AutoRefCount`/`Vtable`.
+  - `sc-testkit` (`62` tests): Rosetta 2 summary TSV diff, PCM bit-exact + SNR comparator, `SCSHREC1`/`SCSHOUT1` shadow replay, golden ratchet, FNV-1a/SHA-256.
+  - `sc-image` (`43` tests): BGRA↔RGBA + Ultralight dirty-rect swizzle, BC1/BC2/BC3 (DXT1/3/5), sRGB NPOT mipmaps, DDS (+DX10/cubemap/volume).
+  - `sc-wwise-dsp` (`51` tests + 2,096/2,096 bit-exact cases — **`🟢 LIVE` in `sc_simcity` & `sc_headless`**): `Mxcsr` audio FP, compressor, peak limiter, Tremor MDCT backward & unroll/lap.
 
 ### C++ Runtime / Gameplay Fixes Already Shipped on `main`
 - **Ultralight keyboard typing:** synced `self + 0x179` (`HasTextInputFocus`) in `src/manual/sc_manual_ultralight.cpp`.
@@ -154,18 +169,8 @@ out/build-arm64/sc_simcity --user-data-dir /tmp/sc_m0_udd --hidden --silent-audi
 
 ## 6. Exact Next Steps Roadmap (Pick Up Here!)
 
-### Immediate (Finish & Integrate Wave 1)
-1. Verify all 6 Wave 1 crates pass `./scripts/wave_gate.sh agent <crate>` and `./scripts/wave_gate.sh workspace`:
-   - `sc-kernel`, `sc-math`, `sc-guest`, `sc-testkit`, `sc-image`, `sc-wwise-dsp`.
-2. Wire **`sc-wwise-dsp`** live into `crates/sc-ffi` + `scripts/relax_pure_dsp_math.sh` for the 4 hottest Wwise DSP functions (crushing the remaining ~20.6% Wwise CPU!):
-   - `CAkCompressorFX::ProcessLinked` (`0x100592a78`, gain table at image `0xe1f520`)
-   - `CAkPeakLimiterFX::ProcessLinked` (`0x100593e68`, gain table at image `0xe1f6e0`)
-   - `mdct_unroll_lap` (`0x10058dd00`)
-   - `mdct_backward` (`0x10058d010`, sincos tables at `0xe0ba80` / `0xe0ca80`)
-3. Run full `ctest` + Rosetta 2 parity check + macOS `sample` re-profile, update `CRATES_ROADMAP.md`, commit & push.
-
-### Next Parallel Waves & High-Impact Tracks
-- **Wave 2 (6 parallel Opus agents):** `sc-io`, `sc-jobs`, `sc-physics`, `sc-platform`, `sc-rw` (with Fluffy's `rw4` MIT), `sc-text`.
+### Next Parallel Waves & High-Impact Tracks (Wave 1 is 6/6 DONE & Live!)
+- **Wave 2 (6 parallel Opus agents — READY TO START):** `sc-io`, `sc-jobs`, `sc-physics`, `sc-platform`, `sc-rw` (with Fluffy's `rw4` MIT), `sc-text`.
 - **GlassBox Live Slices 2 & 3 (`crates/sc-glassbox` + `sc-gb-map`):**
   - Slice 2 (~6.8% self / 10.6% incl. CPU): `GB::BinFromResourceID` (`0x1003fd470`, `0x1003fd4e0`), `GB::BinRuleCount` (`0x1003fd550`), `GB::TestBinRule` (`0x1003fd690`).
   - Slice 3 (~1.9% self CPU): `GB::cEcoMap::RuleOnly` (`0x1003e64e0`), then `DiffuseOnly` (`0x1003e6bf0`).

@@ -154,8 +154,145 @@ with open(dst_path, "w", encoding="utf-8") as f:
 PY
 $CXX ${=TSO_FLAGS} -c "$GB_TMP" -o "$GB_OBJ"
 rm -f "$GB_TMP"
+
+# 3d. Hook Wwise DSP kernels (sc-wwise-dsp) with automatic fallback to lifted code if declined
+COMP_SRC="src/recomp/Wwise/SDK/source/SoundEngine/Plugins/Effects/AkCompressor/Win32/AkCompressorFX.cpp"
+COMP_OBJ="$B/obj/Wwise/SDK/source/SoundEngine/Plugins/Effects/AkCompressor/Win32/AkCompressorFX.o"
+COMP_TMP="$B/AkCompressorFX_rust.cpp"
+python3 - "$COMP_SRC" "$COMP_TMP" <<'PY'
+import sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+text = open(src_path, encoding="utf-8").read()
+old = """extern "C" void sc_fn_100592a78(CpuCtx *ctx) {
+    const uint64_t sp = ctx->rsp; // rsp da entrada (frame: sp - K; endereço de retorno em sp)
+    ctx->rsp -= 0x78; // frame do original (prólogo eliminado): os chamados veem o mesmo rsp
+    ctx->rax = CAkCompressorFX_ProcessLinked(ctx, sp, ctx->rdi, ctx->rsi, ctx->rdx);
+    ctx->rsp += 0x80; // frame + ret
+}"""
+new = """extern "C" int32_t sc_rust_ak_compressor_process_linked(void *self, void *buf, const void *params, const float *gain_table, uint32_t mxcsr);
+extern "C" void sc_fn_100592a78(CpuCtx *ctx) {
+    if (sc_rust_ak_compressor_process_linked(
+            reinterpret_cast<void *>(static_cast<uintptr_t>(ctx->rdi)),
+            reinterpret_cast<void *>(static_cast<uintptr_t>(ctx->rsi)),
+            reinterpret_cast<const void *>(static_cast<uintptr_t>(ctx->rdx)),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_img(ctx, 0xe1f520ull))),
+            ctx->mxcsr) == 0) {
+        ctx->rsp += 8; // ret
+        return;
+    }
+    const uint64_t sp = ctx->rsp;
+    ctx->rsp -= 0x78;
+    ctx->rax = CAkCompressorFX_ProcessLinked(ctx, sp, ctx->rdi, ctx->rsi, ctx->rdx);
+    ctx->rsp += 0x80;
+}"""
+assert text.count(old) == 1
+open(dst_path, "w", encoding="utf-8").write(text.replace(old, new, 1))
+PY
+$CXX ${=PLAIN_FLAGS} -c "$COMP_TMP" -o "$COMP_OBJ"
+rm -f "$COMP_TMP"
+
+LIM_SRC="src/recomp/Wwise/SDK/source/SoundEngine/Plugins/Effects/AkPeakLimiter/Win32/AkPeakLimiterFX.cpp"
+LIM_OBJ="$B/obj/Wwise/SDK/source/SoundEngine/Plugins/Effects/AkPeakLimiter/Win32/AkPeakLimiterFX.o"
+LIM_TMP="$B/AkPeakLimiterFX_rust.cpp"
+python3 - "$LIM_SRC" "$LIM_TMP" <<'PY'
+import sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+text = open(src_path, encoding="utf-8").read()
+old = """extern "C" void sc_fn_100593e68(CpuCtx *ctx) {
+    const uint64_t sp = ctx->rsp; // rsp da entrada (frame: sp - K; endereço de retorno em sp)
+    ctx->rsp -= 0xd8; // frame do original (prólogo eliminado): os chamados veem o mesmo rsp
+    ctx->rax = CAkPeakLimiterFX_ProcessLinked(ctx, sp, ctx->rdi, ctx->rsi);
+    ctx->rsp += 0xe0; // frame + ret
+}"""
+new = """extern "C" int32_t sc_rust_ak_peaklimiter_process_linked(void *self, void *buf, const float *gain_table, uint32_t mxcsr);
+extern "C" void sc_fn_100593e68(CpuCtx *ctx) {
+    if (sc_rust_ak_peaklimiter_process_linked(
+            reinterpret_cast<void *>(static_cast<uintptr_t>(ctx->rdi)),
+            reinterpret_cast<void *>(static_cast<uintptr_t>(ctx->rsi)),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_img(ctx, 0xe1f6e0ull))),
+            ctx->mxcsr) == 0) {
+        ctx->rsp += 8; // ret
+        return;
+    }
+    const uint64_t sp = ctx->rsp;
+    ctx->rsp -= 0xd8;
+    ctx->rax = CAkPeakLimiterFX_ProcessLinked(ctx, sp, ctx->rdi, ctx->rsi);
+    ctx->rsp += 0xe0;
+}"""
+assert text.count(old) == 1
+open(dst_path, "w", encoding="utf-8").write(text.replace(old, new, 1))
+PY
+$CXX ${=PLAIN_FLAGS} -c "$LIM_TMP" -o "$LIM_OBJ"
+rm -f "$LIM_TMP"
+
+MDCT_SRC="src/recomp/Wwise/SDK/source/SoundEngine/Codecs/AkVorbisDecoder/Tremor/FloatingPoint/mdct.cpp"
+MDCT_OBJ="$B/obj/Wwise/SDK/source/SoundEngine/Codecs/AkVorbisDecoder/Tremor/FloatingPoint/mdct.o"
+MDCT_TMP="$B/mdct_rust.cpp"
+python3 - "$MDCT_SRC" "$MDCT_TMP" <<'PY'
+import sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+text = open(src_path, encoding="utf-8").read()
+decls = """extern "C" int32_t sc_rust_mdct_backward(int32_t n, float *buf, const float *s0, const float *s1, uint32_t mxcsr);
+extern "C" int32_t sc_rust_mdct_unroll_lap(int32_t n0, int32_t n1, int32_t lw, int32_t w,
+    const float *inp, const float *right, const float *w0, const float *w1,
+    int16_t *out, int32_t step, int32_t start, int32_t end, uint32_t mxcsr);
+"""
+anchor = '#include "sc_typed_rt.h"\n'
+assert text.count(anchor) == 1
+text = text.replace(anchor, anchor + decls, 1)
+
+old_bw = 'extern "C" void sc_fn_10058d010(CpuCtx *ctx) {'
+new_bw = """static void sc_lifted_10058d010(CpuCtx *ctx);
+extern "C" void sc_fn_10058d010(CpuCtx *ctx) {
+    if (sc_rust_mdct_backward(
+            static_cast<int32_t>(ctx->rdi),
+            reinterpret_cast<float *>(static_cast<uintptr_t>(ctx->rsi)),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_img(ctx, 0xe0ba80ull))),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_img(ctx, 0xe0ca80ull))),
+            ctx->mxcsr) == 0) {
+        ctx->rsp += 8; // ret
+        return;
+    }
+    sc_lifted_10058d010(ctx);
+}
+static void sc_lifted_10058d010(CpuCtx *ctx) {"""
+assert text.count(old_bw) == 1
+text = text.replace(old_bw, new_bw, 1)
+
+old_ul = 'extern "C" void sc_fn_10058dd00(CpuCtx *ctx) {'
+new_ul = """static void sc_lifted_10058dd00(CpuCtx *ctx);
+extern "C" void sc_fn_10058dd00(CpuCtx *ctx) {
+    const uint64_t sp = ctx->rsp;
+    if (sc_rust_mdct_unroll_lap(
+            static_cast<int32_t>(ctx->rdi),
+            static_cast<int32_t>(ctx->rsi),
+            static_cast<int32_t>(ctx->rdx),
+            static_cast<int32_t>(ctx->rcx),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(ctx->r8)),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(ctx->r9)),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_load64(sp + 8))),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_load64(sp + 16))),
+            reinterpret_cast<int16_t *>(static_cast<uintptr_t>(sc_load64(sp + 24))),
+            static_cast<int32_t>(sc_load64(sp + 32)),
+            static_cast<int32_t>(sc_load64(sp + 40)),
+            static_cast<int32_t>(sc_load64(sp + 48)),
+            ctx->mxcsr) == 0) {
+        ctx->rsp += 8; // ret
+        return;
+    }
+    sc_lifted_10058dd00(ctx);
+}
+static void sc_lifted_10058dd00(CpuCtx *ctx) {"""
+assert text.count(old_ul) == 1
+text = text.replace(old_ul, new_ul, 1)
+
+open(dst_path, "w", encoding="utf-8").write(text)
+PY
+$CXX ${=PLAIN_FLAGS} -c "$MDCT_TMP" -o "$MDCT_OBJ"
+rm -f "$MDCT_TMP"
+
 t1=$(date +%s)
-echo "  recompiled $((n_safe + 2)) TUs in $((t1 - t0))s (0 warnings, 0 errors)"
+echo "  recompiled $((n_safe + 5)) TUs in $((t1 - t0))s (0 warnings, 0 errors)"
 
 # 4. Re-archive libsc_recomp_game.a reproducibly
 echo "[4/4] Re-archiving $B/libsc_recomp_game.a..."

@@ -3,6 +3,7 @@
 //! All clean-room Rust crates join here as `rlib` dependencies so Rust `std` is linked
 //! exactly once per C++ binary without duplicate-symbol collisions.
 
+pub mod dsp;
 pub mod gb;
 pub mod hostmem;
 
