@@ -248,7 +248,7 @@ extern "C" void sc_fn_10058d010(CpuCtx *ctx) {
             static_cast<int32_t>(ctx->rdi),
             reinterpret_cast<float *>(static_cast<uintptr_t>(ctx->rsi)),
             reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_img(ctx, 0xe0ba80ull))),
-            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_img(ctx, 0xe0ca80ull))),
+            reinterpret_cast<const float *>(static_cast<uintptr_t>(sc_img(ctx, 0xe0ca90ull))),
             ctx->mxcsr) == 0) {
         ctx->rsp += 8; // ret
         return;

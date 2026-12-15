@@ -180,7 +180,7 @@ pub unsafe extern "C" fn sc_rust_ak_peaklimiter_process_linked(
 ///
 /// # Safety
 /// `buf` must hold at least `n/2` floats; `sincos0`/`sincos1` must point to image offsets
-/// `0xe0ba80` (>= 1026 floats) and `0xe0ca80` (>= 1024 floats).
+/// `0xe0ba80` (>= 1026 floats) and `0xe0ca90` (>= 1024 floats).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sc_rust_mdct_backward(
     n: i32,
